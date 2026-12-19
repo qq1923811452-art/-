@@ -1,0 +1,1118 @@
+diff --git a/EraCore.Core/Shared/Runtime/Config/Config.cs b/EraCore.Core/Shared/Runtime/Config/Config.cs
+index efe1c7f..aaf2062 100644
+--- a/EraCore.Core/Shared/Runtime/Config/Config.cs
++++ b/EraCore.Core/Shared/Runtime/Config/Config.cs
+@@ -34,6 +34,15 @@ internal sealed class Config
+ 	/// <summary>Ambient 会话作用域配置视图。scope 外为 null。</summary>
+ 	public static Config? Current => _current.Value;
+ 
++	/// <summary>
++	/// MISTBELL_CONFIG_FALLBACK：宿主在 socket 线程构建 Snapshot（GameHost.OpenStream）时
++	/// 没有进入 Config 的 AsyncLocal 作用域，Current 为 null，直接解引用会在渲染路径抛
++	/// NullReferenceException（era-engine.log 里 Config.get_FontSize → BuildPrintOpsForLine）。
++	/// 这里给一个进程级默认 ConfigData 兜底：scope 外只读取得默认值，不再崩溃。
++	/// </summary>
++	private static readonly Lazy<ConfigData> _fallbackData = new(() => new ConfigData());
++	private static ConfigData Data => Current is { } c ? c._data : _fallbackData.Value;
++
+ 	/// <summary>在 scope 内绑定一份 ConfigData，返回可 Dispose 的绑定（由 GlobalStatic.OpenScope 统一管理）。</summary>
+ 	internal static void SetCurrent(ConfigData data) => _current.Value = new Config(data);
+ 	internal static void ClearCurrent() => _current.Value = null;
+@@ -58,49 +67,49 @@ internal sealed class Config
+ 
+ 	// ===== 转发属性：直接读 _data（O(1)，经 ConfigData 索引）=====
+ 
+-	public static bool UseRenameFile => Current!._data.GetConfigValue<bool>(ConfigCode.UseRenameFile);
+-	public static bool UseReplaceFile => Current!._data.GetConfigValue<bool>(ConfigCode.UseReplaceFile);
+-	public static bool UseMouse => Current!._data.GetConfigValue<bool>(ConfigCode.UseMouse);
+-	public static bool UseMenu => Current!._data.GetConfigValue<bool>(ConfigCode.UseMenu);
+-	public static bool UseDebugCommand => Current!._data.GetConfigValue<bool>(ConfigCode.UseDebugCommand);
+-	public static bool AllowMultipleInstances => Current!._data.GetConfigValue<bool>(ConfigCode.AllowMultipleInstances);
++	public static bool UseRenameFile => Data.GetConfigValue<bool>(ConfigCode.UseRenameFile);
++	public static bool UseReplaceFile => Data.GetConfigValue<bool>(ConfigCode.UseReplaceFile);
++	public static bool UseMouse => Data.GetConfigValue<bool>(ConfigCode.UseMouse);
++	public static bool UseMenu => Data.GetConfigValue<bool>(ConfigCode.UseMenu);
++	public static bool UseDebugCommand => Data.GetConfigValue<bool>(ConfigCode.UseDebugCommand);
++	public static bool AllowMultipleInstances => Data.GetConfigValue<bool>(ConfigCode.AllowMultipleInstances);
+ 	/// <summary>legacy-plugin-compat：DLL 插件安全门禁是否强制（默认 false = 兼容优先）。</summary>
+-	public static bool PluginsAwareRequired => Current!._data.GetConfigValue<bool>(ConfigCode.PluginsAwareRequired);
+-	public static bool AutoSave => Current!._data.GetConfigValue<bool>(ConfigCode.AutoSave);
+-	public static bool UseKeyMacro => Current!._data.GetConfigValue<bool>(ConfigCode.UseKeyMacro);
+-	public static bool SizableWindow => Current!._data.GetConfigValue<bool>(ConfigCode.SizableWindow);
+-	public static TextDrawingMode TextDrawingMode => Current!._data.GetConfigValue<TextDrawingMode>(ConfigCode.TextDrawingMode);
+-	public static int WindowX => Current!._data.GetConfigValue<int>(ConfigCode.WindowX);
+-	public static int WindowY => Current!._data.GetConfigValue<int>(ConfigCode.WindowY);
+-	public static int WindowPosX => Current!._data.GetConfigValue<int>(ConfigCode.WindowPosX);
+-	public static int WindowPosY => Current!._data.GetConfigValue<int>(ConfigCode.WindowPosY);
+-	public static bool SetWindowPos => Current!._data.GetConfigValue<bool>(ConfigCode.SetWindowPos);
+-	public static int MaxLog => Current!._data.GetConfigValue<int>(ConfigCode.MaxLog);
+-	public static int PrintCPerLine => Current!._data.GetConfigValue<int>(ConfigCode.PrintCPerLine);
+-	public static int PrintCLength => Current!._data.GetConfigValue<int>(ConfigCode.PrintCLength);
+-	public static EmuColor ForeColor => Current!._data.GetConfigValue<EmuColor>(ConfigCode.ForeColor);
+-	public static EmuColor BackColor => Current!._data.GetConfigValue<EmuColor>(ConfigCode.BackColor);
+-	public static EmuColor FocusColor => Current!._data.GetConfigValue<EmuColor>(ConfigCode.FocusColor);
+-	public static EmuColor LogColor => Current!._data.GetConfigValue<EmuColor>(ConfigCode.LogColor);
+-	public static int FontSize => Current!._data.GetConfigValue<int>(ConfigCode.FontSize);
+-	public static string FontName => Current!._data.GetConfigValue<string>(ConfigCode.FontName);
+-	public static int LineHeight => Current!._data.GetConfigValue<int>(ConfigCode.LineHeight);
+-	public static int FPS => Current!._data.GetConfigValue<int>(ConfigCode.FPS);
+-	public static int ScrollHeight => Current!._data.GetConfigValue<int>(ConfigCode.ScrollHeight);
+-	public static int SaveDataNos => Current!._data.GetConfigValue<int>(ConfigCode.SaveDataNos);
+-	public static bool WarnBackCompatibility => Current!._data.GetConfigValue<bool>(ConfigCode.WarnBackCompatibility);
+-	public static bool WindowMaximixed => Current!._data.GetConfigValue<bool>(ConfigCode.WindowMaximixed);
+-	public static bool WarnNormalFunctionOverloading => Current!._data.GetConfigValue<bool>(ConfigCode.WarnNormalFunctionOverloading);
+-	public static bool SearchSubdirectory => Current!._data.GetConfigValue<bool>(ConfigCode.SearchSubdirectory);
+-	public static bool SortWithFilename => Current!._data.GetConfigValue<bool>(ConfigCode.SortWithFilename);
+-	public static bool AllowFunctionOverloading => Current!._data.GetConfigValue<bool>(ConfigCode.AllowFunctionOverloading);
+-	public static bool WarnFunctionOverloading => Current!._data.GetConfigValue<bool>(ConfigCode.WarnFunctionOverloading);
+-	public static int DisplayWarningLevel => Current!._data.GetConfigValue<int>(ConfigCode.DisplayWarningLevel);
+-	public static bool DisplayReport => Current!._data.GetConfigValue<bool>(ConfigCode.DisplayReport);
++	public static bool PluginsAwareRequired => Data.GetConfigValue<bool>(ConfigCode.PluginsAwareRequired);
++	public static bool AutoSave => Data.GetConfigValue<bool>(ConfigCode.AutoSave);
++	public static bool UseKeyMacro => Data.GetConfigValue<bool>(ConfigCode.UseKeyMacro);
++	public static bool SizableWindow => Data.GetConfigValue<bool>(ConfigCode.SizableWindow);
++	public static TextDrawingMode TextDrawingMode => Data.GetConfigValue<TextDrawingMode>(ConfigCode.TextDrawingMode);
++	public static int WindowX => Data.GetConfigValue<int>(ConfigCode.WindowX);
++	public static int WindowY => Data.GetConfigValue<int>(ConfigCode.WindowY);
++	public static int WindowPosX => Data.GetConfigValue<int>(ConfigCode.WindowPosX);
++	public static int WindowPosY => Data.GetConfigValue<int>(ConfigCode.WindowPosY);
++	public static bool SetWindowPos => Data.GetConfigValue<bool>(ConfigCode.SetWindowPos);
++	public static int MaxLog => Data.GetConfigValue<int>(ConfigCode.MaxLog);
++	public static int PrintCPerLine => Data.GetConfigValue<int>(ConfigCode.PrintCPerLine);
++	public static int PrintCLength => Data.GetConfigValue<int>(ConfigCode.PrintCLength);
++	public static EmuColor ForeColor => Data.GetConfigValue<EmuColor>(ConfigCode.ForeColor);
++	public static EmuColor BackColor => Data.GetConfigValue<EmuColor>(ConfigCode.BackColor);
++	public static EmuColor FocusColor => Data.GetConfigValue<EmuColor>(ConfigCode.FocusColor);
++	public static EmuColor LogColor => Data.GetConfigValue<EmuColor>(ConfigCode.LogColor);
++	public static int FontSize => Data.GetConfigValue<int>(ConfigCode.FontSize);
++	public static string FontName => Data.GetConfigValue<string>(ConfigCode.FontName);
++	public static int LineHeight => Data.GetConfigValue<int>(ConfigCode.LineHeight);
++	public static int FPS => Data.GetConfigValue<int>(ConfigCode.FPS);
++	public static int ScrollHeight => Data.GetConfigValue<int>(ConfigCode.ScrollHeight);
++	public static int SaveDataNos => Data.GetConfigValue<int>(ConfigCode.SaveDataNos);
++	public static bool WarnBackCompatibility => Data.GetConfigValue<bool>(ConfigCode.WarnBackCompatibility);
++	public static bool WindowMaximixed => Data.GetConfigValue<bool>(ConfigCode.WindowMaximixed);
++	public static bool WarnNormalFunctionOverloading => Data.GetConfigValue<bool>(ConfigCode.WarnNormalFunctionOverloading);
++	public static bool SearchSubdirectory => Data.GetConfigValue<bool>(ConfigCode.SearchSubdirectory);
++	public static bool SortWithFilename => Data.GetConfigValue<bool>(ConfigCode.SortWithFilename);
++	public static bool AllowFunctionOverloading => Data.GetConfigValue<bool>(ConfigCode.AllowFunctionOverloading);
++	public static bool WarnFunctionOverloading => Data.GetConfigValue<bool>(ConfigCode.WarnFunctionOverloading);
++	public static int DisplayWarningLevel => Data.GetConfigValue<int>(ConfigCode.DisplayWarningLevel);
++	public static bool DisplayReport => Data.GetConfigValue<bool>(ConfigCode.DisplayReport);
+ 	/// <summary>erb-loader-parallel 03：ERB 并行加载开关（默认 true）。false = 串行 fallback（排查语义偏差/单线程调试）；AnalysisMode 一律强制串行。</summary>
+-	public static bool ParallelErbLoad => Current!._data.GetConfigValue<bool>(ConfigCode.ParallelErbLoad);
++	public static bool ParallelErbLoad => Data.GetConfigValue<bool>(ConfigCode.ParallelErbLoad);
+ 	/// <summary>erb-loader-parallel 08：ParseScript 未调用遍历并行开关（默认 true，与 ParallelErbLoad 正交）。false = 串行 fallback；AnalysisMode 一律强制串行。</summary>
+-	public static bool ParallelParseScript => Current!._data.GetConfigValue<bool>(ConfigCode.ParallelParseScript);
++	public static bool ParallelParseScript => Data.GetConfigValue<bool>(ConfigCode.ParallelParseScript);
+ 	/// <summary>ADR-0026 诊断旋钮：并行未调用遍历平台门策略内存覆盖（null=Auto 跟随平台门）。壳层经 Preferences 写入，无 ConfigCode 条目、游戏配置不可设置。</summary>
+ 	public static SweepGatePolicy? OverrideSweepGatePolicy => Current?._data.OverrideSweepGatePolicy;
+ 	/// <summary>ADR-0026 诊断旋钮：读取并发度内存覆盖（null=auto：content-URI 每树 1 并发、本地路径 -1 不受限；显式值钳制 1–64，2026-09-15 起对本地路径同样生效）。壳层经 Preferences 写入，无 ConfigCode 条目、游戏配置不可设置。</summary>
+@@ -109,106 +118,106 @@ internal sealed class Config
+ 	public static int? OverrideMaxParallelErbFiles => Current?._data.OverrideMaxParallelErbFiles;
+ 	/// <summary>ADR-0026 诊断旋钮（06-K2）：privateDimList 锁策略内存覆盖（null/Auto=恒加锁；NoLock=纯取证档，可致状态损坏）。壳层经 Preferences 写入，无 ConfigCode 条目、游戏配置不可设置。</summary>
+ 	public static DimLockPolicy? OverrideDimLockPolicy => Current?._data.OverrideDimLockPolicy;
+-	public static ReduceArgumentOnLoadFlag ReduceArgumentOnLoad => Current!._data.GetConfigValue<ReduceArgumentOnLoadFlag>(ConfigCode.ReduceArgumentOnLoad);
+-	public static bool IgnoreUncalledFunction => Current!._data.GetConfigValue<bool>(ConfigCode.IgnoreUncalledFunction);
++	public static ReduceArgumentOnLoadFlag ReduceArgumentOnLoad => Data.GetConfigValue<ReduceArgumentOnLoadFlag>(ConfigCode.ReduceArgumentOnLoad);
++	public static bool IgnoreUncalledFunction => Data.GetConfigValue<bool>(ConfigCode.IgnoreUncalledFunction);
+ 	/// <summary>lazy-function-load（B 线 B1）：函数级惰性物化开关，与 IgnoreUncalledFunction 正交；AnalysisMode 一律强制 eager。</summary>
+-	public static bool LazyFunctionLoad => Current!._data.GetConfigValue<bool>(ConfigCode.LazyFunctionLoad);
++	public static bool LazyFunctionLoad => Data.GetConfigValue<bool>(ConfigCode.LazyFunctionLoad);
+ 	/// <summary>b2-irdiskcache（B 线 B2）：函数粒度 IR 磁盘缓存开关（默认 true）。生效前提 = 与 LazyFunctionLoad 同为 true 且非 AnalysisMode；否则 IR 不建不读（回退硬门）。</summary>
+-	public static bool IrDiskCacheLoad => Current!._data.GetConfigValue<bool>(ConfigCode.IrDiskCacheLoad);
++	public static bool IrDiskCacheLoad => Data.GetConfigValue<bool>(ConfigCode.IrDiskCacheLoad);
+ 	/// <summary>issues/12 M4：命中轮用 IR 头存 firstDir 清单替代 SAF GetDirectories("*#*") 通配扫描（默认 true）；FALSE = 命中轮恒走扫描，建库轮写侧与指纹不受影响。</summary>
+-	public static bool IrFirstDirList => Current!._data.GetConfigValue<bool>(ConfigCode.IrFirstDirList);
++	public static bool IrFirstDirList => Data.GetConfigValue<bool>(ConfigCode.IrFirstDirList);
+ 	/// <summary>issues/13 M5：命中轮用清单 sidecar 回放替代全树枚举（默认 true）；仅 content-URI 游戏生效，FALSE = 恒走真实枚举，建库轮写侧不受影响。</summary>
+-	public static bool IrFileListCache => Current!._data.GetConfigValue<bool>(ConfigCode.IrFileListCache);
++	public static bool IrFileListCache => Data.GetConfigValue<bool>(ConfigCode.IrFileListCache);
+ 	/// <summary>issues/10 10-B：CSV/ERH 源内容缓存（era_src.dat，默认 true）；仅 content-URI 游戏生效，FALSE = 命中轮回到懒读现状。</summary>
+-	public static bool SrcContentCache => Current!._data.GetConfigValue<bool>(ConfigCode.SrcContentCache);
+-	public static DisplayWarningFlag FunctionNotFoundWarning => Current!._data.GetConfigValue<DisplayWarningFlag>(ConfigCode.FunctionNotFoundWarning);
+-	public static DisplayWarningFlag FunctionNotCalledWarning => Current!._data.GetConfigValue<DisplayWarningFlag>(ConfigCode.FunctionNotCalledWarning);
+-	public static bool ChangeMasterNameIfDebug => Current!._data.GetConfigValue<bool>(ConfigCode.ChangeMasterNameIfDebug);
+-	public static bool ButtonWrap => Current!._data.GetConfigValue<bool>(ConfigCode.ButtonWrap);
+-	public static string TextEditor => Current!._data.GetConfigValue<string>(ConfigCode.TextEditor);
+-	public static TextEditorType EditorType => Current!._data.GetConfigValue<TextEditorType>(ConfigCode.EditorType);
+-	public static string EditorArg => Current!._data.GetConfigValue<string>(ConfigCode.EditorArgument);
+-	public static bool CompatiErrorLine => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiErrorLine);
+-	public static bool CompatiCALLNAME => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiCALLNAME);
+-	public static bool UseSaveFolder => Current!._data.GetConfigValue<bool>(ConfigCode.UseSaveFolder);
+-	public static bool CompatiRAND => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiRAND);
+-	public static bool CompatiLinefeedAs1739 => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiLinefeedAs1739);
+-	public static bool SystemAllowFullSpace => Current!._data.GetConfigValue<bool>(ConfigCode.SystemAllowFullSpace);
+-	public static bool SystemSaveInBinary => Current!._data.GetConfigValue<bool>(ConfigCode.SystemSaveInBinary);
+-	public static bool CompatiFuncArgAutoConvert => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiFuncArgAutoConvert);
+-	public static bool CompatiFuncArgOptional => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiFuncArgOptional);
+-	public static bool CompatiCallEvent => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiCallEvent);
+-	public static bool CompatiSPChara => Current!._data.GetConfigValue<bool>(ConfigCode.CompatiSPChara);
+-	public static bool SystemIgnoreTripleSymbol => Current!._data.GetConfigValue<bool>(ConfigCode.SystemIgnoreTripleSymbol);
+-	public static bool SystemNoTarget => Current!._data.GetConfigValue<bool>(ConfigCode.SystemNoTarget);
+-	public static bool SystemIgnoreStringSet => Current!._data.GetConfigValue<bool>(ConfigCode.SystemIgnoreStringSet);
+-	public static bool AllowLongInputByMouse => Current!._data.GetConfigValue<bool>(ConfigCode.AllowLongInputByMouse);
+-	public static bool TimesNotRigorousCalculation => Current!._data.GetConfigValue<bool>(ConfigCode.TimesNotRigorousCalculation);
+-	public static bool ForbidUpdateCheck => Current!._data.GetConfigValue<bool>(ConfigCode.ForbidUpdateCheck);
+-	public static bool UseERD => Current!._data.GetConfigValue<bool>(ConfigCode.UseERD);
+-	public static bool VarsizeDimConfig => Current!._data.GetConfigValue<bool>(ConfigCode.VarsizeDimConfig);
+-	public static bool CheckDuplicateIdentifier => Current!._data.GetConfigValue<bool>(ConfigCode.CheckDuplicateIdentifier);
+-	public static string ReplaceContinuationBR => Current!._data.GetConfigValue<string>(ConfigCode.ReplaceContinuationBR);
+-	public static List<string> ValidExtension => Current!._data.GetConfigValue<List<string>>(ConfigCode.ValidExtension);
+-	public static bool ZipSaveData => Current!._data.GetConfigValue<bool>(ConfigCode.ZipSaveData);
+-	public static bool EnglishConfigOutput => Current!._data.GetConfigValue<bool>(ConfigCode.EnglishConfigOutput);
+-	public static string EmueraLang => Current!._data.GetConfigValue<string>(ConfigCode.EmueraLang);
+-	public static string EmueraIcon => Current!._data.GetConfigValue<string>(ConfigCode.EmueraIcon);
+-	public static bool CBUseClipboard => Current!._data.GetConfigValue<bool>(ConfigCode.CBUseClipboard);
+-	public static bool CBIgnoreTags => Current!._data.GetConfigValue<bool>(ConfigCode.CBIgnoreTags);
+-	public static string CBReplaceTags => Current!._data.GetConfigValue<string>(ConfigCode.CBReplaceTags);
+-	public static bool CBNewLinesOnly => Current!._data.GetConfigValue<bool>(ConfigCode.CBNewLinesOnly);
+-	public static bool CBClearBuffer => Current!._data.GetConfigValue<bool>(ConfigCode.CBClearBuffer);
+-	public static bool CBTriggerLeftClick => Current!._data.GetConfigValue<bool>(ConfigCode.CBTriggerLeftClick);
+-	public static bool CBTriggerMiddleClick => Current!._data.GetConfigValue<bool>(ConfigCode.CBTriggerMiddleClick);
+-	public static bool CBTriggerDoubleLeftClick => Current!._data.GetConfigValue<bool>(ConfigCode.CBTriggerDoubleLeftClick);
+-	public static bool CBTriggerAnyKeyWait => Current!._data.GetConfigValue<bool>(ConfigCode.CBTriggerAnyKeyWait);
+-	public static bool CBTriggerInputWait => Current!._data.GetConfigValue<bool>(ConfigCode.CBTriggerInputWait);
+-	public static int CBMaxCB => Current!._data.GetConfigValue<int>(ConfigCode.CBMaxCB);
+-	public static int CBBufferSize => Current!._data.GetConfigValue<int>(ConfigCode.CBBufferSize);
+-	public static int CBScrollCount => Current!._data.GetConfigValue<int>(ConfigCode.CBScrollCount);
+-	public static int CBMinTimer => Current!._data.GetConfigValue<int>(ConfigCode.CBMinTimer);
+-	public static bool RikaiEnabled => Current!._data.GetConfigValue<bool>(ConfigCode.RikaiEnabled);
+-	public static string RikaiFilename => Current!._data.GetConfigValue<string>(ConfigCode.RikaiFilename);
+-	public static EmuColor RikaiColorBack => Current!._data.GetConfigValue<EmuColor>(ConfigCode.RikaiColorBack);
+-	public static EmuColor RikaiColorText => Current!._data.GetConfigValue<EmuColor>(ConfigCode.RikaiColorText);
+-	public static bool RikaiUseSeparateBoxes => Current!._data.GetConfigValue<bool>(ConfigCode.RikaiUseSeparateBoxes);
+-	public static bool Ctrl_Z_Enabled => Current!._data.GetConfigValue<bool>(ConfigCode.Ctrl_Z_Enabled);
+-	public static bool DebugShowWindow => Current!._data.GetConfigValue<bool>(ConfigCode.DebugShowWindow);
+-	public static bool DebugWindowTopMost => Current!._data.GetConfigValue<bool>(ConfigCode.DebugWindowTopMost);
+-	public static int DebugWindowWidth => Current!._data.GetConfigValue<int>(ConfigCode.DebugWindowWidth);
+-	public static int DebugWindowHeight => Current!._data.GetConfigValue<int>(ConfigCode.DebugWindowHeight);
+-	public static bool DebugSetWindowPos => Current!._data.GetConfigValue<bool>(ConfigCode.DebugSetWindowPos);
+-	public static int DebugWindowPosX => Current!._data.GetConfigValue<int>(ConfigCode.DebugWindowPosX);
+-	public static int DebugWindowPosY => Current!._data.GetConfigValue<int>(ConfigCode.DebugWindowPosY);
+-	public static string MoneyLabel => Current!._data.GetConfigValue<string>(ConfigCode.MoneyLabel);
+-	public static bool MoneyFirst => Current!._data.GetConfigValue<bool>(ConfigCode.MoneyFirst);
+-	public static string LoadLabel => Current!._data.GetConfigValue<string>(ConfigCode.LoadLabel);
+-	public static int MaxShopItem => Current!._data.GetConfigValue<int>(ConfigCode.MaxShopItem);
++	public static bool SrcContentCache => Data.GetConfigValue<bool>(ConfigCode.SrcContentCache);
++	public static DisplayWarningFlag FunctionNotFoundWarning => Data.GetConfigValue<DisplayWarningFlag>(ConfigCode.FunctionNotFoundWarning);
++	public static DisplayWarningFlag FunctionNotCalledWarning => Data.GetConfigValue<DisplayWarningFlag>(ConfigCode.FunctionNotCalledWarning);
++	public static bool ChangeMasterNameIfDebug => Data.GetConfigValue<bool>(ConfigCode.ChangeMasterNameIfDebug);
++	public static bool ButtonWrap => Data.GetConfigValue<bool>(ConfigCode.ButtonWrap);
++	public static string TextEditor => Data.GetConfigValue<string>(ConfigCode.TextEditor);
++	public static TextEditorType EditorType => Data.GetConfigValue<TextEditorType>(ConfigCode.EditorType);
++	public static string EditorArg => Data.GetConfigValue<string>(ConfigCode.EditorArgument);
++	public static bool CompatiErrorLine => Data.GetConfigValue<bool>(ConfigCode.CompatiErrorLine);
++	public static bool CompatiCALLNAME => Data.GetConfigValue<bool>(ConfigCode.CompatiCALLNAME);
++	public static bool UseSaveFolder => Data.GetConfigValue<bool>(ConfigCode.UseSaveFolder);
++	public static bool CompatiRAND => Data.GetConfigValue<bool>(ConfigCode.CompatiRAND);
++	public static bool CompatiLinefeedAs1739 => Data.GetConfigValue<bool>(ConfigCode.CompatiLinefeedAs1739);
++	public static bool SystemAllowFullSpace => Data.GetConfigValue<bool>(ConfigCode.SystemAllowFullSpace);
++	public static bool SystemSaveInBinary => Data.GetConfigValue<bool>(ConfigCode.SystemSaveInBinary);
++	public static bool CompatiFuncArgAutoConvert => Data.GetConfigValue<bool>(ConfigCode.CompatiFuncArgAutoConvert);
++	public static bool CompatiFuncArgOptional => Data.GetConfigValue<bool>(ConfigCode.CompatiFuncArgOptional);
++	public static bool CompatiCallEvent => Data.GetConfigValue<bool>(ConfigCode.CompatiCallEvent);
++	public static bool CompatiSPChara => Data.GetConfigValue<bool>(ConfigCode.CompatiSPChara);
++	public static bool SystemIgnoreTripleSymbol => Data.GetConfigValue<bool>(ConfigCode.SystemIgnoreTripleSymbol);
++	public static bool SystemNoTarget => Data.GetConfigValue<bool>(ConfigCode.SystemNoTarget);
++	public static bool SystemIgnoreStringSet => Data.GetConfigValue<bool>(ConfigCode.SystemIgnoreStringSet);
++	public static bool AllowLongInputByMouse => Data.GetConfigValue<bool>(ConfigCode.AllowLongInputByMouse);
++	public static bool TimesNotRigorousCalculation => Data.GetConfigValue<bool>(ConfigCode.TimesNotRigorousCalculation);
++	public static bool ForbidUpdateCheck => Data.GetConfigValue<bool>(ConfigCode.ForbidUpdateCheck);
++	public static bool UseERD => Data.GetConfigValue<bool>(ConfigCode.UseERD);
++	public static bool VarsizeDimConfig => Data.GetConfigValue<bool>(ConfigCode.VarsizeDimConfig);
++	public static bool CheckDuplicateIdentifier => Data.GetConfigValue<bool>(ConfigCode.CheckDuplicateIdentifier);
++	public static string ReplaceContinuationBR => Data.GetConfigValue<string>(ConfigCode.ReplaceContinuationBR);
++	public static List<string> ValidExtension => Data.GetConfigValue<List<string>>(ConfigCode.ValidExtension);
++	public static bool ZipSaveData => Data.GetConfigValue<bool>(ConfigCode.ZipSaveData);
++	public static bool EnglishConfigOutput => Data.GetConfigValue<bool>(ConfigCode.EnglishConfigOutput);
++	public static string EmueraLang => Data.GetConfigValue<string>(ConfigCode.EmueraLang);
++	public static string EmueraIcon => Data.GetConfigValue<string>(ConfigCode.EmueraIcon);
++	public static bool CBUseClipboard => Data.GetConfigValue<bool>(ConfigCode.CBUseClipboard);
++	public static bool CBIgnoreTags => Data.GetConfigValue<bool>(ConfigCode.CBIgnoreTags);
++	public static string CBReplaceTags => Data.GetConfigValue<string>(ConfigCode.CBReplaceTags);
++	public static bool CBNewLinesOnly => Data.GetConfigValue<bool>(ConfigCode.CBNewLinesOnly);
++	public static bool CBClearBuffer => Data.GetConfigValue<bool>(ConfigCode.CBClearBuffer);
++	public static bool CBTriggerLeftClick => Data.GetConfigValue<bool>(ConfigCode.CBTriggerLeftClick);
++	public static bool CBTriggerMiddleClick => Data.GetConfigValue<bool>(ConfigCode.CBTriggerMiddleClick);
++	public static bool CBTriggerDoubleLeftClick => Data.GetConfigValue<bool>(ConfigCode.CBTriggerDoubleLeftClick);
++	public static bool CBTriggerAnyKeyWait => Data.GetConfigValue<bool>(ConfigCode.CBTriggerAnyKeyWait);
++	public static bool CBTriggerInputWait => Data.GetConfigValue<bool>(ConfigCode.CBTriggerInputWait);
++	public static int CBMaxCB => Data.GetConfigValue<int>(ConfigCode.CBMaxCB);
++	public static int CBBufferSize => Data.GetConfigValue<int>(ConfigCode.CBBufferSize);
++	public static int CBScrollCount => Data.GetConfigValue<int>(ConfigCode.CBScrollCount);
++	public static int CBMinTimer => Data.GetConfigValue<int>(ConfigCode.CBMinTimer);
++	public static bool RikaiEnabled => Data.GetConfigValue<bool>(ConfigCode.RikaiEnabled);
++	public static string RikaiFilename => Data.GetConfigValue<string>(ConfigCode.RikaiFilename);
++	public static EmuColor RikaiColorBack => Data.GetConfigValue<EmuColor>(ConfigCode.RikaiColorBack);
++	public static EmuColor RikaiColorText => Data.GetConfigValue<EmuColor>(ConfigCode.RikaiColorText);
++	public static bool RikaiUseSeparateBoxes => Data.GetConfigValue<bool>(ConfigCode.RikaiUseSeparateBoxes);
++	public static bool Ctrl_Z_Enabled => Data.GetConfigValue<bool>(ConfigCode.Ctrl_Z_Enabled);
++	public static bool DebugShowWindow => Data.GetConfigValue<bool>(ConfigCode.DebugShowWindow);
++	public static bool DebugWindowTopMost => Data.GetConfigValue<bool>(ConfigCode.DebugWindowTopMost);
++	public static int DebugWindowWidth => Data.GetConfigValue<int>(ConfigCode.DebugWindowWidth);
++	public static int DebugWindowHeight => Data.GetConfigValue<int>(ConfigCode.DebugWindowHeight);
++	public static bool DebugSetWindowPos => Data.GetConfigValue<bool>(ConfigCode.DebugSetWindowPos);
++	public static int DebugWindowPosX => Data.GetConfigValue<int>(ConfigCode.DebugWindowPosX);
++	public static int DebugWindowPosY => Data.GetConfigValue<int>(ConfigCode.DebugWindowPosY);
++	public static string MoneyLabel => Data.GetConfigValue<string>(ConfigCode.MoneyLabel);
++	public static bool MoneyFirst => Data.GetConfigValue<bool>(ConfigCode.MoneyFirst);
++	public static string LoadLabel => Data.GetConfigValue<string>(ConfigCode.LoadLabel);
++	public static int MaxShopItem => Data.GetConfigValue<int>(ConfigCode.MaxShopItem);
+ 	public static string DrawLineString
+ 	{
+ 		get
+ 		{
+-			string v = Current!._data.GetConfigValue<string>(ConfigCode.DrawLineString);
++			string v = Data.GetConfigValue<string>(ConfigCode.DrawLineString);
+ 			return string.IsNullOrEmpty(v) ? "-" : v;
+ 		}
+ 	}
+-	public static char BarChar1 => Current!._data.GetConfigValue<char>(ConfigCode.BarChar1);
+-	public static char BarChar2 => Current!._data.GetConfigValue<char>(ConfigCode.BarChar2);
+-	public static string TitleMenuString0 => Current!._data.GetConfigValue<string>(ConfigCode.TitleMenuString0);
+-	public static string TitleMenuString1 => Current!._data.GetConfigValue<string>(ConfigCode.TitleMenuString1);
+-	public static int ComAbleDefault => Current!._data.GetConfigValue<int>(ConfigCode.ComAbleDefault);
+-	public static List<long> StainDefault => Current!._data.GetConfigValue<List<long>>(ConfigCode.StainDefault);
+-	public static string TimeupLabel => Current!._data.GetConfigValue<string>(ConfigCode.TimeupLabel);
+-	public static List<long> ExpLvDef => Current!._data.GetConfigValue<List<long>>(ConfigCode.ExpLvDef);
+-	public static List<long> PalamLvDef => Current!._data.GetConfigValue<List<long>>(ConfigCode.PalamLvDef);
+-	public static long PbandDef => Current!._data.GetConfigValue<long>(ConfigCode.pbandDef);
+-	public static long RelationDef => Current!._data.GetConfigValue<long>(ConfigCode.RelationDef);
++	public static char BarChar1 => Data.GetConfigValue<char>(ConfigCode.BarChar1);
++	public static char BarChar2 => Data.GetConfigValue<char>(ConfigCode.BarChar2);
++	public static string TitleMenuString0 => Data.GetConfigValue<string>(ConfigCode.TitleMenuString0);
++	public static string TitleMenuString1 => Data.GetConfigValue<string>(ConfigCode.TitleMenuString1);
++	public static int ComAbleDefault => Data.GetConfigValue<int>(ConfigCode.ComAbleDefault);
++	public static List<long> StainDefault => Data.GetConfigValue<List<long>>(ConfigCode.StainDefault);
++	public static string TimeupLabel => Data.GetConfigValue<string>(ConfigCode.TimeupLabel);
++	public static List<long> ExpLvDef => Data.GetConfigValue<List<long>>(ConfigCode.ExpLvDef);
++	public static List<long> PalamLvDef => Data.GetConfigValue<List<long>>(ConfigCode.PalamLvDef);
++	public static long PbandDef => Data.GetConfigValue<long>(ConfigCode.pbandDef);
++	public static long RelationDef => Data.GetConfigValue<long>(ConfigCode.RelationDef);
+ 
+ 	// ===== 计算属性：从 _data 派生（无副本，现算现用）=====
+ 
+ 	/// <summary>函数/属性名比较的 IgnoreCase 标志（derived）。</summary>
+-	public static bool IgnoreCase => Current!._data.GetConfigValue<bool>(ConfigCode.IgnoreCase);
++	public static bool IgnoreCase => Data.GetConfigValue<bool>(ConfigCode.IgnoreCase);
+ 
+ 	/// <summary>函数/属性名比较标志（derived）。</summary>
+ 	public static StringComparison StringComparison => IgnoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+@@ -229,10 +238,10 @@ internal sealed class Config
+ 	public static string SavDir => UseSaveFolder ? ForceSavDir : Program.ExeDir;
+ 
+ 	/// <summary>语言 LCID（derived，值由 ConfigData.ApplyPostLoadEffects 经 useLanguage 计算并缓存）。</summary>
+-	public static int Language => Current!._data.Language;
++	public static int Language => Data.Language;
+ 
+ 	/// <summary>加载期是否需要逐行预解析参数（derived/缓存，唯一写入口 ConfigData.ApplyReduceArgumentOnLoad）。</summary>
+-	public static bool NeedReduceArgumentOnLoad => Current!._data.NeedReduceArgumentOnLoad;
++	public static bool NeedReduceArgumentOnLoad => Data.NeedReduceArgumentOnLoad;
+ 
+ 	/// <summary>默认字体（无 GDI，Headless 返回 EmuFont 值类型）。</summary>
+ 	public static EmuFont DefaultFont => FontFactory.GetFont("", EmuFontStyle.Regular);
+@@ -240,7 +249,7 @@ internal sealed class Config
+ 	// ===== 实例方法（读 ambient，含副作用/文件系统）=====
+ 
+ 	/// <summary>配置项显示名（用于错误提示）。</summary>
+-	public static string GetConfigName(ConfigCode code) => Current!._data.GetItem(code)?.Text ?? "";
++	public static string GetConfigName(ConfigCode code) => Data.GetItem(code)?.Text ?? "";
+ 
+ 	/// <summary>强制创建 ForceSavDir。</summary>
+ 	public static void ForceCreateSavDir()
+diff --git a/EraCore.Core/Shared/Runtime/Config/ConfigData.cs b/EraCore.Core/Shared/Runtime/Config/ConfigData.cs
+index f23f5b3..0c45cbf 100644
+--- a/EraCore.Core/Shared/Runtime/Config/ConfigData.cs
++++ b/EraCore.Core/Shared/Runtime/Config/ConfigData.cs
+@@ -193,7 +193,8 @@ internal sealed class ConfigData
+ 		// erb-loader-parallel 03：ERB 並列読み込み（false = 直列フォールバック、AnalysisMode は常に直列）
+ 		configArray.Add(new ConfigItem<bool>(ConfigCode.ParallelErbLoad, "ERBファイルを並列して読み込む", "Load ERB files in parallel", true));
+ 		// erb-loader-parallel 08：ParseScript 未呼び出し関数の解析並列化（false = 直列フォールバック、AnalysisMode は常に直列）
+-		configArray.Add(new ConfigItem<bool>(ConfigCode.ParallelParseScript, "未呼び出し関数の解析を並列して行う", "Parse uncalled functions in parallel", true));
++		// MISTBELL_PATCH_MEMORY：默认关（Android 上并行清扫的峰值内存过高）。
++		configArray.Add(new ConfigItem<bool>(ConfigCode.ParallelParseScript, "未呼び出し関数の解析を並列して行う", "Parse uncalled functions in parallel", false));
+ 		configArray.Add(new ConfigItem<ReduceArgumentOnLoadFlag>(ConfigCode.ReduceArgumentOnLoad, "ロード時に引数を解析する", "Reduce argument on load", ReduceArgumentOnLoadFlag.NO));
+ 
+ 		configArray.Add(new ConfigItem<bool>(ConfigCode.IgnoreUncalledFunction, "呼び出されなかった関数を無視する", "Ignore uncalled functions", true));
+diff --git a/EraCore.Core/Shared/Runtime/Script/Loader/ErbIrCache.cs b/EraCore.Core/Shared/Runtime/Script/Loader/ErbIrCache.cs
+index a9c3d18..8e13678 100644
+--- a/EraCore.Core/Shared/Runtime/Script/Loader/ErbIrCache.cs
++++ b/EraCore.Core/Shared/Runtime/Script/Loader/ErbIrCache.cs
+@@ -53,7 +53,8 @@ internal static class ErbIrCache
+ {
+ 	private const string Magic = "ERIR";
+ 	/// <summary>IR 布局版本（IR 布局演进时自增，独立于引擎版本）。v2 = issues/12 M4 firstDir 清单区。</summary>
+-	private const int FormatVersion = 2;
++	// MISTBELL_PATCH_IR_VERSION：上游浮点解析与方言归一改变解析结果，旧缓存必须作废。
++	private const int FormatVersion = 4;
+ 	/// <summary>边界硬上限（design.md §8，v1 文本 IR 体积 &lt; 源总大小，估 &lt;80MB；eraTW 实测后微调）。超限即判废不生成。</summary>
+ 	internal const long MaxIrFileBytes = 200L * 1024 * 1024;
+ 
+diff --git a/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadScheduler.cs b/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadScheduler.cs
+index d0434d7..a01971a 100644
+--- a/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadScheduler.cs
++++ b/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadScheduler.cs
+@@ -136,6 +136,9 @@ internal sealed class ErbLoadScheduler
+ 				while (nextToStart < pending.Count && running.Count < window)
+ 				{
+ 					int idx = nextToStart++; // 闭包陷阱：捕获本迭代独立副本
++					// MISTBELL_PATCH_TRACE：崩溃点定位——记录每个开始解析的文件，
++					// 进程静默消失时日志最后一行就是嫌疑文件。
++					EmueraLog.Info("ErbLoadScheduler", $"start idx={idx} merged={merged} file={pending[idx].Filename}");
+ 					running[idx] = Task.Run(() => RunGenerateWorkerAsync(idx, pending[idx].Filename, pending[idx].File, ctx, cts.Token));
+ 				}
+ 				peakActive = Math.Max(peakActive, running.Count);
+diff --git a/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadStrategy.cs b/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadStrategy.cs
+index de57d34..954892a 100644
+--- a/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadStrategy.cs
++++ b/EraCore.Core/Shared/Runtime/Script/Loader/ErbLoadStrategy.cs
+@@ -29,6 +29,8 @@ internal sealed class ErbLoadStrategy
+ {
+ 	/// <summary>erb-loader-parallel 03：并行度的常量上限——窗口内产物同时驻留 = 上限文件数的解析产物
+ 	///（spec 实测 eraTW 规模 12 核理想并行度 ~8-10x，取 8）。默认度 = 核数，见 <see cref="ResolveDegree"/>。</summary>
++	// MISTBELL_PATCH_MEMORY：实测窗口 8→3 不降峰值（544MB vs 526MB）反而慢 2.5 倍，
++	// 说明内存来自已解析 AST 常驻而非并发峰值；恢复默认并发。
+ 	internal const int MaxParallelErbFiles = 8;
+ 
+ 	/// <summary>genmerge 阶段是否并行（文件级滑动窗口）。</summary>
+diff --git a/EraCore.Core/Shared/Runtime/Script/Loader/ErbMaterializer.cs b/EraCore.Core/Shared/Runtime/Script/Loader/ErbMaterializer.cs
+index 4bdf9bf..0a9d714 100644
+--- a/EraCore.Core/Shared/Runtime/Script/Loader/ErbMaterializer.cs
++++ b/EraCore.Core/Shared/Runtime/Script/Loader/ErbMaterializer.cs
+@@ -1,4 +1,4 @@
+-using MinorShift.Emuera.GameProc;
++﻿using MinorShift.Emuera.GameProc;
+ using MinorShift.Emuera.GameProc.Function;
+ using MinorShift.Emuera.GameView;
+ using MinorShift.Emuera.Runtime.Config;
+@@ -588,7 +588,71 @@ internal sealed class ErbMaterializer
+ 	/// 失败路径三态（源打不开 / 桩行已不在文件中 → ReparseFunction 返回 null）降级为占位报错：
+ 	/// 标记 IsError+ErrMes、清桩标记（停止重试），不抛新异常——该函数按「已定义但解析不可得」处理。
+ 	/// </summary>
++	// MISTBELL_LAZY_MATERIALIZE_WORKLIST：
++	// 运行期惰性物化用「线程内 Worklist」扁平化，杜绝重新入栈式递归。
++	//   1) 互递归（A 物化 → CALL B → 物化 B → CALL A）：A 仍在物化中（IsStub 未清），
++	//      嵌套调用只补签名 + 入队，不再压栈，死循环被彻底打断；
++	//   2) 超长单向链（A→B→C→…）：嵌套只入队，等外层退栈后由顶层 while 挨个物化，
++	//      物化栈深恒为 1。
++	// 仅本文件内状态，不改 FunctionLabelLine / ErbLoader，也不影响加载期 eager 路径。
++	[ThreadStatic]
++	private static Queue<FunctionLabelLine>? _materializeQueue;
++
++	[ThreadStatic]
++	private static HashSet<FunctionLabelLine>? _materializeQueued;
++
+ 	internal void MaterializeLabel(FunctionLabelLine stub)
++	{
++		if (stub == null || !stub.IsStub)
++			return; // 幂等
++
++		// 已处于物化过程中（由 ReparseFunction → setJumpTo → CallFunction 嵌套进来）：
++		// 只保证被调桩的签名可用，函数体物化排到队尾，稍后在栈深 1 的顶层循环里做。
++		if (_materializeQueue != null && _materializeQueued != null)
++		{
++			if (stub.IrBacked && stub.Arg == null)
++			{
++				try
++				{
++					ComputeSignature(stub);
++				}
++				catch
++				{
++					// 签名计算失败不在此抛：留给队尾 MaterializeLabelCore 走三态降级
++				}
++			}
++			if (_materializeQueued.Add(stub))
++				_materializeQueue.Enqueue(stub);
++			return;
++		}
++
++		var queue = new Queue<FunctionLabelLine>();
++		var queued = new HashSet<FunctionLabelLine>(ReferenceEqualityComparer.Instance);
++		_materializeQueue = queue;
++		_materializeQueued = queued;
++		try
++		{
++			queued.Add(stub);
++			queue.Enqueue(stub);
++			while (queue.TryDequeue(out FunctionLabelLine? current))
++			{
++				if (current == null || !current.IsStub)
++					continue;
++				MaterializeLabelCore(current);
++			}
++		}
++		finally
++		{
++			_materializeQueue = null;
++			_materializeQueued = null;
++		}
++	}
++
++	/// <summary>
++	/// MISTBELL_LAZY_MATERIALIZE_WORKLIST：单函数物化（原 <c>MaterializeLabel</c> 主体）。
++	/// 只允许由 <see cref="MaterializeLabel"/> 的顶层队列循环调用；内部再被嵌套触发的物化会被排队。
++	/// </summary>
++	private void MaterializeLabelCore(FunctionLabelLine stub)
+ 	{
+ 		if (!stub.IsStub)
+ 			return; // 幂等
+diff --git a/EraCore.Core/Shared/Runtime/Script/Loader/ErbThreePassParser.cs b/EraCore.Core/Shared/Runtime/Script/Loader/ErbThreePassParser.cs
+index ab8bdbd..7a7cf40 100644
+--- a/EraCore.Core/Shared/Runtime/Script/Loader/ErbThreePassParser.cs
++++ b/EraCore.Core/Shared/Runtime/Script/Loader/ErbThreePassParser.cs
+@@ -439,7 +439,9 @@ internal sealed class ErbThreePassParser
+ 					}
+ 					if (pairLine == null)
+ 					{
+-						ctx.Warn(string.Format(trerror.InvalidLoopInstruction.Text, func.Function.Name), func, 2, true, false);
++						// MISTBELL_PATCH_CONTINUE：画蛇添足版允许循环外 CONTINUE；
++						// 降为告警并留空跳转，运行期按 no-op 处理（不再中止解析）。
++						ctx.Warn(string.Format(trerror.InvalidLoopInstruction.Text, func.Function.Name), func, 1, false, false);
+ 						break;
+ 					}
+ 					func.JumpTo = pairLine;
+diff --git a/EraCore.Core/Shared/Runtime/Script/Statements/Instraction.Child.cs b/EraCore.Core/Shared/Runtime/Script/Statements/Instraction.Child.cs
+index 1a15f63..e73d80d 100644
+--- a/EraCore.Core/Shared/Runtime/Script/Statements/Instraction.Child.cs
++++ b/EraCore.Core/Shared/Runtime/Script/Statements/Instraction.Child.cs
+@@ -878,10 +878,14 @@ internal sealed partial class FunctionIdentifier
+ 			#region EE_INPUT機能拡張
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULT = arg.Def!.GetIntValue(exm);
++				// MISTBELL_PATCH_BINPUT_NRE：可跳过路径原来对 Mouse/Def 用了 null-forgiving，
++				// TITLE.ERB 这种省略可选参数的 BINPUT 会直接 NullReferenceException。
++				long skipValue = arg.Def != null ? arg.Def.GetIntValue(exm) : 0;
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = skipValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = arg.Def!.GetIntValue(exm);
++					GlobalStatic.VEvaluator.RESULT = skipValue;
+ 			}
+ 			else
+ 				exm.Console.WaitInput(req);
+@@ -933,10 +937,14 @@ internal sealed partial class FunctionIdentifier
+ 			#region EE_INPUT機能拡張
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULTS = arg.Def!.GetStrValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				string strValue = arg.Def != null ? arg.Def.GetStrValue(exm) : "";
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = strValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = arg.Def!.GetStrValue(exm);
++					GlobalStatic.VEvaluator.RESULTS = strValue;
+ 			}
+ 			else
+ 				exm.Console.WaitInput(req);
+@@ -998,10 +1006,14 @@ internal sealed partial class FunctionIdentifier
+ 			#region EE_INPUT機能拡張
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULT = arg.Def!.GetIntValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				long intValue = arg.Def != null ? arg.Def.GetIntValue(exm) : 0;
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = intValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = arg.Def!.GetIntValue(exm);
++					GlobalStatic.VEvaluator.RESULT = intValue;
+ 			}
+ 			else
+ 				exm.Console.WaitInput(req);
+@@ -1061,10 +1073,14 @@ internal sealed partial class FunctionIdentifier
+ 			#region EE_INPUT機能拡張
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULTS = arg.Def!.GetStrValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				string strValue = arg.Def != null ? arg.Def.GetStrValue(exm) : "";
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = strValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = arg.Def!.GetStrValue(exm);
++					GlobalStatic.VEvaluator.RESULTS = strValue;
+ 			}
+ 			else
+ 				exm.Console.WaitInput(req);
+@@ -1122,10 +1138,14 @@ internal sealed partial class FunctionIdentifier
+ 			#region EE_INPUT機能拡張
+ 			if (tinputarg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (tinputarg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULT = tinputarg.Def!.GetIntValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				long intValue = tinputarg.Def != null ? tinputarg.Def.GetIntValue(exm) : 0;
++				bool mouseClicked = tinputarg.Mouse != null && tinputarg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = intValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = tinputarg.Def!.GetIntValue(exm);
++					GlobalStatic.VEvaluator.RESULT = intValue;
+ 			}
+ 			else if (_noFocus)
+ 				exm.Console.WaitInputNoFocus(req);
+@@ -1177,10 +1197,14 @@ internal sealed partial class FunctionIdentifier
+ 			#region EE_INPUT機能拡張
+ 			if (tinputarg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (tinputarg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULTS = tinputarg.Def!.GetStrValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				string strValue = tinputarg.Def != null ? tinputarg.Def.GetStrValue(exm) : "";
++				bool mouseClicked = tinputarg.Mouse != null && tinputarg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = strValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = tinputarg.Def!.GetStrValue(exm);
++					GlobalStatic.VEvaluator.RESULTS = strValue;
+ 			}
+ 			else if (_noFocus)
+ 				exm.Console.WaitInputNoFocus(req);
+@@ -2245,7 +2269,11 @@ internal sealed partial class FunctionIdentifier
+ 	}
+ 	#endregion
+ 	#region EE_BINPUT
+-	private sealed class BINPUT_Instruction : AInstruction
++	// MISTBELL_PATCH_ESCAPED_NRE：EscapedParts 无 <div> 时为 null，原代码用 null-forgiving
++// 直接遍历 → eraOCG 的 TITLE.ERB:179 BINPUT 抛 NullReferenceException。
++private static readonly Dictionary<int, List<AConsoleDisplayNode>> EmptyEscapedParts = new();
++
++private sealed class BINPUT_Instruction : AInstruction
+ 	{
+ 		public BINPUT_Instruction()
+ 		{
+@@ -2279,10 +2307,14 @@ internal sealed partial class FunctionIdentifier
+ 			int count = 0;
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULT = arg.Def!.GetIntValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				long intValue = arg.Def != null ? arg.Def.GetIntValue(exm) : 0;
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = intValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = arg.Def!.GetIntValue(exm);
++					GlobalStatic.VEvaluator.RESULT = intValue;
+ 			}
+ 			else
+ 			{
+@@ -2298,7 +2330,7 @@ internal sealed partial class FunctionIdentifier
+ 				}
+ 			loopep:
+ 				List<AConsoleDisplayNode> ep;
+-				foreach (var value in exm.Console.EscapedParts!)
++				foreach (var value in exm.Console.EscapedParts ?? EmptyEscapedParts)
+ 				{
+ 					ep = value.Value;
+ 					foreach (var part in ep)
+@@ -2382,10 +2414,14 @@ internal sealed partial class FunctionIdentifier
+ 			int count = 0;
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULTS = arg.Def!.GetStrValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				string strValue = arg.Def != null ? arg.Def.GetStrValue(exm) : "";
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = strValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = arg.Def!.GetStrValue(exm);
++					GlobalStatic.VEvaluator.RESULTS = strValue;
+ 			}
+ 			else
+ 			{
+@@ -2401,7 +2437,7 @@ internal sealed partial class FunctionIdentifier
+ 				}
+ 			loopep:
+ 				List<AConsoleDisplayNode> ep;
+-				foreach (var value in exm.Console.EscapedParts!)
++				foreach (var value in exm.Console.EscapedParts ?? EmptyEscapedParts)
+ 				{
+ 					ep = value.Value;
+ 					foreach (var part in ep)
+@@ -2476,10 +2512,14 @@ internal sealed partial class FunctionIdentifier
+ 			int count = 0;
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULT = arg.Def!.GetIntValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				long intValue = arg.Def != null ? arg.Def.GetIntValue(exm) : 0;
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = intValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULT_ARRAY[1] = arg.Def!.GetIntValue(exm);
++					GlobalStatic.VEvaluator.RESULT = intValue;
+ 			}
+ 			else
+ 			{
+@@ -2495,7 +2535,7 @@ internal sealed partial class FunctionIdentifier
+ 				}
+ 			loopep:
+ 				List<AConsoleDisplayNode> ep;
+-				foreach (var value in exm.Console.EscapedParts!)
++				foreach (var value in exm.Console.EscapedParts ?? EmptyEscapedParts)
+ 				{
+ 					ep = value.Value;
+ 					foreach (var part in ep)
+@@ -2579,10 +2619,14 @@ internal sealed partial class FunctionIdentifier
+ 			int count = 0;
+ 			if (arg.CanSkip != null && GlobalStatic.Console.MesSkip)
+ 			{
+-				if (arg.Mouse!.GetIntValue(exm) == 0)
+-					GlobalStatic.VEvaluator.RESULTS = arg.Def!.GetStrValue(exm);
++				// MISTBELL_PATCH_INPUT_NRE：可跳过分支原来对 Mouse/Def 用了 null-forgiving，
++				// 省略可选参数的 INPUT/BINPUT 会直接 NullReferenceException。
++				string strValue = arg.Def != null ? arg.Def.GetStrValue(exm) : "";
++				bool mouseClicked = arg.Mouse != null && arg.Mouse.GetIntValue(exm) != 0;
++				if (mouseClicked)
++					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = strValue;
+ 				else
+-					GlobalStatic.VEvaluator.RESULTS_ARRAY[1] = arg.Def!.GetStrValue(exm);
++					GlobalStatic.VEvaluator.RESULTS = strValue;
+ 			}
+ 			else
+ 			{
+@@ -2598,7 +2642,7 @@ internal sealed partial class FunctionIdentifier
+ 				}
+ 			loopep:
+ 				List<AConsoleDisplayNode> ep;
+-				foreach (var value in exm.Console.EscapedParts!)
++				foreach (var value in exm.Console.EscapedParts ?? EmptyEscapedParts)
+ 				{
+ 					ep = value.Value;
+ 					foreach (var part in ep)
+@@ -3473,7 +3517,9 @@ internal sealed partial class FunctionIdentifier
+ 		{
+ 			////BREAKのJUMP先はRENDまたはNEXT。そのジャンプ先であるREPEATかFORをiLineに代入。
+ 			//1.723 仕様変更。BREAKのJUMP先にはREPEAT、FOR、WHILEを記憶する。そのJUMP先が本当のJUMP先。
+-			InstructionLine jumpTo = (InstructionLine)func.JumpTo;
++			// MISTBELL_PATCH_CONTINUE：循环外 CONTINUE 没有目标，按 no-op 处理。
++			if (func.JumpTo is not InstructionLine jumpTo)
++				return;
+ 			InstructionLine iLine = (InstructionLine)jumpTo.JumpTo;
+ 			//WHILEとDOはカウンタがないので、即ジャンプ
+ 			if (jumpTo.FunctionCode != FunctionCode.WHILE && jumpTo.FunctionCode != FunctionCode.DO)
+diff --git a/EraCore.Core/Shared/Runtime/Utils/EncodingHandler.cs b/EraCore.Core/Shared/Runtime/Utils/EncodingHandler.cs
+index 5ea116f..e3be349 100644
+--- a/EraCore.Core/Shared/Runtime/Utils/EncodingHandler.cs
++++ b/EraCore.Core/Shared/Runtime/Utils/EncodingHandler.cs
+@@ -1,6 +1,7 @@
+ using MinorShift.Emuera.Files;
+ using System;
+ using System.Collections.Generic;
++using System.Buffers;
+ using System.IO;
+ using System.Text;
+ 
+@@ -29,16 +30,29 @@ public static class EncodingHandler
+ 			int bomLen = bomEnc == UTF8BOMEncoding ? 3 : 2;
+ 			return SplitLines(bomEnc.GetString(bytes, bomLen, bytes.Length - bomLen));
+ 		}
+-		// 无 BOM：尝试 UTF-8（严格模式，遇无效字节抛 DecoderFallbackException）
+ 		try
+ 		{
+ 			return SplitLines(UTF8Encoding.GetString(bytes));
+ 		}
+ 		catch (DecoderFallbackException)
+ 		{
+-			// UTF-8 失败 → 假设 SHIFT-JIS（CP 932 对绝大多数日文文件可解码）
+-			return SplitLines(shiftjisEncoding.GetString(bytes));
+ 		}
++		// MISTBELL_PATCH_LANG_ENCODING：中文包（GBK）按语言编码严格解码
++		if (TryGetLanguageEncoding() is { } langEncoding)
++		{
++			try
++			{
++				var strict = Encoding.GetEncoding(
++					langEncoding.CodePage,
++					EncoderFallback.ReplacementFallback,
++					DecoderFallback.ExceptionFallback);
++				return SplitLines(strict.GetString(bytes));
++			}
++			catch (DecoderFallbackException)
++			{
++			}
++		}
++		return SplitLines(shiftjisEncoding.GetString(bytes));
+ 	}
+ 
+ 	/// <summary>
+@@ -72,6 +86,24 @@ public static class EncodingHandler
+ 		return lines.ToArray();
+ 	}
+ 
++	/// <summary>
++	/// 当前语言对应的 ANSI 编码；未初始化（如读取 emuera.config 之前）返回 null。
++	/// 日文（CP932）与 SJIS 兜底同码，直接返回 null 交给上层走 SJIS。
++	/// </summary>
++	private static Encoding? TryGetLanguageEncoding()
++	{
++		try
++		{
++			var langEncoding = LangManager.CurrentEncoding;
++			if (langEncoding != null && langEncoding.CodePage != shiftjisEncoding.CodePage)
++				return langEncoding;
++		}
++		catch
++		{
++		}
++		return null;
++	}
++
+ 	/// <summary>从已读取的字节判断 BOM、UTF-8 或 Shift-JIS，供 SAF 调用方避免回退到本地 File API。</summary>
+ 	public static Encoding DetectEncoding(byte[] bytes)
+ 	{
+@@ -89,29 +121,74 @@ public static class EncodingHandler
+ 		}
+ 	}
+ 
++	private const int StreamProbeSize = 64 * 1024;
++	private static readonly UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
++
+ 	public static Encoding DetectEncoding(Stream stream)
+ 	{
+-		var pos = stream.Position;
++		// 零大对象分配：只读 64KB 窗口判断编码，绝不整条流读入内存。
++		// 存档列表会逐个打开 .sav，整读会把「打开加载画面」拖成秒级卡顿。
++		bool canSeek = stream.CanSeek;
++		long savedPos = canSeek ? stream.Position : 0;
++		byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamProbeSize);
+ 		try
+ 		{
+-			using var sr = new StreamReader(stream, UTF8Encoding, true, -1, true);
+-			sr.Peek();
+-			if (!UTF8Encoding.Equals(sr.CurrentEncoding))
+-			{
+-				stream.Seek(pos, SeekOrigin.Begin);
+-				return sr.CurrentEncoding;
+-			}
+-			sr.ReadToEnd();
+-			sr.Dispose();
+-			stream.Seek(pos, SeekOrigin.Begin);
+-			return UTF8Encoding;
++			int read = stream.ReadAtLeast(buffer.AsSpan(0, StreamProbeSize), StreamProbeSize, throwOnEndOfStream: false);
++			if (read == 0)
++				return Encoding.UTF8;
++			var raw = buffer.AsSpan(0, read);
++			if (read >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
++				return Encoding.UTF8;
++			if (read >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
++				return Encoding.Unicode;
++			if (read >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
++				return Encoding.BigEndianUnicode;
++			// 截断到行边界，避免多字节字符被腰斩
++			int lastNl = raw.LastIndexOf((byte)'\n');
++			if (read == StreamProbeSize && lastNl > 0)
++				raw = raw.Slice(0, lastNl + 1);
++			return DetectNonBomEncoding(raw);
+ 		}
+ 		catch
+ 		{
+-			stream.Seek(pos, SeekOrigin.Begin);
+ 			return shiftjisEncoding;
+ 		}
++		finally
++		{
++			ArrayPool<byte>.Shared.Return(buffer);
++			if (canSeek)
++				stream.Position = savedPos;
++		}
++	}
++
++	private static Encoding DetectNonBomEncoding(ReadOnlySpan<byte> sample)
++	{
++		try
++		{
++			StrictUtf8.GetCharCount(sample);
++			return Encoding.UTF8;
++		}
++		catch (DecoderFallbackException)
++		{
++		}
++		if (TryGetLanguageEncoding() is { } langEncoding)
++		{
++			try
++			{
++				var strict = Encoding.GetEncoding(
++					langEncoding.CodePage,
++					EncoderFallback.ReplacementFallback,
++					DecoderFallback.ExceptionFallback);
++				strict.GetCharCount(sample);
++				return langEncoding;
++			}
++			catch (DecoderFallbackException)
++			{
++			}
++		}
++		return shiftjisEncoding;
+ 	}
++
+ 	public static Encoding GetEncoding(int codePage)
+ 	{
+ 		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+diff --git a/EraCore.Core/Shared/Runtime/Utils/LangManager.cs b/EraCore.Core/Shared/Runtime/Utils/LangManager.cs
+index 794d63a..aa3ecdc 100644
+--- a/EraCore.Core/Shared/Runtime/Utils/LangManager.cs
++++ b/EraCore.Core/Shared/Runtime/Utils/LangManager.cs
+@@ -7,6 +7,9 @@ internal static class LangManager
+ {
+ 	static Encoding lang = null!;
+ 
++	// MISTBELL_PATCH_LANG_ENCODING：给 EncodingHandler 暴露当前语言编码。
++	internal static Encoding? CurrentEncoding => lang;
++
+ 	public static void setEncode(int code)
+ 	{
+ 		Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+diff --git a/EraCore.Core/Shared/Runtime/Utils/SafCompat.cs b/EraCore.Core/Shared/Runtime/Utils/SafCompat.cs
+index 71bfe26..6e0b84d 100644
+--- a/EraCore.Core/Shared/Runtime/Utils/SafCompat.cs
++++ b/EraCore.Core/Shared/Runtime/Utils/SafCompat.cs
+@@ -25,32 +25,52 @@ internal static class SafCompat
+         return acc;
+     }
+ 
++    // MISTBELL_PATCH_CASE_INSENSITIVE：本地路径也回退到 accessor 的逐段大小写容错。
++    // 引擎对固定名资源用硬编码大写（TALENT.CSV 推导 TALENT.als），而 eraTW 包里真实名是
++    // Talent.als；Android 私有目录区分大小写，裸 File.Exists 恒 false → 别名表不加载
++    // → 「音楽知識/愛欲/反発刻印」等中文关键字全部报「无法解析的标识符」。
+     internal static bool FileExists(string path)
+     {
+-        if (!IsContentUri(path)) return File.Exists(path);
+-        return Program.DirAccessor.FileExists(path);
++        if (IsContentUri(path)) return Program.DirAccessor.FileExists(path);
++        if (File.Exists(path)) return true;
++        return Program.DirAccessor?.FileExists(path) ?? false;
+     }
+ 
+     internal static bool DirectoryExists(string path)
+     {
+-        if (!IsContentUri(path)) return Directory.Exists(path);
+-        return Program.DirAccessor.DirectoryExists(path);
++        if (IsContentUri(path)) return Program.DirAccessor.DirectoryExists(path);
++        if (Directory.Exists(path)) return true;
++        return Program.DirAccessor?.DirectoryExists(path) ?? false;
+     }
+ 
+     internal static string ReadAllText(string path)
+     {
+-        if (!IsContentUri(path)) return File.ReadAllText(path);
+-        return Program.DirAccessor.ReadAllText(path);
++        // MISTBELL_PATCH_CASE_INSENSITIVE：FileExists 已容错，读也必须容错，
++        // 否则「存在判定通过、紧接着 ReadAllText 抛 FileNotFound」。
++        if (IsContentUri(path)) return Program.DirAccessor.ReadAllText(path);
++        if (File.Exists(path)) return File.ReadAllText(path);
++        return Program.DirAccessor?.ReadAllText(path) ?? File.ReadAllText(path);
+     }
+ 
+     internal static string ReadAllText(string path, Encoding encoding)
+     {
+-        if (!IsContentUri(path)) return File.ReadAllText(path, encoding);
+-        // DirAccessor 当前按字节读；编码由调用方已 Detect 时仍走文本流
+-        using var stream = OpenRead(path)
+-            ?? throw new FileNotFoundException($"SAF file not found: {path}", path);
+-        using var reader = new StreamReader(stream, encoding, detectEncodingFromByteOrderMarks: true);
+-        return reader.ReadToEnd();
++        if (IsContentUri(path))
++        {
++            using var stream = OpenRead(path)
++                ?? throw new FileNotFoundException($"SAF file not found: {path}", path);
++            using var reader = new StreamReader(stream, encoding, detectEncodingFromByteOrderMarks: true);
++            return reader.ReadToEnd();
++        }
++        if (File.Exists(path))
++            return File.ReadAllText(path, encoding);
++        // MISTBELL_PATCH_CASE_INSENSITIVE：大小写不一致时走 accessor
++        using (var resolved = Program.DirAccessor?.OpenRead(path))
++        {
++            if (resolved == null)
++                return File.ReadAllText(path, encoding);
++            using var reader = new StreamReader(resolved, encoding, detectEncodingFromByteOrderMarks: true);
++            return reader.ReadToEnd();
++        }
+     }
+ 
+     internal static void WriteAllText(string path, string contents, Encoding encoding)
+@@ -86,9 +106,9 @@ internal static class SafCompat
+     /// <summary>打开只读流；不存在返回 null。</summary>
+     internal static Stream? OpenRead(string path)
+     {
+-        if (!IsContentUri(path))
+-            return File.Exists(path) ? File.OpenRead(path) : null;
+-        return Program.DirAccessor.OpenRead(path);
++        if (IsContentUri(path)) return Program.DirAccessor.OpenRead(path);
++        if (File.Exists(path)) return File.OpenRead(path);
++        return Program.DirAccessor?.OpenRead(path);
+     }
+ 
+     /// <summary>
+@@ -103,15 +123,22 @@ internal static class SafCompat
+ 
+     internal static byte[]? ReadAllBytes(string path)
+     {
+-        if (!IsContentUri(path)) return File.ReadAllBytes(path);
+-        return Program.DirAccessor.ReadAllBytes(path);
++        if (IsContentUri(path)) return Program.DirAccessor.ReadAllBytes(path);
++        if (File.Exists(path)) return File.ReadAllBytes(path);
++        return Program.DirAccessor?.ReadAllBytes(path) ?? File.ReadAllBytes(path);
+     }
+ 
+     internal static string[] ReadAllLines(string path)
+     {
+-        if (!IsContentUri(path)) return File.ReadAllLines(path);
+-        return EncodingHandler.ReadAllLinesFromBytes(
+-            Program.DirAccessor.ReadAllBytes(path) ?? []);
++        // IGameDirAccessor 没有 ReadAllLines：走 ReadAllBytes + 统一的行分割/编码探测。
++        if (IsContentUri(path))
++            return EncodingHandler.ReadAllLinesFromBytes(Program.DirAccessor.ReadAllBytes(path) ?? []);
++        if (File.Exists(path))
++            return File.ReadAllLines(path);
++        var bytes = Program.DirAccessor?.ReadAllBytes(path);
++        return bytes != null
++            ? EncodingHandler.ReadAllLinesFromBytes(bytes)
++            : File.ReadAllLines(path);
+     }
+ 
+     internal static FileAttributes GetAttributes(string path)
+diff --git a/EraCore.Core/Shared/UI/Game/HtmlManager.cs b/EraCore.Core/Shared/UI/Game/HtmlManager.cs
+index d4810fe..d211a3a 100644
+--- a/EraCore.Core/Shared/UI/Game/HtmlManager.cs
++++ b/EraCore.Core/Shared/UI/Game/HtmlManager.cs
+@@ -4,6 +4,7 @@ using MinorShift.Emuera.Runtime.Config;
+ using MinorShift.Emuera.Runtime.Script.Parser;
+ using MinorShift.Emuera.Runtime.Script.Statements.Expression;
+ using MinorShift.Emuera.Runtime.Utils;
++using MinorShift.Emuera.Terminal;
+ using MinorShift.Emuera.Runtime.Utils.EvilMask;
+ using System;
+ using System.Collections.Generic;
+@@ -46,18 +47,31 @@ internal static class HtmlManager
+ 	#region EM_私家版_HtmlManager機能拡張
+ 	public static int HtmlLength(string s)
+ 	{
++		// MISTBELL_PATCH_HTML_PERF：HTML_STRINGLEN 在渲染循环里对同一批字符串反复测量，
++		// 每次都要完整解析 HTML。加一个小容量缓存。
++		if (htmlLengthCache.TryGetValue(s, out int cached))
++			return cached;
+ 		ConsoleDisplayLine[] lines = Html2DisplayLine(s, GlobalStatic.Console.StrMeasure, null!);
+ 		int len = 0;
+-		if (lines.Length <= 0) return 0;
+-		foreach (var btn in lines[0].Buttons) len += btn.Width;
++		if (lines.Length > 0)
++		{
++			foreach (var btn in lines[0].Buttons) len += btn.Width;
++		}
++		if (htmlLengthCache.Count > 2048)
++			htmlLengthCache.Clear();
++		htmlLengthCache[s] = len;
+ 		return len;
+ 	}
++
++	private static readonly Dictionary<string, int> htmlLengthCache = new(256);
+ 	private static int GetSubStr(string pref, string suff, string s, ref int lmax)
+ 	{
+ 		int len = 0, i;
+ 		for (i = 0; i < s.Length; i++)
+ 		{
+-			int t = HtmlLength(pref + s[i] + suff);
++			// MISTBELL_PATCH_HTML_PERF：原来对每个字符都拼一次 HTML 再完整解析一遍（O(n²)），
++			// 设置界面这种长 HTML 行会直接卡住。样式标签本身不产生宽度，直接按字符宽度算。
++			int t = TerminalDisplayWidth.GetDisplayWidth(s[i].ToString());
+ 			if (len + t > lmax)
+ 			{
+ 				i--;
+@@ -226,6 +240,9 @@ internal static class HtmlManager
+ 		public int Color = -1;
+ 		public int BColor = -1;
+ 		public string FontName = null!;
++		// MISTBELL_PATCH_HTML_SIZE：eraTW 的魔改 UI 用 <font size="N"> 指定字号。
++		// 引擎无渲染层，这里只做语法接受与数值校验，字号由前端按需使用。
++		public int Size = -1;
+ 		//public int PointX = 0;
+ 		//public bool PointXisLocked = false;
+ 	}
+@@ -1427,6 +1444,17 @@ internal static class HtmlManager
+ 									throw new CodeEE(string.Format(trerror.DuplicateAttribute.Text, tag, word.Code));
+ 								font.FontName = attrValue;
+ 								break;
++							case "size":
++								{
++									// MISTBELL_PATCH_HTML_SIZE：eraTW 魔改 UI 依赖该属性。
++									if (font.Size >= 0)
++										throw new CodeEE(string.Format(trerror.DuplicateAttribute.Text, tag, word.Code));
++									string raw = attrValue.Trim().TrimEnd('p', 'P', 'x', 'X').Trim();
++									if (!double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double sz))
++										throw new CodeEE(string.Format(trerror.AttributeCanNotInterpretNum.Text, tag, word.Code));
++									font.Size = (int)Math.Round(sz);
++									break;
++								}
+ 							//case "pos":
+ 							//	{
+ 							//		//throw new NotImplCodeEE();
+diff --git a/EraCore.Core/UI/Game/Console/ConsolePrintManager.cs b/EraCore.Core/UI/Game/Console/ConsolePrintManager.cs
+index d3d0f7c..d5151a4 100644
+--- a/EraCore.Core/UI/Game/Console/ConsolePrintManager.cs
++++ b/EraCore.Core/UI/Game/Console/ConsolePrintManager.cs
+@@ -460,7 +460,14 @@ internal sealed class ConsolePrintManager
+                 ConsoleDisplayLine[] dispList = _console.printBuffer.Flush(_console.stringMeasure, _state.force_temporary);
+                 AddRangeDisplayLine(dispList);
+             }
+-            AddRangeDisplayLine(HtmlManager.Html2DisplayLine(str, _console.stringMeasure, _console));
++            // MISTBELL_PATCH_HTML_PROFILE：设置界面这类整屏 <div> 的 HTML 解析耗时不明，
++            // 超过 30ms 就记一条，用于定位「点 OPTION 后卡住」到底卡在解析还是脚本。
++            var htmlSw = System.Diagnostics.Stopwatch.StartNew();
++            var parsed = HtmlManager.Html2DisplayLine(str, _console.stringMeasure, _console);
++            htmlSw.Stop();
++            if (htmlSw.ElapsedMilliseconds >= 30)
++                EmueraLog.Warn("Perf", $"HTML2DisplayLine {htmlSw.ElapsedMilliseconds}ms len={str.Length} lines={parsed.Length}");
++            AddRangeDisplayLine(parsed);
+         }
+         _console.RefreshStrings(false);
+     }
+@@ -689,6 +696,21 @@ internal sealed class ConsolePrintManager
+         int column = 0;
+         foreach (var btn in line.Buttons)
+         {
++            // MISTBELL_PATCH_DIV：<div> 部件的文字与按钮在 Children 里，
++            // 通用分支只取 node.Text（空串）→ 整个 div 界面在协议里变成空白，
++            // 前端表现就是「点设置后黑屏」。这里把子行拍平追加，保留按钮。
++            if (btn.StrArray.Any(n => n is ConsoleDivPart))
++            {
++                foreach (var node in btn.StrArray)
++                {
++                    if (node is not ConsoleDivPart div)
++                        continue;
++                    foreach (var childLine in div.Children)
++                        ops.AddRange(BuildPrintOpsForLine(childLine, defaultFontName));
++                }
++                continue;
++            }
++
+             var segments = new List<PrintSegment>();
+             foreach (var node in btn.StrArray)
+             {

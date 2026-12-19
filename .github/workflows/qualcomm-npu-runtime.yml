@@ -1,0 +1,363 @@
+name: Qualcomm HTP V75 Runtime Package
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "mistbell-v3/**"
+      - ".github/scripts/package-litertlm-qualcomm-runtime.sh"
+      - ".github/workflows/qualcomm-npu-runtime.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qualcomm-npu-runtime-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-sm8650-runtime:
+    name: Build and package SM8650 HTP V75 dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MISTBELL_DEV_KEYSTORE: ${{ github.workspace }}/.github/keys/mistbell-dev.jks
+      MISTBELL_DEV_KEYSTORE_PASSWORD: mistbelldev
+      MISTBELL_DEV_KEY_ALIAS: mistbell-dev
+      MISTBELL_DEV_KEY_PASSWORD: mistbelldev
+    steps:
+      - name: Checkout Mistbell source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Checkout the pinned LiteRT-LM source
+        uses: actions/checkout@v4
+        with:
+          repository: google-ai-edge/LiteRT-LM
+          ref: v0.18.0
+          path: upstream/litert-lm
+          fetch-depth: 0
+
+      - name: Free disk space for Bazel + QAIRT SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== before =="; df -h / /mnt 2>/dev/null || df -h /
+          sudo rm -rf /usr/share/dotnet /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/local/lib/android/sdk/emulator /usr/local/lib/android/sdk/system-images || true
+          sudo rm -rf /usr/local/lib/android/sdk/ndk/* || true
+          sudo rm -rf /usr/local/lib/android/sdk/ndk-bundle || true
+          docker image prune -af || true
+          sudo mkdir -p /mnt/bazel-output /mnt/bazel-cache || true
+          sudo chown -R "$USER":"$USER" /mnt/bazel-output /mnt/bazel-cache || true
+          echo "== after =="; df -h / /mnt 2>/dev/null || df -h /
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -x "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" || find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools" -type f -name sdkmanager -print -quit | grep -q sdkmanager
+
+      - name: Install pinned Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager_path="$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          test -n "$sdkmanager_path"
+          "$sdkmanager_path" "ndk;28.1.13356709" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.1.13356709" >> "$GITHUB_ENV"
+          test -f "$ANDROID_SDK_ROOT/ndk/28.1.13356709/README.md"
+
+      - name: Set up Bazelisk
+        uses: bazelbuild/setup-bazelisk@v3
+
+      - name: Record exact source and SDK provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Mistbell source: $(git rev-parse HEAD)"
+          echo "LiteRT-LM source: $(git -C upstream/litert-lm rev-parse HEAD)"
+          echo "LiteRT-LM tag: v0.18.0"
+          echo "Android NDK: 28.1.13356709 (r28b)"
+
+      - name: Build the Qualcomm Dispatch plugin from the pinned LiteRT-LM tree
+        working-directory: upstream/litert-lm
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel --output_user_root=/mnt/bazel-output \
+            build --repository_cache=/mnt/bazel-cache/repo \
+            --config=android_arm64 @litert//litert/vendors/qualcomm/dispatch:dispatch_api_so
+
+      - name: Locate the exact QAIRT SDK and Dispatch build outputs
+        id: runtime
+        shell: bash
+        working-directory: upstream/litert-lm
+        run: |
+          set -euo pipefail
+          dispatch="$(find -L bazel-bin bazel-out -type f -name 'libLiteRtDispatch_Qualcomm.so' -print -quit 2>/dev/null || true)"
+          if [[ -z "$dispatch" ]]; then
+            dispatch="$(find -L . -type f -name 'libLiteRtDispatch_Qualcomm.so' -print -quit)"
+          fi
+          test -n "$dispatch" && test -s "$dispatch"
+
+          qnn_system="$(find -L . -type f -path '*/lib/aarch64-android/libQnnSystem.so' -print -quit)"
+          test -n "$qnn_system" && test -s "$qnn_system"
+          qairt_root="${qnn_system%/lib/aarch64-android/libQnnSystem.so}"
+          test -s "$qairt_root/lib/aarch64-android/libQnnHtp.so"
+          test -s "$qairt_root/lib/aarch64-android/libQnnHtpPrepare.so"
+          test -s "$qairt_root/lib/hexagon-v75/unsigned/libQnnHtpV75Skel.so"
+
+          qairt_workspace="$(find -L . -type f -path '*/third_party/qairt/workspace.bzl' -print -quit || true)"
+          if [[ -z "$qairt_workspace" ]]; then
+            echo "Cannot locate the pinned QAIRT workspace declaration in the v0.18.0 LiteRT-LM dependency tree." >&2
+            exit 1
+          fi
+          qairt_version="$(grep -oE 'strip_prefix = "qairt/[^"]+"' "$qairt_workspace" | head -n 1 | cut -d/ -f2 | tr -d '" ')"
+          test -n "$qairt_version" || { echo "Cannot parse the QAIRT version pinned by upstream." >&2; exit 1; }
+          echo "qairt_root=$PWD/${qairt_root#./}" >> "$GITHUB_OUTPUT"
+          echo "dispatch_so=$PWD/${dispatch#./}" >> "$GITHUB_OUTPUT"
+          echo "qairt_version=$qairt_version" >> "$GITHUB_OUTPUT"
+          echo "QAIRT root found: $qairt_root (pinned version $qairt_version)"
+          echo "Dispatch plugin found: $dispatch"
+          sha256sum "$qnn_system" "$dispatch"
+
+      # Keep GPU available for portable-model fallback in the same device-test APK.
+      # The Qualcomm model itself remains NPU-only; this packages both runtime families
+      # without changing the model/backend safety policy.
+      - name: Package pinned LiteRT-LM GPU runtime
+        shell: bash
+        run: bash .github/scripts/package-litertlm-gpu-runtime.sh
+
+      - name: Stage the Qualcomm HTP V75 runtime into the Android project
+        shell: bash
+        env:
+          QUALCOMM_QAIRT_ROOT: ${{ steps.runtime.outputs.qairt_root }}
+          QUALCOMM_QAIRT_VERSION: ${{ steps.runtime.outputs.qairt_version }}
+          LITERT_QUALCOMM_DISPATCH_SO: ${{ steps.runtime.outputs.dispatch_so }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package-litertlm-qualcomm-runtime.sh
+
+      - name: Build arm64 APK with Qualcomm runtime payload
+        shell: bash
+        env:
+          # Gradle's packageQualcommNpuRuntime Exec task runs in a separate process;
+          # pass the SDK locations into this step too, not only the earlier staging step.
+          QUALCOMM_QAIRT_ROOT: ${{ steps.runtime.outputs.qairt_root }}
+          QUALCOMM_QAIRT_VERSION: ${{ steps.runtime.outputs.qairt_version }}
+          LITERT_QUALCOMM_DISPATCH_SO: ${{ steps.runtime.outputs.dispatch_so }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew -p mistbell-v3 :app:assembleDebug -PenableQualcommNpuRuntime=true -PenableVectorNeon=true --no-daemon --no-parallel
+
+      - name: Audit native library dependencies in the final APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$(find mistbell-v3/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$apk" && test -s "$apk"
+          audit_dir="$RUNNER_TEMP/qualcomm-apk-native-audit"
+          mkdir -p "$audit_dir"
+          unzip -q "$apk" 'lib/arm64-v8a/*.so' -d "$audit_dir"
+          extracted="$audit_dir/lib/arm64-v8a"
+          host_libs="$audit_dir/host-arm64"
+          mkdir -p "$host_libs"
+          shopt -s nullglob
+          dsp_skeletons=("$extracted"/libQnnHtpV75*Skel.so)
+          test "${#dsp_skeletons[@]}" -gt 0 || { echo "No Qualcomm HTP V75 DSP skeleton found in the APK." >&2; exit 1; }
+          for library in "$extracted"/*.so; do
+            case "$(basename "$library")" in
+              libQnnHtpV75*Skel.so) ;; # Hexagon DSP ELF, not an Android AArch64 host library.
+              *) cp "$library" "$host_libs/" ;;
+            esac
+          done
+          bash .github/scripts/audit-native-libraries.sh "$host_libs"
+          for skeleton in "${dsp_skeletons[@]}"; do
+            readelf -h "$skeleton" | grep -Eq "Machine:[[:space:]]*QUALCOMM DSP6 Processor" || {
+              echo "Expected a Qualcomm DSP6/V75 skeleton, got an unexpected ELF architecture: $skeleton" >&2
+              exit 1
+            }
+            echo "Verified Qualcomm DSP skeleton architecture: $(basename "$skeleton")"
+          done
+
+      - name: Verify APK contains the staged runtime and record hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$(find mistbell-v3/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$apk" && test -s "$apk"
+          mkdir -p build-artifacts
+          cp "$apk" build-artifacts/
+          unzip -Z1 "$apk" > build-artifacts/apk-entries.txt
+          inventory="mistbell-v3/app/src/main/assets/native-runtime/qualcomm-sm8650-inventory.txt"
+          test -s "$inventory"
+          while read -r library size; do
+            test -n "$library" || continue
+            grep -Fxq "lib/arm64-v8a/$library" build-artifacts/apk-entries.txt || {
+              echo "APK is missing staged runtime library: $library" >&2
+              exit 1
+            }
+          done < "$inventory"
+
+          # Verify the GPU plugins are present and byte-for-byte match the pinned upstream
+          # prebuilt manifest, so the device APK cannot silently regress to CPU-only packaging.
+          gpu_checksums="$RUNNER_TEMP/litertlm-gpu.sha256"
+          unzip -p "$apk" assets/native-runtime/litertlm-gpu.sha256 > "$gpu_checksums"
+          test -s "$gpu_checksums"
+          gpu_count=0
+          while read -r expected name; do
+            [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]
+            [[ "$name" =~ ^[A-Za-z0-9._+-]+\.so$ ]]
+            actual="$(unzip -p "$apk" "lib/arm64-v8a/$name" | sha256sum | awk '{print $1}')"
+            [[ "$actual" == "$expected" ]] || {
+              echo "Packaged GPU runtime hash mismatch for $name" >&2
+              exit 1
+            }
+            gpu_count=$((gpu_count + 1))
+          done < "$gpu_checksums"
+          test "$gpu_count" -eq 7 || {
+            echo "Expected 7 reviewed LiteRT-LM GPU libraries; found $gpu_count." >&2
+            exit 1
+          }
+          echo "Verified all $gpu_count pinned LiteRT-LM GPU library hashes inside the device APK."
+
+          (cd build-artifacts && sha256sum *.apk | tee SHA256SUMS.txt)
+          {
+            echo "mistbell_source_sha=$(git rev-parse HEAD)"
+            echo "litert_lm_tag=v0.18.0"
+            echo "litert_lm_sha=$(git -C upstream/litert-lm rev-parse HEAD)"
+            echo "android_ndk=28.1.13356709"
+            echo "runtime_status=packaged_not_device_verified"
+            echo "npu_status=disabled_until_real_sm8650_inference"
+          } > build-artifacts/SOURCE.txt
+      - name: Upload SM8650 device-test APK and provenance
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: mistbell-sm8650-htp-v75-device-test-${{ github.run_number }}
+          path: |
+            build-artifacts/*.apk
+            build-artifacts/SHA256SUMS.txt
+            build-artifacts/SOURCE.txt
+            build-artifacts/apk-entries.txt
+            mistbell-v3/app/src/main/assets/native-runtime/qualcomm-sm8650.properties
+            mistbell-v3/app/src/main/assets/native-runtime/qualcomm-sm8650.sha256
+            mistbell-v3/app/src/main/assets/native-runtime/qualcomm-sm8650-inventory.txt
+            mistbell-v3/app/src/main/assets/native-runtime/litertlm-gpu.properties
+            mistbell-v3/app/src/main/assets/native-runtime/litertlm-gpu.sha256
+            mistbell-v3/app/src/main/assets/native-runtime/litertlm-gpu-inventory.txt
+            mistbell-v3/app/src/main/assets/native-runtime/LITERT_LM_LICENSE.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      # ── 单包：把 .NET 引擎注进 NPU APK 的同一套流程 ─────────────────────────
+      # 产物是「一个 APK 同时含 NPU 运行时 + Emuera 引擎」，供真机直接覆盖安装。
+      - name: Setup .NET 10 for merged package
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+          dotnet-quality: "ga"
+
+      - name: Fetch era engine sources
+        run: |
+          set -e
+          rm -rf era-engine/upstream
+          git init era-engine/upstream
+          cd era-engine/upstream
+          git remote add origin https://github.com/LaoBro/era-core.git
+          git fetch --depth 1 origin 29ae62179245b75e0a61e07198ccaa6eaf638fb7
+          git checkout -q FETCH_HEAD
+
+      - name: Apply EraCore patches (encoding / case-insensitive / float literals)
+        run: git -C era-engine/upstream apply "$GITHUB_WORKSPACE/era-engine/patches/eracore-mistbell.patch"
+
+      - name: Install Android workload for engine
+        run: dotnet workload install android --skip-manifest-update
+
+      - name: Publish arm64 engine APK
+        run: |
+          set -e
+          dotnet publish era-engine/EraHost/EraHost.csproj \
+            -c Release -f net10.0-android -r android-arm64 \
+            -p:ApplicationId=com.mistbell.tavern.v3 \
+            -p:AndroidPackageFormat=apk \
+            -p:AndroidKeyStore=false \
+            -p:CheckEolWorkloads=false \
+            -p:TreatWarningsAsErrors=false \
+            -v minimal
+
+      - name: Build app with merged manifest and NPU payload
+        shell: bash
+        env:
+          QUALCOMM_QAIRT_ROOT: ${{ steps.runtime.outputs.qairt_root }}
+          QUALCOMM_QAIRT_VERSION: ${{ steps.runtime.outputs.qairt_version }}
+          LITERT_QUALCOMM_DISPATCH_SO: ${{ steps.runtime.outputs.dispatch_so }}
+        run: |
+          set -euo pipefail
+          ./gradlew -p mistbell-v3 :app:assembleDebug \
+            -PenableQualcommNpuRuntime=true -PenableVectorNeon=true -PeraMerged=true -PabiFilter=arm64-v8a \
+            --no-daemon --no-parallel
+
+      - name: Merge engine into the NPU APK
+        run: |
+          set -e
+          ENGINE=$(find era-engine/EraHost/bin/Release/net10.0-android -name '*.apk' | head -1)
+          APP=$(find mistbell-v3/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          echo "ENGINE=$ENGINE"
+          echo "APP=$APP"
+          python3 era-engine/scripts/merge_apks.py "$APP" "$ENGINE" build-artifacts/merged-unsigned.apk
+
+      - name: Align and sign the merged NPU package
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -P 16 -f 4 build-artifacts/merged-unsigned.apk build-artifacts/merged-aligned.apk
+          "$BT/apksigner" sign --ks "$MISTBELL_DEV_KEYSTORE" \
+            --ks-pass "pass:$MISTBELL_DEV_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$MISTBELL_DEV_KEY_PASSWORD" \
+            --ks-key-alias "$MISTBELL_DEV_KEY_ALIAS" \
+            --out build-artifacts/mistbell-era-npu-merged.apk build-artifacts/merged-aligned.apk
+          "$BT/apksigner" verify --print-certs build-artifacts/mistbell-era-npu-merged.apk
+          ls -la build-artifacts/mistbell-era-npu-merged.apk
+          sha256sum build-artifacts/mistbell-era-npu-merged.apk
+
+      - name: Upload merged NPU APK (artifact, non-blocking)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: mistbell-era-npu-merged-${{ github.run_number }}
+          path: build-artifacts/mistbell-era-npu-merged.apk
+          retention-days: 14
+
+      - name: Publish merged NPU APK to Release (npu-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          APK=build-artifacts/mistbell-era-npu-merged.apk
+          test -s "$APK"
+          sha256sum "$APK" > build-artifacts/mistbell-era-npu-merged.apk.sha256
+          cp build-artifacts/SOURCE.txt build-artifacts/NPU_SOURCE.txt
+          if ! gh release view npu-latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release create npu-latest --repo "$REPO" \
+              --title "NPU (SM8650 HTP V75) latest" \
+              --notes "Qualcomm NPU runtime + merged Emuera engine. packaged_not_device_verified."
+          fi
+          gh release upload npu-latest \
+            "$APK" \
+            build-artifacts/mistbell-era-npu-merged.apk.sha256 \
+            build-artifacts/NPU_SOURCE.txt \
+            --clobber --repo "$REPO"
+          gh release view npu-latest --repo "$REPO" --json assets \
+            --jq '.assets[] | "\(.name) \(.size)"'

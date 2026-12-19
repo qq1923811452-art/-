@@ -1,0 +1,187 @@
+name: Era Merged APK
+
+# 单包：把 .NET 引擎注进主应用 APK。
+#  1. dotnet publish 出 arm64 引擎 APK
+#  2. Gradle 出主应用 APK（-PeraMerged=true，清单里启用 provider/service + :era 进程）
+#  3. 脚本注入 assemblies/、lib/arm64-v8a/*.so、classesN.dex
+#  4. zipalign + 用 dev key 重签
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "4.0幻想乡适配"
+      # 临时验证支线：引擎浮点升级（29ae621）专用，验证完可删。
+      - "ci/era-float-29ae621"
+    paths:
+      - "era-engine/**"
+      - "mistbell-v3/app/src/main/java/com/mistbell/tavern/v3/feature/era/**"
+      - "mistbell-v3/app/src/test/java/com/mistbell/tavern/v3/feature/era/**"
+      - ".github/workflows/era-merged-apk.yml"
+      - "mistbell-v3/app/src/main/AndroidManifest.xml"
+
+env:
+  ERA_UPSTREAM_REPO: https://github.com/LaoBro/era-core.git
+  ERA_UPSTREAM_SHA: 29ae62179245b75e0a61e07198ccaa6eaf638fb7
+  MISTBELL_DEV_KEYSTORE: ${{ github.workspace }}/.github/keys/mistbell-dev.jks
+  MISTBELL_DEV_KEYSTORE_PASSWORD: mistbelldev
+  MISTBELL_DEV_KEY_ALIAS: mistbell-dev
+  MISTBELL_DEV_KEY_PASSWORD: mistbelldev
+
+concurrency:
+  group: era-merged-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  merged-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+          dotnet-quality: "ga"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Fetch engine sources
+        run: |
+          set -e
+          rm -rf era-engine/upstream
+          git init era-engine/upstream
+          cd era-engine/upstream
+          git remote add origin "$ERA_UPSTREAM_REPO"
+          git fetch --depth 1 origin "$ERA_UPSTREAM_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Apply EraCore patches (encoding / case-insensitive / HTML perf / ERB loader)
+        run: git -C era-engine/upstream apply "$GITHUB_WORKSPACE/era-engine/patches/eracore-mistbell.patch"
+
+      - name: Install Android workload
+        run: |
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          dotnet workload install android --skip-manifest-update
+
+      - name: Publish arm64 engine APK
+        run: |
+          set -e
+          dotnet publish era-engine/EraHost/EraHost.csproj \
+            -c Release -f net10.0-android -r android-arm64 \
+            -p:ApplicationId=com.mistbell.tavern.v3 \
+            -p:AndroidPackageFormat=apk \
+            -p:AndroidKeyStore=false \
+            -p:CheckEolWorkloads=false \
+            -p:TreatWarningsAsErrors=false \
+            -v minimal
+
+      - name: Collect AOT diagnostics for release asset
+        run: |
+          set -e
+          mkdir -p out
+          REPORT=out/aot-symbols.txt
+          : > "$REPORT"
+          echo "commit: $GITHUB_SHA" >> "$REPORT"
+
+          echo "=== era-engine 下所有 libaot 文件 ===" >> "$REPORT"
+          find era-engine -type f -name "libaot-*.so" -printf "%s  %p\n" 2>/dev/null | sort -nr | head -40 >> "$REPORT" || true
+
+          APK=$(find era-engine/EraHost/bin -type f -name "*.apk" | head -1 || true)
+          echo "engine apk: $APK" >> "$REPORT"
+
+          CORE=""
+          if [ -n "$APK" ]; then
+            echo "=== engine apk 内 libaot 条目 ===" >> "$REPORT"
+            unzip -l "$APK" | grep -E "libaot-.*\.so" | head -30 >> "$REPORT" || true
+            unzip -o -j "$APK" "lib/arm64-v8a/libaot-System.Private.CoreLib.dll.so" -d out/ >> "$REPORT" 2>&1 || true
+            if [ -f out/libaot-System.Private.CoreLib.dll.so ]; then
+              CORE=out/libaot-System.Private.CoreLib.dll.so
+            fi
+          fi
+
+          if [ -n "$CORE" ]; then
+            echo "=== 节表（看是否有 .symtab）===" >> "$REPORT"
+            readelf -S "$CORE" 2>&1 | grep -E "symtab|dynsym|\.text" >> "$REPORT" || true
+            echo "=== 反解 tombstone 偏移 ===" >> "$REPORT"
+            python3 era-engine/tools/symbolize_aot.py "$CORE" \
+              0x1c2eb0 0x14ce0c 0x1c5f4c 0x1c5e80 0x14ea24 0x1c1ea4 0x28b8c0 0x2d8514 >> "$REPORT" 2>&1 || true
+            echo "=== nm 前 5 行 ===" >> "$REPORT"
+            nm -nC "$CORE" 2>&1 | head -5 >> "$REPORT" || true
+          else
+            echo "未找到 libaot-System.Private.CoreLib.dll.so（AOT 产物未保留或已被清除）" >> "$REPORT"
+          fi
+
+          echo "=== report ==="
+          cat "$REPORT"
+
+      - name: Compile + unit tests (quality gate)
+        run: |
+          set -e
+          chmod +x ./gradlew
+          ./gradlew -p mistbell-v3 :app:compileDebugKotlin :app:testDebugUnitTest -PskipGgzTests=true --no-daemon --no-parallel
+
+      - name: Detekt static analysis
+        run: ./gradlew -p mistbell-v3 :app:detekt --no-daemon --no-parallel
+
+      - name: KtLint format check
+        run: ./gradlew -p mistbell-v3 :app:ktlintCheck --no-daemon --no-parallel
+
+      - name: Dependency license guard
+        run: ./gradlew -p mistbell-v3 licenseGuard --no-daemon --no-parallel
+
+      - name: Build main app APK (merged manifest)
+        run: |
+          set -e
+          chmod +x ./gradlew
+          ./gradlew -p mistbell-v3 :app:assembleDebug -PeraMerged=true -PabiFilter=arm64-v8a -PeraLitert=true --no-daemon --no-parallel
+
+      - name: Merge engine into the app APK
+        run: |
+          set -e
+          ENGINE=$(find era-engine/EraHost/bin/Release/net10.0-android -name '*.apk' | head -1)
+          APP=$(find mistbell-v3/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          echo "ENGINE=$ENGINE"
+          echo "APP=$APP"
+          mkdir -p out
+          python3 era-engine/scripts/merge_apks.py "$APP" "$ENGINE" out/merged-unsigned.apk
+
+      - name: Align and sign
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -P 16 -f 4 out/merged-unsigned.apk out/merged-aligned.apk
+          "$BT/apksigner" sign --ks "$MISTBELL_DEV_KEYSTORE" \
+            --ks-pass "pass:$MISTBELL_DEV_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$MISTBELL_DEV_KEY_PASSWORD" \
+            --ks-key-alias "$MISTBELL_DEV_KEY_ALIAS" \
+            --out out/mistbell-era-merged.apk out/merged-aligned.apk
+          "$BT/apksigner" verify --print-certs out/mistbell-era-merged.apk
+          ls -la out/
+          sha256sum out/mistbell-era-merged.apk
+
+      - name: Publish APK to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-latest
+          name: "Latest merged APK"
+          body: "commit ${{ github.sha }}"
+          prerelease: true
+          overwrite_files: true
+          files: |
+            out/mistbell-era-merged.apk
+            out/aot-symbols.txt
+            out/libaot-System.Private.CoreLib.dll.so
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

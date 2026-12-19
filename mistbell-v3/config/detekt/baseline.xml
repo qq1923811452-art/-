@@ -1,0 +1,664 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues/>
+  <CurrentIssues>
+    <ID>ComplexCondition:ConversationContextWindow.kt$ConversationContextWindowBuilder$limit &gt; 0 &amp;&amp; limit &lt; length &amp;&amp; this[limit - 1].isHighSurrogate() &amp;&amp; this[limit].isLowSurrogate()</ID>
+    <ID>ComplexCondition:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$lines.size == 5 &amp;&amp; lines[0] == stampVersion &amp;&amp; lines[1] == canonicalPath &amp;&amp; lines[2] == modelFile.length().toString() &amp;&amp; lines[3] == modelFile.lastModified().toString() &amp;&amp; lines[4].equals(expectedDigest, ignoreCase = true)</ID>
+    <ID>ComplexCondition:EraAdaptiveMenu.kt$!isLandscape &amp;&amp; pageNavs.isNotEmpty() &amp;&amp; actionNavs.isNotEmpty() &amp;&amp; navItems.size &gt; 4</ID>
+    <ID>ComplexCondition:EraAdaptiveMenu.kt$code.isNotEmpty() &amp;&amp; code.length &lt;= 5 &amp;&amp; code.all { it.isDigit() || it == '-' }</ID>
+    <ID>ComplexCondition:EraAdaptiveMenu.kt$extraCode.isNotEmpty() &amp;&amp; extraCode.length &lt;= 5 &amp;&amp; extraCode.all { it.isDigit() || it == '-' }</ID>
+    <ID>ComplexCondition:EraButtonScanner.kt$EraButtonScanner$bracketNum != null &amp;&amp; (curVal.isEmpty() || (curVal == "0" &amp;&amp; bracketNum != "0"))</ID>
+    <ID>ComplexCondition:EraCharaTable.kt$EraCharaTable$existing == null || (key.length == 1 &amp;&amp; preferOverwriteSingle &amp;&amp; existing in 17..23 &amp;&amp; id &gt; 30)</ID>
+    <ID>ComplexCondition:EraCommandCategories.kt$id == 302 || id == 310 || id == 311 || id in 313..323 || id == 350 || id == 312 || id == 353 || id == 354 || id == 356 || id in 820..826 || id == 9012 || id == 9228</ID>
+    <ID>ComplexCondition:EraCommandCategories.kt$id == 400 || id == 405 || id == 604 || id == 605 || id in 460..464 || id == 490 || id == 770 || id == 771 || id == 801 || id in 803..805 || id in 811..812 || id == 816 || id == 991 || id == 993 || id == 995 || id == 996 || id == 998 || id in 10000..10999</ID>
+    <ID>ComplexCondition:EraCommandCategories.kt$id in 300..301 || id in 303..309 || id in 330..337 || id == 351 || id == 352 || id in 360..365 || id in 600..699 || id == 9000 || id == 9072 || id == 9076 || id == 9101 || id == 992</ID>
+    <ID>ComplexCondition:EraCommandCategories.kt$id in 401..403 || id in 410..421 || id in 425..432 || id == 436 || id in 440..451 || id == 470 || id in 480..484 || id == 495 || id == 496 || id == 415 || id == 417</ID>
+    <ID>ComplexCondition:EraCommandCategories.kt$intimate &amp;&amp; (id in 820..826 || id == 9012 || id == 9228 || id == 429)</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$id in 401..403 || id in 410..428 || id in 430..459 || id in 470..484 || id in 495..496 || listOf("扫除", "料理", "吃饭", "休憩", "锻炼", "学习", "演奏", "钓鱼", "采集", "收音机", "眺望").any { clean.contains(it) }</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$id in 951..982 || id in 9500..9599 || id in listOf(355, 995, 996) || clean.contains("魔法") || clean.contains("咏唱") || clean.contains("隙间") || clean.contains("时间停止") || clean.contains("时停") || clean.contains("催眠")</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$id in listOf(302, 310, 311, 312, 330, 350, 353, 354, 356) || id in 313..323 || id in 820..826 || listOf("推倒", "阴暗", "亲密", "接吻", "拥抱", "掀裙", "摸屁股", "身体接触", "膝枕").any { clean.contains(it) }</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$id in listOf(490, 805, 429, 460, 461, 462, 463, 464, 481) || clean.contains("道具") || clean.contains("所持") || clean.contains("换装") || clean.contains("相机") || clean.contains("摄像") || clean.contains("相册") || clean.contains("买") || clean.contains("购买")</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$id in listOf(803, 804, 811, 812) || (id != null &amp;&amp; id in 1001..1999) || clean.contains("能力显示") || clean.contains("察觉") || clean == "你" || clean == "舞" || (id == null &amp;&amp; clean.length == 1)</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$isPageTab(item.label) || isStateToggle(item.label) || clean.contains("CONFIG") || clean.contains("SETTING") || clean.contains("结束幽会") || clean.contains("解除推倒") || clean.contains("离开被窝") || clean.contains("停止猥亵") || clean.contains("时间停止") || clean.contains("催眠发动") || id in 800..819 || (kind == EraGameKind.ERATW &amp;&amp; id in 991..10999)</ID>
+    <ID>ComplexCondition:EraCommandHubLogic.kt$isStateToggle(item.label) || isPageTab(item.label) || clean.contains("CONFIG") || clean.contains("SETTING") || clean.contains("设置") || clean.contains("設定") || clean.contains("存档") || clean.contains("读档") || clean.contains("UPDATE") || (id != null &amp;&amp; (id &gt;= 10000 || id == 991 || id == 998))</ID>
+    <ID>ComplexCondition:EraCustomCharaStore.kt$EraCustomCharaStore$bytes.size &gt;= 3 &amp;&amp; bytes[0] == 0xEF.toByte() &amp;&amp; bytes[1] == 0xBB.toByte() &amp;&amp; bytes[2] == 0xBF.toByte()</ID>
+    <ID>ComplexCondition:EraHudParser.kt$!lineText.contains("情绪") &amp;&amp; !lineText.contains("情緒") &amp;&amp; !lineText.contains("理性") &amp;&amp; !lineText.contains("ムード")</ID>
+    <ID>ComplexCondition:EraHudParser.kt$lineText.contains("「") || lineText.contains("」") || lineText.contains("『") || lineText.contains("』")</ID>
+    <ID>ComplexCondition:EraHudParser.kt$targetName != null &amp;&amp; (favor != null || trust != null || desire != null)</ID>
+    <ID>ComplexCondition:EraHudParser.kt$text.contains("「") || text.contains("」") || text.contains("『") || text.contains("』")</ID>
+    <ID>ComplexCondition:EraHudParser.kt$trimmed.contains("「") || trimmed.contains("」") || trimmed.contains("『") || trimmed.contains("』") || trimmed.contains("“") || trimmed.contains("”")</ID>
+    <ID>ComplexCondition:EraMultiStageSprites.kt$(freezeStage || isMoveScreen || allButtons.isEmpty()) &amp;&amp; lastRoomNames.value.isNotEmpty()</ID>
+    <ID>ComplexCondition:EraMultiStageSprites.kt$clean.contains("默认") || clean.contains("标准") || clean.contains("標準") || clean.contains("通常立绘")</ID>
+    <ID>ComplexCondition:EraMultiStageSprites.kt$stableCastState.value.isEmpty() || (allButtons.isNotEmpty() &amp;&amp; !isMoveScreen &amp;&amp; hasRoomHudContext)</ID>
+    <ID>ComplexCondition:EraPlaceParser.kt$cand.contains('：') || cand.contains(':') || cand.contains('（') || cand.contains('(')</ID>
+    <ID>ComplexCondition:EraPlaceParser.kt$text.contains("「") || text.contains("」") || text.contains("『") || text.contains("』")</ID>
+    <ID>ComplexCondition:EraPlaceTable.kt$EraPlaceTable$folded.length &gt;= 3 &amp;&amp; !folded.endsWith("私室") &amp;&amp; !folded.endsWith("走廊") &amp;&amp; !folded.endsWith("浴室")</ID>
+    <ID>ComplexCondition:EraPlaceTable.kt$EraPlaceTable$translated.all { it == '-' || it == '─' || it == '—' || it.isDigit() }</ID>
+    <ID>ComplexCondition:EraPlayDialogue.kt$bracketNum != null &amp;&amp; (curVal.isEmpty() || (curVal == "0" &amp;&amp; bracketNum != "0"))</ID>
+    <ID>ComplexCondition:EraPlayParsing.kt$num.isEmpty() || name.isEmpty() || name.all { it.isDigit() || it in "|-+=." }</ID>
+    <ID>ComplexCondition:EraPlayParsing.kt$num.isNotEmpty() &amp;&amp; name.isNotEmpty() &amp;&amp; !isAdaptiveMenuNavButton(name, num) &amp;&amp; seenHeaderValues.add(num)</ID>
+    <ID>ComplexCondition:EraPlayParsing.kt$rawText.isEmpty() || rawText.startsWith("警告") || rawText.startsWith("(无法显示") || rawText.contains(".ERB", ignoreCase = true) || rawText.contains(".csv", ignoreCase = true) || rawText.contains("「") || rawText.contains("」")</ID>
+    <ID>ComplexCondition:EraPlayParsing.kt$text.contains("「") || text.contains("」") || text.contains("『") || text.contains("』")</ID>
+    <ID>ComplexCondition:EraPlayScreen.kt$!fromMap &amp;&amp; dailyHub &amp;&amp; !mapOpen &amp;&amp; isMoveTrigger &amp;&amp; state.gameDir != null</ID>
+    <ID>ComplexCondition:EraPlayScreen.kt$!saveScreen &amp;&amp; hud.clock != null &amp;&amp; (hud.date != null || hud.place != null) &amp;&amp; state.awaiting != null</ID>
+    <ID>ComplexCondition:EraPortraitRenderer.kt$!patTriggered &amp;&amp; !stageMoved &amp;&amp; !swipeYTriggered &amp;&amp; totalDrag &lt;= touchSlop</ID>
+    <ID>ComplexCondition:EraPortraitRenderer.kt$(zone == PortraitHitZone.HEAD || zone == PortraitHitZone.CHEEK) &amp;&amp; abs(delta.x) &gt; 1.2f &amp;&amp; !swipeYTriggered</ID>
+    <ID>ComplexCondition:EraPortraitRenderer.kt$isVerticalDominant &amp;&amp; abs(netDragY) &gt; 38f &amp;&amp; !swipeYTriggered &amp;&amp; !stageMoved</ID>
+    <ID>ComplexCondition:EraPortraitRenderer.kt$patTriggered || stageMoved || swipeYTriggered || longPressTriggered</ID>
+    <ID>ComplexCondition:EraPortraitRenderer.kt$zone != PortraitHitZone.HEAD &amp;&amp; zone != PortraitHitZone.CHEEK &amp;&amp; abs(delta.x) &gt; 0.8f &amp;&amp; !swipeYTriggered</ID>
+    <ID>ComplexCondition:EraQuickSlotStore.kt$raw.contains("[-]") || raw.contains("[+]") || raw.contains("[－]") || raw.contains("[＋]")</ID>
+    <ID>ComplexCondition:EraScreenKind.kt$INLINE_ON_OFF_REGEX.containsMatchIn(raw) &amp;&amp; !clean.contains("CONFIG", ignoreCase = true) &amp;&amp; !clean.contains("SETTING", ignoreCase = true) &amp;&amp; !clean.contains("设置") &amp;&amp; !clean.contains("设定") &amp;&amp; !clean.contains("設定")</ID>
+    <ID>ComplexCondition:EraScreenKind.kt$allButtons.any { btn -&gt; val l = btn.label.trim() l.contains("设定完毕") || l.contains("設定完了") || l.contains("魔法DLC") || l.contains("实用设置") || l.contains("回到标题") || l.contains("返回标题") }</ID>
+    <ID>ComplexCondition:EraScreenKind.kt$id != null &amp;&amp; (id in CONTENT_COMMAND_IDS || id in 460..464 || id in 950..982 || id in 9500..9599 || id in 10000..10999)</ID>
+    <ID>ComplexCondition:EraSpriteStore.kt$EraSpriteStore$!wantsAlt &amp;&amp; (alias.startsWith("別立ち") || alias.startsWith("別顔") || alias.startsWith("別絵"))</ID>
+    <ID>ComplexCondition:EraSpriteStore.kt$EraSpriteStore$cid != null &amp;&amp; cid in 1..2000 &amp;&amp; !isDummyFile(target) &amp;&amp; !isPartOverlayAlias(name) &amp;&amp; isValidPortraitCrop(crop)</ID>
+    <ID>ComplexCondition:EraSpriteStore.kt$EraSpriteStore$clampToCanvas &amp;&amp; body.posY &gt; 0 &amp;&amp; bodyRect.height() &lt;= BODY_CANVAS_HEIGHT &amp;&amp; overflow in 1..96</ID>
+    <ID>ComplexCondition:EraSpriteStore.kt$EraSpriteStore$clean.contains("_本体_", ignoreCase = true) &amp;&amp; !clean.contains("表情_") &amp;&amp; !clean.contains("エフェクト") &amp;&amp; !clean.contains("断面")</ID>
+    <ID>ComplexCondition:EraSpriteStore.kt$EraSpriteStore$line.isEmpty() || line.startsWith(";") || line.startsWith("//") || line.startsWith("#")</ID>
+    <ID>ComplexCondition:EraSpriteStore.kt$EraSpriteStore$x != null &amp;&amp; y != null &amp;&amp; w != null &amp;&amp; h != null &amp;&amp; w &gt; 0 &amp;&amp; h &gt; 0</ID>
+    <ID>ComplexCondition:EraStartupLogStore.kt$EraStartupLogStore$raw.contains("「") || raw.contains("」") || raw.contains("『") || raw.contains("』")</ID>
+    <ID>ComplexCondition:ImageGenerationScreen.kt$baseUrl.isBlank() || model.isBlank() || apiKey.isBlank() || prompt.isBlank()</ID>
+    <ID>ComplexCondition:SessionArchiveCodec.kt$SessionArchiveCodec$jsonRoot != null &amp;&amp; ( jsonRoot.has("format") || jsonRoot.has("version") || jsonRoot.has("messages") )</ID>
+    <ID>ComplexCondition:VectorMemoryContextService.kt$VectorMemoryContextService$queryVector.size != snapshot.dimensions || queryVector.isEmpty() || queryVector.any { !it.isFinite() } || queryVector.all { it == 0f }</ID>
+    <ID>CyclomaticComplexMethod:ConversationContextWindow.kt$ConversationContextWindowBuilder$private fun collectSnippets( messages: List&lt;Pair&lt;PromptMessage, String&gt;&gt;, maxChars: Int, newestFirst: Boolean, ): List&lt;String&gt;</ID>
+    <ID>CyclomaticComplexMethod:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$suspend fun download(onProgress: (downloadedBytes: Long, totalBytes: Long?) -&gt; Unit = { _, _ -&gt; }): DownloadedEmbeddingModel</ID>
+    <ID>CyclomaticComplexMethod:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$suspend fun importModel( sourceName: String, input: InputStream, onProgress: (downloadedBytes: Long, totalBytes: Long?) -&gt; Unit = { _, _ -&gt; }, ): DownloadedEmbeddingModel</ID>
+    <ID>CyclomaticComplexMethod:EmbeddingGemma2RuntimeAdapter.kt$EmbeddingGemma2RuntimeAdapter$private suspend fun inferAndValidate( texts: List&lt;String&gt;, formatter: (String, Int) -&gt; String, ): EmbeddingBatch</ID>
+    <ID>CyclomaticComplexMethod:EraAnimeCutout.kt$EraAnimeCutout$fun processIfOpaque( context: Context, sourceKey: String, raw: Bitmap, forceCard: Boolean = false, ): Bitmap</ID>
+    <ID>CyclomaticComplexMethod:EraAnimeCutout.kt$EraAnimeCutout$private fun runIsNet( context: Context, src: Bitmap, ): Bitmap?</ID>
+    <ID>CyclomaticComplexMethod:EraAnimeCutout.kt$EraAnimeCutout$private fun runOnnxWith( context: Context, src: Bitmap, session: Any, tag: String, ): Bitmap?</ID>
+    <ID>CyclomaticComplexMethod:EraBackgroundStore.kt$EraBackgroundStore$fun findInGame( gameDir: String?, scene: String?, nocturnal: Boolean, ): File?</ID>
+    <ID>CyclomaticComplexMethod:EraButtonScanner.kt$EraButtonScanner$fun scan( lines: List&lt;TurnDisplayLine&gt;, stopAtUid: Long, ): ArrayList&lt;TurnButtonItem&gt;</ID>
+    <ID>CyclomaticComplexMethod:EraCharaTable.kt$EraCharaTable$fun idFor( gameDir: String?, name: String?, ): Int?</ID>
+    <ID>CyclomaticComplexMethod:EraCharaTable.kt$EraCharaTable$private fun decode(bytes: ByteArray): String</ID>
+    <ID>CyclomaticComplexMethod:EraCharaTable.kt$EraCharaTable$private fun parse( file: File, out: MutableMap&lt;String, Int&gt;, )</ID>
+    <ID>CyclomaticComplexMethod:EraCommandNames.kt$EraCommandNames$private fun load(gameDir: String): Map&lt;Long, String&gt;</ID>
+    <ID>CyclomaticComplexMethod:EraComposeGrimoireHub.kt$@Composable internal fun EraComposeGrimoireHub( visible: Boolean, initialTab: ComposeHubTab = ComposeHubTab.PROFILE, hud: EraHud, allButtons: List&lt;TurnButtonItem&gt;, toggles: List&lt;TurnButtonItem&gt;, onPickButton: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>CyclomaticComplexMethod:EraDockPopover.kt$private fun formatOrbShortLabel(raw: String): String</ID>
+    <ID>CyclomaticComplexMethod:EraGameScreen.kt$@Suppress("LongMethod") @Composable fun EraGameScreen( onBack: () -&gt; Unit, autoOpenImport: Boolean = false, )</ID>
+    <ID>CyclomaticComplexMethod:EraHudCards.kt$@Composable internal fun EraTargetDetailDialog( card: EraTargetCard, onDismiss: () -&gt; Unit, )</ID>
+    <ID>CyclomaticComplexMethod:EraQuickSlotStore.kt$private fun isValidQuickSlotCandidate(btn: TurnButtonItem): Boolean</ID>
+    <ID>CyclomaticComplexMethod:EraStartupLogStore.kt$@Composable internal fun EraStartupLogEmbeddedPanel( context: Context, onBack: () -&gt; Unit, )</ID>
+    <ID>CyclomaticComplexMethod:EraStartupLogStore.kt$EraStartupLogStore$fun ingestEngineLines(lines: List&lt;TurnDisplayLine&gt;)</ID>
+    <ID>CyclomaticComplexMethod:EraSummonDialog.kt$@Composable internal fun EraSummonEmbeddedPanel( context: Context, gameKeyHint: String?, gameDir: String?, cards: List&lt;CustomCharaCard&gt;, onCardsChanged: (List&lt;CustomCharaCard&gt;) -&gt; Unit, onBack: () -&gt; Unit, )</ID>
+    <ID>CyclomaticComplexMethod:GeneratedImageStore.kt$GeneratedImageStore$private fun detectFormat(bytes: ByteArray): ImageFormat?</ID>
+    <ID>CyclomaticComplexMethod:ImageGenerationScreen.kt$@OptIn(ExperimentalMaterial3Api::class) @Composable fun ImageGenerationScreen(onBack: () -&gt; Unit)</ID>
+    <ID>CyclomaticComplexMethod:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$override suspend fun infer(formattedInputs: List&lt;String&gt;): EmbeddingBatch</ID>
+    <ID>CyclomaticComplexMethod:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$suspend fun initialize()</ID>
+    <ID>CyclomaticComplexMethod:MainActivity.kt$MainActivity$override fun onCreate(savedInstanceState: Bundle?)</ID>
+    <ID>CyclomaticComplexMethod:MainActivity.kt$MainActivity$private fun runEmbeddingSelfTest(allowDiagnosticNpuProbe: Boolean = false)</ID>
+    <ID>CyclomaticComplexMethod:MainActivity.kt$MainActivity$private suspend fun backupModelToPublicDownloads(model: DownloadedEmbeddingModel): PublicModelBackup</ID>
+    <ID>CyclomaticComplexMethod:MemoryExtractionQueueRunner.kt$MemoryExtractionQueueRunner$fun &lt;T&gt; runNext( buildInput: (MemoryExtractionJob) -&gt; T, execute: (MemoryExtractionJob, T, (ExecutionResult) -&gt; Unit) -&gt; Unit, observer: (Result) -&gt; Unit = {}, ): Result</ID>
+    <ID>CyclomaticComplexMethod:MemoryExtractionQueueWorker.kt$MemoryExtractionQueueWorker$override suspend fun doWork(): Result</ID>
+    <ID>CyclomaticComplexMethod:NpuEvidenceStore.kt$NpuEvidenceStore$fun hasValidEvidence( context: Context, modelFile: File, ): Boolean</ID>
+    <ID>CyclomaticComplexMethod:NpuEvidenceStore.kt$NpuEvidenceStore$fun write( context: Context, modelFile: File, outcomes: List&lt;String&gt;, mappedLibrariesObserved: Map&lt;String, Boolean&gt; = captureMappedLibraries(), ): WriteResult</ID>
+    <ID>CyclomaticComplexMethod:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient$fun stream( messages: List&lt;PromptMessage&gt;, observer: ChatStreamObserver, options: ChatGenerationOptions = ChatGenerationOptions(), ): Call</ID>
+    <ID>CyclomaticComplexMethod:SessionArchiveCodec.kt$SessionArchiveCodec$fun importAnyDetailed(raw: String): SessionArchiveImportResult</ID>
+    <ID>CyclomaticComplexMethod:TemporalFactLedger.kt$TemporalFactLedger$fun apply( existing: List&lt;TemporalMemoryFact&gt;, observations: List&lt;TemporalFactObservation&gt;, ): List&lt;TemporalMemoryFact&gt;</ID>
+    <ID>CyclomaticComplexMethod:VectorMemoryContextService.kt$VectorMemoryContextService$suspend fun retrieveForQuery(query: String): VectorMemoryContextResult</ID>
+    <ID>CyclomaticComplexMethod:VectorMemoryRetriever.kt$VectorMemoryRetriever$fun retrieve( snapshot: VectorSnapshot, queryVector: List&lt;Float&gt;, texts: List&lt;MemoryTextRecord&gt;, limit: Int = VectorSimilaritySearch.DEFAULT_RESULT_LIMIT, minimumScore: Double = VectorSimilaritySearch.DEFAULT_MINIMUM_SCORE, maxCharacters: Int = DEFAULT_MAX_CHARACTERS, queryText: String? = null, rrfConstant: Int = DEFAULT_RRF_CONSTANT, vectorWeight: Double = DEFAULT_VECTOR_WEIGHT, keywordWeight: Double = DEFAULT_KEYWORD_WEIGHT, ): List&lt;RetrievedMemory&gt;</ID>
+    <ID>CyclomaticComplexMethod:WorldBookLibraryScreen.kt$@OptIn(ExperimentalMaterial3Api::class) @Composable fun WorldBookLibraryScreen(onBack: () -&gt; Unit)</ID>
+    <ID>ForEachOnRange:EraPagedCommandHub.kt$0..3</ID>
+    <ID>ForEachOnRange:EraQuickSlotStore.kt$0 until EraQuickSlotStore.SLOT_COUNT</ID>
+    <ID>FunctionNaming:ChatApiSettingsSections.kt$@Composable internal fun ChatPrimaryApiSettingsSection( settings: SharedPreferences, baseUrl: String, modelId: String, apiKey: String, onBaseUrlChange: (String) -&gt; Unit, onModelIdChange: (String) -&gt; Unit, onApiKeyChange: (String) -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatCharacterSelectionSection.kt$@Composable internal fun ChatCharacterSelectionSection( selectedCharacterName: String?, hasSelectedCharacter: Boolean, characterCards: List&lt;StoredCharacterCard&gt;, menuExpanded: Boolean, onMenuExpandedChange: (Boolean) -&gt; Unit, onCharacterSelected: (String) -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatDiagnosticExportAction.kt$@Composable internal fun ChatDiagnosticExportAction( enabled: Boolean, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatEmbeddingDimensionsSettingsSection.kt$@Composable internal fun ChatEmbeddingDimensionsSettingsSection( selectedDimensions: Int, menuExpanded: Boolean, onMenuExpandedChange: (Boolean) -&gt; Unit, onDimensionsSelected: (Int) -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatHistoryLoadLifecycle.kt$@Composable internal fun ChatHistoryLoadLifecycle( context: Context, historyStore: SqliteChatHistoryRepository, historyLoadCoordinator: ChatHistoryLoadCoordinator, diagnosticStore: DiagnosticLogStore, history: MutableList&lt;ChatLine&gt;, setHistoryReady: (Boolean) -&gt; Unit, setHistoryLoadFailed: (Boolean) -&gt; Unit, setStatus: (String) -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatSendActionLabel.kt$@Composable internal fun ChatSendActionLabel( historyReady: Boolean, historyLoadFailed: Boolean, worldbooksReady: Boolean, busy: Boolean, )</ID>
+    <ID>FunctionNaming:ChatSessionImportWarningDialog.kt$@Composable internal fun ChatSessionImportWarningDialog( visible: Boolean, onDismiss: () -&gt; Unit, onConfirm: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatSessionResetAction.kt$@Composable internal fun ChatSessionResetAction( enabled: Boolean, historyLoadFailed: Boolean, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ChatSessionTransferActions.kt$@Composable internal fun ChatSessionTransferActions( enabled: Boolean, onImport: () -&gt; Unit, onExportJson: () -&gt; Unit, onExportJsonl: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraBackgroundStore.kt$@Composable internal fun EraCustomBackground( scene: String?, nocturnal: Boolean, refreshKey: Int, gameDir: String? = null, manualPath: String? = null, )</ID>
+    <ID>FunctionNaming:EraComposeGrimoireHub.kt$@Composable internal fun EraComposeGrimoireHub( visible: Boolean, initialTab: ComposeHubTab = ComposeHubTab.PROFILE, hud: EraHud, allButtons: List&lt;TurnButtonItem&gt;, toggles: List&lt;TurnButtonItem&gt;, onPickButton: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraComposeGrimoireHub.kt$@Composable private fun HubGrid( items: List&lt;TurnButtonItem&gt;, accent: Color, onPickButton: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraComposeGrimoireHub.kt$@Composable private fun HubPill( text: String, accent: Color, modifier: Modifier = Modifier, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraDockPopover.kt$@Composable internal fun EraDockPopover( tab: EraTab, items: List&lt;TurnButtonItem&gt;, pinned: List&lt;String&gt;, page: Int, onPage: (Int) -&gt; Unit, onPick: (TurnButtonItem) -&gt; Unit, onPin: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, modifier: Modifier = Modifier, )</ID>
+    <ID>FunctionNaming:EraDockPopover.kt$@OptIn(ExperimentalFoundationApi::class) @Composable private fun EraCommandOrb( label: String, tab: EraTab, angle: () -&gt; Float, pulse: () -&gt; Float, pinned: Boolean, onClick: () -&gt; Unit, onLongClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraHudBar.kt$@Composable internal fun EraStatusBar( hud: EraHud, statusText: String, connected: Boolean, onOpenLog: () -&gt; Unit, onOpenMenu: () -&gt; Unit, onPickBackground: (() -&gt; Unit)? = null, autoAdvance: Boolean = false, onToggleAuto: (() -&gt; Unit)? = null, onOpenPlace: (() -&gt; Unit)? = null, onOpenTarget: (() -&gt; Unit)? = null, onOpenStatus: (() -&gt; Unit)? = null, modifier: Modifier = Modifier, )</ID>
+    <ID>FunctionNaming:EraHudBar.kt$@Composable private fun HudGhostButton( label: String, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraHudCards.kt$@Composable internal fun EraTargetCardRow( card: EraTargetCard, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraHudCards.kt$@Composable internal fun EraTargetDetailDialog( card: EraTargetCard, onDismiss: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraHudCards.kt$@Composable internal fun EraVitalsRow(hud: EraHud)</ID>
+    <ID>FunctionNaming:EraHudCards.kt$@Composable private fun DetailChip( label: String, value: String, color: Color, )</ID>
+    <ID>FunctionNaming:EraHudCards.kt$@Composable private fun StarBar( label: String, filled: Int, color: Color, )</ID>
+    <ID>FunctionNaming:EraMultiStageSprites.kt$@Composable internal fun EraMultiStageSprites( gameDir: String?, lines: List&lt;TurnDisplayLine&gt; = emptyList(), hudName: String?, hud: EraHud? = null, summonedCards: List&lt;CustomCharaCard&gt; = emptyList(), isLandscape: Boolean = true, intimate: Boolean = false, ambient: Color? = null, availableButtons: List&lt;TurnButtonItem&gt; = emptyList(), allButtons: List&lt;TurnButtonItem&gt; = emptyList(), lastPickedCommand: TurnButtonItem? = null, lastPickedSeq: Int = 0, onPickCommand: ((TurnButtonItem) -&gt; Unit)? = null, onSaveCustomCardState: ((CustomCharaCard, PortraitInteractionState) -&gt; Unit)? = null, gameReady: Boolean = true, portraitPack: String? = null, portraitVariants: List&lt;String&gt; = emptyList(), portraitRevision: Int = 0, freezeStage: Boolean = false, touchEnabled: Boolean = true, )</ID>
+    <ID>FunctionNaming:EraMultiStageSprites.kt$@Composable private fun BoxWithConstraintsScope.SingleActorStageLayer( actor: StageActor, gameDir: String, primaryCardHit: Pair&lt;String, String?&gt;?, baseHeightDp: Dp, maxWidth: Dp, slotOffsetDp: Dp, dimFactor: Float, isPrimary: Boolean, intimate: Boolean, ambient: Color?, interactionState: PortraitInteractionState, frameCache: MutableMap&lt;String, Bitmap&gt;, availableButtons: List&lt;TurnButtonItem&gt;, switchButton: TurnButtonItem?, portraitPack: String? = null, portraitVariants: List&lt;String&gt; = emptyList(), portraitRevision: Int = 0, freezeStage: Boolean = false, favorTier: EraFavorTier = EraFavorTier.LOW, touchEnabled: Boolean = true, onPickCommand: (TurnButtonItem) -&gt; Unit, onAfterInteract: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraPagedCommandHub.kt$@Composable internal fun EraPagedCommandHub( visible: Boolean, context: Context, gameKeyHint: String?, gameDir: String?, intimate: Boolean, isLandscape: Boolean, initialPage: HubPageId? = null, initialLevel3: HubNestedLevel3 = HubNestedLevel3.NONE, hud: EraHud, allButtons: List&lt;TurnButtonItem&gt;, lines: List&lt;TurnDisplayLine&gt; = emptyList(), minValidLineUid: Long = 0L, customCards: List&lt;CustomCharaCard&gt;, quickSlots: List&lt;EraQuickSlot&gt;, onCardsChanged: (List&lt;CustomCharaCard&gt;) -&gt; Unit, onPickButton: (TurnButtonItem) -&gt; Unit, onRawCommand: (String) -&gt; Unit = {}, onAssignQuickSlot: (Int, TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, onOpenUnifiedMap: (() -&gt; Unit)? = null, )</ID>
+    <ID>FunctionNaming:EraPagedCommandHub.kt$@Composable private fun HubToolChip( text: String, accent: Color, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraPortraitRenderer.kt$@Composable internal fun CrispPortraitCanvas( bitmap: Bitmap, renderHeightDp: Dp, ambient: Color?, modifier: Modifier = Modifier, animate: Boolean = true, touchEnabled: Boolean = true, intimate: Boolean = false, dimFactor: Float = 1f, interactionState: PortraitInteractionState? = null, onCharacterTap: ((PortraitHitZone) -&gt; Unit)? = null, onCharacterLongPressTick: ((PortraitHitZone) -&gt; Boolean)? = null, onCharacterVerticalSwipe: ((PortraitHitZone, Boolean) -&gt; Unit)? = null, )</ID>
+    <ID>FunctionNaming:EraQuickSlotStore.kt$@Composable internal fun EraQuickSlotEditorDialog( context: Context, slots: List&lt;EraQuickSlot&gt;, allButtons: List&lt;TurnButtonItem&gt;, gameKey: String? = null, onSlotsChanged: (List&lt;EraQuickSlot&gt;) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraStageBackground.kt$@Composable internal fun EraStageBackground( gameDir: String?, place: String?, seasonCode: Int = 1, nocturnal: Boolean = false, weather: String? = null, modifier: Modifier = Modifier.fillMaxSize(), )</ID>
+    <ID>FunctionNaming:EraStartupLogStore.kt$@Composable internal fun EraStartupLogEmbeddedPanel( context: Context, onBack: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraStartupLogStore.kt$@Composable private fun LogActionChip( label: String, accent: Color, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraSummonDialog.kt$@Composable internal fun EraSummonEmbeddedPanel( context: Context, gameKeyHint: String?, gameDir: String?, cards: List&lt;CustomCharaCard&gt;, onCardsChanged: (List&lt;CustomCharaCard&gt;) -&gt; Unit, onBack: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraSummonDialog.kt$@Composable private fun LabeledInput( label: String, value: String, modifier: Modifier = Modifier, onChange: (String) -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraSummonDialog.kt$@Composable private fun SummonPill( label: String, accent: Color, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraUnifiedMapModal.kt$@Composable private fun MapAuxChip( label: String, accent: Color, onClick: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:EraUnifiedMapModal.kt$@Suppress("UnusedParameter") @Composable internal fun EraUnifiedMapModal( suppressAutoMove: Boolean = false, gameKind: EraGameKind = EraGameKind.ERATW, gameDir: String? = null, currentPlaceName: String, targetCharacterName: String?, mapFile: File?, allButtons: List&lt;TurnButtonItem&gt;, lines: List&lt;TurnDisplayLine&gt; = emptyList(), minValidLineUid: Long = 0L, onPickButton: (TurnButtonItem) -&gt; Unit, onRawCommand: (String) -&gt; Unit = {}, onDestinationPicked: (String) -&gt; Unit = {}, onLocationTransition: () -&gt; Unit = {}, onSyncCurrentPlace: (String) -&gt; Unit = {}, onClose: () -&gt; Unit, )</ID>
+    <ID>FunctionNaming:ImageGenerationScreen.kt$@OptIn(ExperimentalMaterial3Api::class) @Composable fun ImageGenerationScreen(onBack: () -&gt; Unit)</ID>
+    <ID>FunctionNaming:WorldBookLibraryScreen.kt$@OptIn(ExperimentalMaterial3Api::class) @Composable fun WorldBookLibraryScreen(onBack: () -&gt; Unit)</ID>
+    <ID>FunctionOnlyReturningConstant:MainActivity.kt$MainActivity$private fun publicModelDirectoryLabel(): String</ID>
+    <ID>InstanceOfCheckForException:MainActivity.kt$MainActivity$error is IllegalArgumentException</ID>
+    <ID>LargeClass:EraCustomCharaStore.kt$EraCustomCharaStore</ID>
+    <ID>LargeClass:EraSpriteStore.kt$EraSpriteStore</ID>
+    <ID>LongMethod:ChatMemoryExtractionSchedulingCoordinator.kt$ChatMemoryExtractionSchedulingCoordinator$fun schedule( providers: ProviderProfileSet, history: List&lt;ChatLine&gt;, )</ID>
+    <ID>LongMethod:ChatRequestClientCoordinator.kt$ChatRequestClientCoordinator$fun create( baseUrl: String, modelId: String, apiKey: String, memoryBaseUrl: String, memoryModelId: String, memoryApiKey: String, ): ChatRequestClientConfiguration?</ID>
+    <ID>LongMethod:ChatSessionDocumentCallbacks.kt$@Composable @Suppress("LongParameterList") internal fun rememberChatSessionDocumentActions( context: Context, coroutineScope: CoroutineScope, historyStore: SqliteChatHistoryRepository, historySaveMutex: Mutex, historySaveRevision: AtomicLong, history: MutableList&lt;ChatLine&gt;, conversationId: String, setStatus: (String) -&gt; Unit, onImported: (SessionArchive) -&gt; Unit = {}, sessionTitle: String = "Mistbell Tavern session", sessionKind: SessionKind = SessionKind.SINGLE, sessionParticipants: List&lt;SessionParticipant&gt; = emptyList(), ): ChatSessionDocumentCallbacks</ID>
+    <ID>LongMethod:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$suspend fun download(onProgress: (downloadedBytes: Long, totalBytes: Long?) -&gt; Unit = { _, _ -&gt; }): DownloadedEmbeddingModel</ID>
+    <ID>LongMethod:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$suspend fun importModel( sourceName: String, input: InputStream, onProgress: (downloadedBytes: Long, totalBytes: Long?) -&gt; Unit = { _, _ -&gt; }, ): DownloadedEmbeddingModel</ID>
+    <ID>LongMethod:EmbeddingGemma2RuntimeAdapter.kt$EmbeddingGemma2RuntimeAdapter$private suspend fun inferAndValidate( texts: List&lt;String&gt;, formatter: (String, Int) -&gt; String, ): EmbeddingBatch</ID>
+    <ID>LongMethod:EraAnimeCutout.kt$EraAnimeCutout$private fun runIsNet( context: Context, src: Bitmap, ): Bitmap?</ID>
+    <ID>LongMethod:EraAnimeCutout.kt$EraAnimeCutout$private fun runOnnxWith( context: Context, src: Bitmap, session: Any, tag: String, ): Bitmap?</ID>
+    <ID>LongMethod:EraComposeGrimoireHub.kt$@Composable internal fun EraComposeGrimoireHub( visible: Boolean, initialTab: ComposeHubTab = ComposeHubTab.PROFILE, hud: EraHud, allButtons: List&lt;TurnButtonItem&gt;, toggles: List&lt;TurnButtonItem&gt;, onPickButton: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>LongMethod:EraDockPopover.kt$@Composable internal fun EraDockPopover( tab: EraTab, items: List&lt;TurnButtonItem&gt;, pinned: List&lt;String&gt;, page: Int, onPage: (Int) -&gt; Unit, onPick: (TurnButtonItem) -&gt; Unit, onPin: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, modifier: Modifier = Modifier, )</ID>
+    <ID>LongMethod:EraDockPopover.kt$@OptIn(ExperimentalFoundationApi::class) @Composable private fun EraCommandOrb( label: String, tab: EraTab, angle: () -&gt; Float, pulse: () -&gt; Float, pinned: Boolean, onClick: () -&gt; Unit, onLongClick: () -&gt; Unit, )</ID>
+    <ID>LongMethod:EraHudCards.kt$@Composable internal fun EraTargetDetailDialog( card: EraTargetCard, onDismiss: () -&gt; Unit, )</ID>
+    <ID>LongMethod:EraPlaceTable.kt$EraPlaceTable$private fun load(gameDir: String): Map&lt;String, Int&gt;</ID>
+    <ID>LongMethod:EraStartupLogStore.kt$@Composable internal fun EraStartupLogEmbeddedPanel( context: Context, onBack: () -&gt; Unit, )</ID>
+    <ID>LongMethod:EraSummonDialog.kt$@Composable internal fun EraSummonEmbeddedPanel( context: Context, gameKeyHint: String?, gameDir: String?, cards: List&lt;CustomCharaCard&gt;, onCardsChanged: (List&lt;CustomCharaCard&gt;) -&gt; Unit, onBack: () -&gt; Unit, )</ID>
+    <ID>LongMethod:GeneratedImageStore.kt$GeneratedImageStore$fun save( image: GeneratedImage, prompt: String, model: String?, ): StoredGeneratedImage</ID>
+    <ID>LongMethod:ImageGenerationScreen.kt$@OptIn(ExperimentalMaterial3Api::class) @Composable fun ImageGenerationScreen(onBack: () -&gt; Unit)</ID>
+    <ID>LongMethod:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$override suspend fun infer(formattedInputs: List&lt;String&gt;): EmbeddingBatch</ID>
+    <ID>LongMethod:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$suspend fun initialize()</ID>
+    <ID>LongMethod:MainActivity.kt$MainActivity$override fun onCreate(savedInstanceState: Bundle?)</ID>
+    <ID>LongMethod:MainActivity.kt$MainActivity$private fun runEmbeddingSelfTest(allowDiagnosticNpuProbe: Boolean = false)</ID>
+    <ID>LongMethod:MainActivity.kt$MainActivity$private suspend fun backupModelToPublicDownloads(model: DownloadedEmbeddingModel): PublicModelBackup</ID>
+    <ID>LongMethod:MemoryAwareChatRequestTest.kt$MemoryAwareChatRequestTest$@Test fun explicitMemoryQueryIsNotTruncatedByHeaderTextInThePrompt()</ID>
+    <ID>LongMethod:MemoryAwareChatRequestTest.kt$MemoryAwareChatRequestTest$@Test fun retrievedMemoryIsSentWithRequestWithoutMutatingConversationHistory()</ID>
+    <ID>LongMethod:MemoryExtractionClientTest.kt$MemoryExtractionClientTest$@Test fun usesOnlySelectedMemoryProviderAndValidatesFactSource()</ID>
+    <ID>LongMethod:MemoryExtractionPipeline.kt$MemoryExtractionWorker$@Synchronized fun processNext(observer: (MemoryPipelineResult) -&gt; Unit): Call?</ID>
+    <ID>LongMethod:MemoryExtractionQueueWorker.kt$MemoryExtractionQueueWorker$override suspend fun doWork(): Result</ID>
+    <ID>LongMethod:MemoryFactHistory.kt$FactHistoryReducer$fun append( history: List&lt;MemoryFact&gt;, incoming: MemoryFact, ): FactHistoryUpdate</ID>
+    <ID>LongMethod:MemoryIndexRebuilder.kt$MemoryIndexRebuilder$@Suppress("ReturnCount") // Each early return maps to one distinct, reportable failure stage. suspend fun rebuild( records: List&lt;MemoryTextRecord&gt;, previous: VectorSnapshot? = null, ): MemoryIndexRebuildResult</ID>
+    <ID>LongMethod:NpuEvidenceStore.kt$NpuEvidenceStore$fun write( context: Context, modelFile: File, outcomes: List&lt;String&gt;, mappedLibrariesObserved: Map&lt;String, Boolean&gt; = captureMappedLibraries(), ): WriteResult</ID>
+    <ID>LongMethod:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient$fun stream( messages: List&lt;PromptMessage&gt;, observer: ChatStreamObserver, options: ChatGenerationOptions = ChatGenerationOptions(), ): Call</ID>
+    <ID>LongMethod:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$override fun onResponse( call: Call, response: Response, )</ID>
+    <ID>LongMethod:StableConversationWindowPlanner.kt$StableConversationWindowPlanner$private fun advance( messages: List&lt;WindowHistoryMessage&gt;, promptHistory: List&lt;PromptMessage&gt;, config: HistoryWindowConfig, old: WindowSnapshot, ): HistoryWindowDecision</ID>
+    <ID>LongMethod:TemporalFactExtractionPipelineTest.kt$TemporalFactExtractionPipelineTest$@Test fun expiredAttemptRejectsLatePipelineBeforeFactsOrTextsAreWritten()</ID>
+    <ID>LongMethod:TemporalFactLedger.kt$TemporalFactLedger$fun apply( existing: List&lt;TemporalMemoryFact&gt;, observations: List&lt;TemporalFactObservation&gt;, ): List&lt;TemporalMemoryFact&gt;</ID>
+    <ID>LongMethod:VectorMemoryContextService.kt$VectorMemoryContextService$suspend fun retrieveForQuery(query: String): VectorMemoryContextResult</ID>
+    <ID>LongMethod:VectorMemoryRetriever.kt$VectorMemoryRetriever$fun retrieve( snapshot: VectorSnapshot, queryVector: List&lt;Float&gt;, texts: List&lt;MemoryTextRecord&gt;, limit: Int = VectorSimilaritySearch.DEFAULT_RESULT_LIMIT, minimumScore: Double = VectorSimilaritySearch.DEFAULT_MINIMUM_SCORE, maxCharacters: Int = DEFAULT_MAX_CHARACTERS, queryText: String? = null, rrfConstant: Int = DEFAULT_RRF_CONSTANT, vectorWeight: Double = DEFAULT_VECTOR_WEIGHT, keywordWeight: Double = DEFAULT_KEYWORD_WEIGHT, ): List&lt;RetrievedMemory&gt;</ID>
+    <ID>LongMethod:VectorSnapshot.kt$VectorSnapshotCodec$fun decodeMapped(source: ByteBuffer): VectorSnapshot</ID>
+    <ID>LongMethod:WorldBookLibraryScreen.kt$@OptIn(ExperimentalMaterial3Api::class) @Composable fun WorldBookLibraryScreen(onBack: () -&gt; Unit)</ID>
+    <ID>LongParameterList:ChatApiSettingsSections.kt$( settings: SharedPreferences, baseUrl: String, modelId: String, apiKey: String, onBaseUrlChange: (String) -&gt; Unit, onModelIdChange: (String) -&gt; Unit, onApiKeyChange: (String) -&gt; Unit, )</ID>
+    <ID>LongParameterList:ChatCharacterSelectionSection.kt$( selectedCharacterName: String?, hasSelectedCharacter: Boolean, characterCards: List&lt;StoredCharacterCard&gt;, menuExpanded: Boolean, onMenuExpandedChange: (Boolean) -&gt; Unit, onCharacterSelected: (String) -&gt; Unit, )</ID>
+    <ID>LongParameterList:ChatHistoryLoadLifecycle.kt$( context: Context, historyStore: SqliteChatHistoryRepository, historyLoadCoordinator: ChatHistoryLoadCoordinator, diagnosticStore: DiagnosticLogStore, history: MutableList&lt;ChatLine&gt;, setHistoryReady: (Boolean) -&gt; Unit, setHistoryLoadFailed: (Boolean) -&gt; Unit, setStatus: (String) -&gt; Unit, )</ID>
+    <ID>LongParameterList:ChatMemoryIndexRebuildCoordinator.kt$ChatMemoryIndexRebuildCoordinator$( private val coroutineScope: CoroutineScope, private val diagnosticStore: DiagnosticLogStore, private val memoryScopeId: String, private val isInFlight: () -&gt; Boolean, private val setInFlight: (Boolean) -&gt; Unit, private val isBusy: () -&gt; Boolean, private val setStatus: (String) -&gt; Unit, )</ID>
+    <ID>LongParameterList:ChatRequestClientCoordinator.kt$ChatRequestClientCoordinator$( baseUrl: String, modelId: String, apiKey: String, memoryBaseUrl: String, memoryModelId: String, memoryApiKey: String, )</ID>
+    <ID>LongParameterList:ChatSendRequestPreflightCoordinator.kt$ChatSendRequestPreflightCoordinator$( userText: String, busy: Boolean, worldbooksReady: Boolean, baseUrl: String, modelId: String, apiKey: String, memoryBaseUrl: String, memoryModelId: String, memoryApiKey: String, )</ID>
+    <ID>LongParameterList:ChatStreamObserverCoordinator.kt$ChatStreamObserverCoordinator$( private val mainHandler: Handler, private val history: MutableList&lt;ChatLine&gt;, private val diagnosticStore: DiagnosticLogStore, private val setBusy: (Boolean) -&gt; Unit, private val setStatus: (String) -&gt; Unit, private val memoryStatusNotice: () -&gt; String, private val setUsageSummary: (String) -&gt; Unit, private val persistHistory: () -&gt; Unit, private val scheduleMemoryExtraction: (ProviderProfileSet) -&gt; Unit, )</ID>
+    <ID>LongParameterList:ChatWorldBookActivationCoordinator.kt$ChatWorldBookActivationCoordinator$( localEntries: List&lt;WorldBookEntry&gt;, selectedCard: CharacterCard?, scanText: String, recentTexts: List&lt;String&gt;, state: WorldBookActivationState, stateKey: String, onBudgetExceeded: (Int) -&gt; Unit, )</ID>
+    <ID>LongParameterList:ChatWorldBookSessionState.kt$( context: Context, settings: SharedPreferences, diagnosticStore: DiagnosticLogStore, roleId: String, conversationId: String, worldbookId: String, )</ID>
+    <ID>LongParameterList:EraComposeGrimoireHub.kt$( visible: Boolean, initialTab: ComposeHubTab = ComposeHubTab.PROFILE, hud: EraHud, allButtons: List&lt;TurnButtonItem&gt;, toggles: List&lt;TurnButtonItem&gt;, onPickButton: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>LongParameterList:EraDockPopover.kt$( label: String, tab: EraTab, angle: () -&gt; Float, pulse: () -&gt; Float, pinned: Boolean, onClick: () -&gt; Unit, onLongClick: () -&gt; Unit, )</ID>
+    <ID>LongParameterList:EraDockPopover.kt$( tab: EraTab, items: List&lt;TurnButtonItem&gt;, pinned: List&lt;String&gt;, page: Int, onPage: (Int) -&gt; Unit, onPick: (TurnButtonItem) -&gt; Unit, onPin: (TurnButtonItem) -&gt; Unit, onClose: () -&gt; Unit, modifier: Modifier = Modifier, )</ID>
+    <ID>LongParameterList:EraHudBar.kt$( hud: EraHud, statusText: String, connected: Boolean, onOpenLog: () -&gt; Unit, onOpenMenu: () -&gt; Unit, onPickBackground: (() -&gt; Unit)? = null, autoAdvance: Boolean = false, onToggleAuto: (() -&gt; Unit)? = null, onOpenPlace: (() -&gt; Unit)? = null, onOpenTarget: (() -&gt; Unit)? = null, onOpenStatus: (() -&gt; Unit)? = null, modifier: Modifier = Modifier, )</ID>
+    <ID>LongParameterList:EraQuickSlotStore.kt$( context: Context, slots: List&lt;EraQuickSlot&gt;, allButtons: List&lt;TurnButtonItem&gt;, gameKey: String? = null, onSlotsChanged: (List&lt;EraQuickSlot&gt;) -&gt; Unit, onClose: () -&gt; Unit, )</ID>
+    <ID>LongParameterList:EraStageBackground.kt$( gameDir: String?, place: String?, seasonCode: Int = 1, nocturnal: Boolean = false, weather: String? = null, modifier: Modifier = Modifier.fillMaxSize(), )</ID>
+    <ID>LongParameterList:EraSummonDialog.kt$( context: Context, gameKeyHint: String?, gameDir: String?, cards: List&lt;CustomCharaCard&gt;, onCardsChanged: (List&lt;CustomCharaCard&gt;) -&gt; Unit, onBack: () -&gt; Unit, )</ID>
+    <ID>LongParameterList:LiteRtBackendAvailability.kt$LiteRtBackendAvailability.Companion$( nativeLibraryDir: File, isArm64: Boolean, npuModelCompatible: Boolean, npuRuntimeValidated: Boolean = false, apkFiles: List&lt;File&gt; = emptyList(), androidApiLevel: Int = Int.MAX_VALUE, allowDiagnosticNpuProbe: Boolean = false, )</ID>
+    <ID>LongParameterList:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$( context: Context, private val modelFile: File, private val preferredBackends: List&lt;InferenceBackend&gt; = listOf( InferenceBackend.NPU, InferenceBackend.GPU, InferenceBackend.CPU, ), private val npuModelCompatible: Boolean = false, /** Explicit one-shot diagnostic only; never marks the runtime as verified. */ private val allowDiagnosticNpuProbe: Boolean = false, private val diagnostics: DiagnosticLogStore = DiagnosticLogStore(context.applicationContext.filesDir), /** Explicit experimental route for GPU/CPU baselines using the Qualcomm-targeted model. */ private val allowDiagnosticAlternateBackendProbe: Boolean = false, )</ID>
+    <ID>LongParameterList:LocalWorldBookService.kt$LocalWorldBookService$( entries: List&lt;WorldBookEntry&gt;, scanText: String, maxBudget: Int = DEFAULT_MAX_BUDGET, recentTexts: List&lt;String&gt; = emptyList(), maxDepth: Int = DEFAULT_SCAN_DEPTH, maxRecursiveDepth: Int = DEFAULT_RECURSIVE_DEPTH, state: WorldBookActivationState? = null, )</ID>
+    <ID>LongParameterList:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$( id: String, key: List&lt;String&gt;, content: String = id, constant: Boolean = false, probability: Double = 1.0, order: Int = 0, )</ID>
+    <ID>LongParameterList:TemporalFactLedgerTest.kt$TemporalFactLedgerTest$( turn: String, conversation: String = "conversation-1", subject: String = "user", predicate: String = "likes", value: String, at: Long, )</ID>
+    <ID>LongParameterList:VectorMemoryContextService.kt$VectorMemoryContextService$( private val snapshots: VectorSnapshotProvider, private val embeddings: QueryEmbeddingProvider, private val textProvider: MemoryTextProvider, private val resultLimit: Int = VectorSimilaritySearch.DEFAULT_RESULT_LIMIT, private val minimumScore: Double = VectorSimilaritySearch.DEFAULT_MINIMUM_SCORE, private val maxCharacters: Int = VectorMemoryRetriever.DEFAULT_MAX_CHARACTERS, private val vectorRrfWeight: Double = VectorMemoryRetriever.DEFAULT_VECTOR_WEIGHT, private val keywordRrfWeight: Double = VectorMemoryRetriever.DEFAULT_KEYWORD_WEIGHT, )</ID>
+    <ID>LongParameterList:VectorMemoryRetriever.kt$VectorMemoryRetriever$( snapshot: VectorSnapshot, queryVector: List&lt;Float&gt;, texts: List&lt;MemoryTextRecord&gt;, limit: Int = VectorSimilaritySearch.DEFAULT_RESULT_LIMIT, minimumScore: Double = VectorSimilaritySearch.DEFAULT_MINIMUM_SCORE, maxCharacters: Int = DEFAULT_MAX_CHARACTERS, queryText: String? = null, rrfConstant: Int = DEFAULT_RRF_CONSTANT, vectorWeight: Double = DEFAULT_VECTOR_WEIGHT, keywordWeight: Double = DEFAULT_KEYWORD_WEIGHT, )</ID>
+    <ID>LoopWithTooManyJumpStatements:ConversationContextWindow.kt$ConversationContextWindowBuilder$for</ID>
+    <ID>LoopWithTooManyJumpStatements:EraBackgroundStore.kt$EraBackgroundStore$for</ID>
+    <ID>LoopWithTooManyJumpStatements:EraCardImageSource.kt$EraCardImageSource$while</ID>
+    <ID>LoopWithTooManyJumpStatements:EraCommandNames.kt$EraCommandNames$for</ID>
+    <ID>LoopWithTooManyJumpStatements:EraPlayParsing.kt$for</ID>
+    <ID>LoopWithTooManyJumpStatements:EraResourcePak.kt$EraResourcePak$for</ID>
+    <ID>LoopWithTooManyJumpStatements:EraStartupLogStore.kt$EraStartupLogStore$for</ID>
+    <ID>LoopWithTooManyJumpStatements:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$for</ID>
+    <ID>LoopWithTooManyJumpStatements:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$while</ID>
+    <ID>LoopWithTooManyJumpStatements:PromptHistoryBudget.kt$PromptHistoryBudget$for</ID>
+    <ID>LoopWithTooManyJumpStatements:TemporalFactLedger.kt$TemporalFactLedger$for</ID>
+    <ID>LoopWithTooManyJumpStatements:VectorMemoryRetriever.kt$VectorMemoryRetriever$for</ID>
+    <ID>MagicNumber:AndroidKeystoreMemoryCredentialStore.kt$AndroidKeystoreMemoryCredentialStore$0xff</ID>
+    <ID>MagicNumber:AndroidKeystoreMemoryCredentialStore.kt$AndroidKeystoreMemoryCredentialStore$256</ID>
+    <ID>MagicNumber:CharacterCardLibraryScreen.kt$8192</ID>
+    <ID>MagicNumber:ChatDiagnosticExportCoordinator.kt$ChatDiagnosticExportCoordinator$100</ID>
+    <ID>MagicNumber:ChatEmbeddingDimensionsSelectionCoordinator.kt$ChatEmbeddingDimensionsSelectionCoordinator$768</ID>
+    <ID>MagicNumber:ChatEmbeddingDimensionsSettingsSection.kt$768</ID>
+    <ID>MagicNumber:ChatMemoryExtractionSchedulingCoordinator.kt$ChatMemoryExtractionSchedulingCoordinator$3</ID>
+    <ID>MagicNumber:ChatMemoryIndexRebuildCoordinator.kt$ChatMemoryIndexRebuildCoordinator$8</ID>
+    <ID>MagicNumber:ChatMemoryRuntimeCoordinator.kt$ChatMemoryRuntimeCoordinator$768</ID>
+    <ID>MagicNumber:ChatMemoryRuntimeCoordinator.kt$ChatMemoryRuntimeCoordinator$8</ID>
+    <ID>MagicNumber:ChatSendMessageCoordinator.kt$ChatSendMessageCoordinator$6</ID>
+    <ID>MagicNumber:ChatSendStreamFallbackCoordinator.kt$ChatSendStreamFallbackCoordinator$120</ID>
+    <ID>MagicNumber:ChatSendStreamFallbackCoordinator.kt$ChatSendStreamFallbackCoordinator$180</ID>
+    <ID>MagicNumber:ChatSessionImportCoordinator.kt$ChatSessionImportCoordinator$8192</ID>
+    <ID>MagicNumber:ConversationContextWindow.kt$ConversationContextWindowBuilder$3</ID>
+    <ID>MagicNumber:DiagnosticLogStore.kt$DiagnosticLogStore$3</ID>
+    <ID>MagicNumber:EmbeddingContracts.kt$EmbeddingModelSpec$256</ID>
+    <ID>MagicNumber:EmbeddingContracts.kt$EmbeddingModelSpec$4096</ID>
+    <ID>MagicNumber:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$3</ID>
+    <ID>MagicNumber:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$300</ID>
+    <ID>MagicNumber:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$399</ID>
+    <ID>MagicNumber:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$4</ID>
+    <ID>MagicNumber:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$5</ID>
+    <ID>MagicNumber:EmbeddingGemma2TextPolicy.kt$EmbeddingGemma2TextPolicy$128</ID>
+    <ID>MagicNumber:EmbeddingGemma2TextPolicy.kt$EmbeddingGemma2TextPolicy$256</ID>
+    <ID>MagicNumber:EmbeddingGemma2TextPolicy.kt$EmbeddingGemma2TextPolicy$512</ID>
+    <ID>MagicNumber:EmbeddingGemma2TextPolicy.kt$EmbeddingGemma2TextPolicy$768</ID>
+    <ID>MagicNumber:EmbeddingVectorCache.kt$EmbeddingVectorCache$0xff</ID>
+    <ID>MagicNumber:EmbeddingVectorCache.kt$EmbeddingVectorCache.&lt;no name provided&gt;$0.75f</ID>
+    <ID>MagicNumber:EraCardImageSource.kt$EraCardImageSource$6</ID>
+    <ID>MagicNumber:EraCommandSearch.kt$EraCommandSearch$0x4E00</ID>
+    <ID>MagicNumber:EraCommandSearch.kt$EraCommandSearch$0x9FFF</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x42</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x45</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x46</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x49</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x50</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x52</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$0x57</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$12</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$3</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$4</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$5</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$6</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$7</ID>
+    <ID>MagicNumber:GeneratedImageStore.kt$GeneratedImageStore$8</ID>
+    <ID>MagicNumber:ImageGenerationClient.kt$ImageGenerationClient$8192L</ID>
+    <ID>MagicNumber:ImageGenerationScreen.kt$1024</ID>
+    <ID>MagicNumber:ImageGenerationScreen.kt$120</ID>
+    <ID>MagicNumber:ImageGenerationScreen.kt$30</ID>
+    <ID>MagicNumber:ImageGenerationScreen.kt$300</ID>
+    <ID>MagicNumber:ImageGenerationScreen.kt$399</ID>
+    <ID>MagicNumber:ImageGenerationScreen.kt$8192L</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$0.50</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$0.90</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$100</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$1024</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$1024L</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$128</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$150</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$180</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$1_000_000L</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$256</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$260</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$3</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$300</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$32</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$40</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$5</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$512</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$70</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$74</ID>
+    <ID>MagicNumber:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$90</ID>
+    <ID>MagicNumber:LocalWorldBookService.kt$LocalWorldBookService$10</ID>
+    <ID>MagicNumber:MemoryExtractionJob.kt$MemoryExtractionJob$100</ID>
+    <ID>MagicNumber:MemoryExtractionJob.kt$MemoryExtractionJob$20</ID>
+    <ID>MagicNumber:MemoryExtractionJob.kt$MemoryExtractionJob$256</ID>
+    <ID>MagicNumber:MemoryExtractionJob.kt$MemoryExtractionJob$512</ID>
+    <ID>MagicNumber:MemoryExtractionJobCodec.kt$MemoryExtractionJobCodec$20</ID>
+    <ID>MagicNumber:MemoryExtractionJobRepository.kt$MemoryExtractionJobRepository$10</ID>
+    <ID>MagicNumber:MemoryExtractionJobRepository.kt$MemoryExtractionJobRepository$30_000L</ID>
+    <ID>MagicNumber:MemoryExtractionPipeline.kt$MemoryExtractionWorker$10</ID>
+    <ID>MagicNumber:MemoryExtractionPipeline.kt$MemoryExtractionWorker$30_000L</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$400</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$408</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$409</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$425</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$429</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$499</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$500</ID>
+    <ID>MagicNumber:MemoryExtractionQueueRunner.kt$MemoryExtractionFailurePolicy$599</ID>
+    <ID>MagicNumber:MemoryFactHistoryCodec.kt$MemoryFactHistoryCodec$12</ID>
+    <ID>MagicNumber:MemoryFactHistoryCodec.kt$MemoryFactHistoryCodec$4</ID>
+    <ID>MagicNumber:MemoryJobLedgerCodec.kt$MemoryJobLedgerCodec$12</ID>
+    <ID>MagicNumber:MemoryJobLedgerCodec.kt$MemoryJobLedgerCodec$4</ID>
+    <ID>MagicNumber:MemoryJobLedgerCodec.kt$MemoryJobLedgerCodec$8</ID>
+    <ID>MagicNumber:MemoryScopeFileNames.kt$MemoryScopeFileNames$12</ID>
+    <ID>MagicNumber:MemoryTextCodec.kt$MemoryTextCodec$12</ID>
+    <ID>MagicNumber:MemoryTextCodec.kt$MemoryTextCodec$16</ID>
+    <ID>MagicNumber:MemoryTextCodec.kt$MemoryTextCodec$32</ID>
+    <ID>MagicNumber:MemoryTextCodec.kt$MemoryTextCodec$4</ID>
+    <ID>MagicNumber:MemoryTextCodec.kt$MemoryTextCodec$64</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$1024</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$128</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$256</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$32</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$512</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$74</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$768</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStore$0xff</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStore$28</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStore$300</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStore$5</ID>
+    <ID>MagicNumber:NpuEvidenceStore.kt$NpuEvidenceStore$6</ID>
+    <ID>MagicNumber:OpenAiCompatibleChatClient.kt$ChatGenerationOptions$200_000</ID>
+    <ID>MagicNumber:SessionArchiveCodec.kt$SessionArchiveCodec$500</ID>
+    <ID>MagicNumber:TemporalFactCodec.kt$TemporalFactCodec$12</ID>
+    <ID>MagicNumber:TemporalFactCodec.kt$TemporalFactCodec$4</ID>
+    <ID>MagicNumber:VectorSnapshot.kt$VectorSnapshotCodec$0xffff</ID>
+    <ID>MagicNumber:VectorSnapshot.kt$VectorSnapshotCodec$1.17549435E-38f</ID>
+    <ID>MagicNumber:VectorSnapshot.kt$VectorSnapshotCodec$127</ID>
+    <ID>MagicNumber:VectorSnapshot.kt$VectorSnapshotCodec$127f</ID>
+    <ID>MagicNumber:VectorSnapshot.kt$VectorSnapshotCodec$4</ID>
+    <ID>MagicNumber:VectorSnapshot.kt$VectorSnapshotCodec$8</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$10</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$100</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$1024</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$3</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$4</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$5</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$6</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$8192</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$9999</ID>
+    <ID>MagicNumber:WorldBookLibraryScreen.kt$999999</ID>
+    <ID>MagicNumber:WorldBookLibraryStore.kt$WorldBookLibraryStore$100</ID>
+    <ID>MagicNumber:WorldBookLibraryStore.kt$WorldBookLibraryStore$3</ID>
+    <ID>MagicNumber:WorldBookLibraryStore.kt$WorldBookLibraryStore$4</ID>
+    <ID>MagicNumber:WorldBookLibraryStore.kt$WorldBookLibraryStore$5</ID>
+    <ID>MagicNumber:WorldBookLibraryStore.kt$WorldBookLibraryStore$6</ID>
+    <ID>MagicNumber:WorldBookParser.kt$WorldBookParser$100.0</ID>
+    <ID>MagicNumber:WorldBookParser.kt$WorldBookParser$3</ID>
+    <ID>MagicNumber:WorldBookParser.kt$WorldBookParser$4</ID>
+    <ID>MagicNumber:WorldBookParser.kt$WorldBookParser$5</ID>
+    <ID>MagicNumber:WorldBookParser.kt$WorldBookParser$6</ID>
+    <ID>MatchingDeclarationName:EraComposeGrimoireHub.kt$ComposeHubTab</ID>
+    <ID>MatchingDeclarationName:EraUnifiedMapModal.kt$MapLayerTab</ID>
+    <ID>MaxLineLength:AndroidKeystoreMemoryCredentialStore.kt$AndroidKeystoreMemoryCredentialStore$handle.length == HANDLE_LENGTH &amp;&amp; runCatching { UUID.fromString(handle).toString() == handle }.getOrDefault(false)</ID>
+    <ID>MaxLineLength:CharacterCardLibraryScreen.kt$OutlinedTextField(scenario, { scenario = it }, label = { Text("场景") }, modifier = Modifier.fillMaxWidth(), minLines = 3)</ID>
+    <ID>MaxLineLength:CharacterCardLibraryScreen.kt$OutlinedTextField(tagsText, { tagsText = it }, label = { Text("标签（逗号分隔）") }, modifier = Modifier.fillMaxWidth())</ID>
+    <ID>MaxLineLength:CharacterCardLibraryScreen.kt$Row</ID>
+    <ID>MaxLineLength:CharacterCardLibraryScreen.kt$Text(item.card.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)</ID>
+    <ID>MaxLineLength:CharacterCardLibraryStore.kt$CharacterCardLibraryStore$compareBy&lt;StoredCharacterCard, String&gt;(String.CASE_INSENSITIVE_ORDER) { item -&gt; item.card.name }</ID>
+    <ID>MaxLineLength:ChatMemoryExtractionSchedulingCoordinator.kt$ChatMemoryExtractionSchedulingCoordinator$(conversationId + "|" + turnIds.joinToString("|")).toByteArray(Charsets.UTF_8)</ID>
+    <ID>MaxLineLength:ChatMemoryIndexRebuildCoordinator.kt$ChatMemoryIndexRebuildCoordinator$diagnosticStore.info("memory.index.rebuild_not_needed", "reason=empty_source; scope=${memoryScopeId.take(8)}")</ID>
+    <ID>MaxLineLength:ChatMemoryRuntimeCoordinator.kt$ChatMemoryRuntimeCoordinator$"phase=${backendStatus.phase}; backend=${backendStatus.backend}; evidence=${backendStatus.backendEvidence}"</ID>
+    <ID>MaxLineLength:ChatMemoryRuntimeCoordinator.kt$ChatMemoryRuntimeCoordinator$if (installedModelResult.isFailure) "reason=model_asset_verification_failed" else "reason=model_not_installed"</ID>
+    <ID>MaxLineLength:ChatRequestDiagnostics.kt$ChatRequestDiagnostics$fun modelLabel(modelId: String): String</ID>
+    <ID>MaxLineLength:ChatScreen.kt$indexRebuildCoordinator = memoryOperationsCoordinator.createIndexRebuildCoordinator()</ID>
+    <ID>MaxLineLength:ChatScreen.kt$mutableStateOf(settings.getString("chat_api_base_url", "https://api.odys.work/v1") ?: "https://api.odys.work/v1")</ID>
+    <ID>MaxLineLength:ChatScreen.kt$mutableStateOf(settings.getString("memory_api_base_url", "https://api.odys.work/v1") ?: "https://api.odys.work/v1")</ID>
+    <ID>MaxLineLength:ChatScreen.kt$var characterCards by remember(context) { mutableStateOf(emptyList&lt;com.mistbell.tavern.v3.feature.character.StoredCharacterCard&gt;()) }</ID>
+    <ID>MaxLineLength:ChatWorldBookActivationCoordinator.kt$ChatWorldBookActivationCoordinator$.</ID>
+    <ID>MaxLineLength:DiagnosticLogStore.kt$DiagnosticLogStore$",}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\\.[A-Za-z0-9_-]{20,})\\b"</ID>
+    <ID>MaxLineLength:DiagnosticLogStore.kt$DiagnosticLogStore$.</ID>
+    <ID>MaxLineLength:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$suspend</ID>
+    <ID>MaxLineLength:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$val metadata = "$stampVersion\n$canonicalPath\n${modelFile.length()}\n${modelFile.lastModified()}\n$expectedDigest"</ID>
+    <ID>MaxLineLength:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager.Companion$"https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/86b903a/embeddinggemma-2-740m.litertlm"</ID>
+    <ID>MaxLineLength:EmbeddingGemma2ModelAssetManagerTest.kt$EmbeddingGemma2ModelAssetManagerTest$assertTrue(EmbeddingGemma2ModelAssetManager.MODEL_DOWNLOAD_URL.contains("86b903a/embeddinggemma-2-740m.litertlm"))</ID>
+    <ID>MaxLineLength:EmbeddingGemma2RuntimeAdapterTest.kt$EmbeddingGemma2RuntimeAdapterTest$EmbeddingBatch(inputs.map { List(EmbeddingGemma2TextPolicy.NATIVE_DIMENSIONS) { 0.75f } }, rawStatus)</ID>
+    <ID>MaxLineLength:EmbeddingGemma2RuntimeAdapterTest.kt$EmbeddingGemma2RuntimeAdapterTest$val cached = EmbeddingGemma2RuntimeAdapter.cachedQuery(query, modelProfileId = EmbeddingGemma2TextPolicy.MODEL_ID)</ID>
+    <ID>MaxLineLength:EmbeddingGemma2RuntimeAdapterTest.kt$EmbeddingGemma2RuntimeAdapterTest$val d = EmbeddingVectorCache.key("same", "model-a", 768, policyVersion = EmbeddingGemma2TextPolicy.POLICY_VERSION + 1)</ID>
+    <ID>MaxLineLength:EmbeddingGemma2RuntimeAdapterTest.kt$EmbeddingGemma2RuntimeAdapterTest.&lt;no name provided&gt;$vectors = formattedInputs.map { List(EmbeddingGemma2TextPolicy.NATIVE_DIMENSIONS) { 0.25f } }</ID>
+    <ID>MaxLineLength:EraAdaptiveMenu.kt$.</ID>
+    <ID>MaxLineLength:EraAdaptiveMenu.kt$if</ID>
+    <ID>MaxLineLength:EraAdaptiveMenu.kt$val showCode = code.isNotEmpty() &amp;&amp; code.length &lt;= 5 &amp;&amp; code.all { it.isDigit() || it == '-' }</ID>
+    <ID>MaxLineLength:EraAnimeCutout.kt$EraAnimeCutout$.</ID>
+    <ID>MaxLineLength:EraBackgroundStore.kt$EraBackgroundStore$private fun normalizeName(raw: String): String</ID>
+    <ID>MaxLineLength:EraCardImageSource.kt$EraCardImageSource$context.contentResolver.query(docUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)</ID>
+    <ID>MaxLineLength:EraCharaTable.kt$EraCharaTable$bytes.size &gt;= 3 &amp;&amp; bytes[0] == 0xEF.toByte() &amp;&amp; bytes[1] == 0xBB.toByte() &amp;&amp; bytes[2] == 0xBF.toByte()</ID>
+    <ID>MaxLineLength:EraCommandCategories.kt$internal fun isStateToggle(label: String): Boolean</ID>
+    <ID>MaxLineLength:EraCommandHubLogic.kt$if</ID>
+    <ID>MaxLineLength:EraCommandHubLogic.kt$listOf(HubPageId.LOVE_CARESS, HubPageId.LOVE_POSE, HubPageId.LOVE_SERVICE, HubPageId.LOVE_TOY, HubPageId.LOVE_SYSTEM)</ID>
+    <ID>MaxLineLength:EraCommandSearch.kt$EraCommandSearch$private fun normalize(raw: String): String</ID>
+    <ID>MaxLineLength:EraComposeGrimoireHub.kt$Box</ID>
+    <ID>MaxLineLength:EraComposeGrimoireHub.kt$Text("👘 ${clothes.joinToString(" / ")}", color = Color(0xFF9890A8), fontSize = 11.sp)</ID>
+    <ID>MaxLineLength:EraComposeGrimoireHub.kt$Text(text = text, color = Color(0xFFECE8F2), fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)</ID>
+    <ID>MaxLineLength:EraComposeGrimoireHub.kt$items</ID>
+    <ID>MaxLineLength:EraComposeGrimoireHub.kt$setOf("641", "9072", "9076", "9000", "9101", "770", "771", "993", "10000", "10001")</ID>
+    <ID>MaxLineLength:EraComposeGrimoireHub.kt$text = "好感 ${target.favor ?: "-"} 信赖 ${target.trust ?: "-"} 欲求 ${target.desire ?: "-"}"</ID>
+    <ID>MaxLineLength:EraCustomCharaStore.kt$EraCustomCharaStore$val dec = "${mr.groupValues[2]}.${mr.groupValues[3].ifEmpty { "0" }}".toDoubleOrNull() ?: 1.0</ID>
+    <ID>MaxLineLength:EraHudCards.kt$Text(text = "着装：" + clothes.joinToString(" / "), color = TavernPalette.TextSecondary, fontSize = 12.sp)</ID>
+    <ID>MaxLineLength:EraHudParser.kt$.</ID>
+    <ID>MaxLineLength:EraMultiStageSprites.kt$)</ID>
+    <ID>MaxLineLength:EraMultiStageSprites.kt$LaunchedEffect</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$.</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$Box</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$Column</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$HubToolChip("收起4级 ✕", Color(0xFFFFB4D2)) { level4WorldMapOpen = false }</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$Row</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$Text(p.label, color = Color(0xFFF5F2FA), fontSize = 11.5.sp, maxLines = 1)</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$if</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$items</ID>
+    <ID>MaxLineLength:EraPagedCommandHub.kt$modifier = Modifier.fillMaxSize().background(Color(0xD907050E)).padding(10.dp)</ID>
+    <ID>MaxLineLength:EraPlayOverlays.kt$.</ID>
+    <ID>MaxLineLength:EraPlayOverlays.kt$Text(text = "◇ 背景", color = TavernPalette.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)</ID>
+    <ID>MaxLineLength:EraPlayScreen.kt$(screenKind == EraScreenKind.LOADING &amp;&amp; !pendingContentCommand &amp;&amp; lastMainStageKind.value == EraScreenKind.DAILY)</ID>
+    <ID>MaxLineLength:EraPlayScreen.kt$(screenKind == EraScreenKind.LOADING &amp;&amp; !pendingContentCommand &amp;&amp; lastMainStageKind.value == EraScreenKind.INTIMATE)</ID>
+    <ID>MaxLineLength:EraPlayScreen.kt$(treeHeaderValues.isNotEmpty() &amp;&amp; (it.button.value.trim() to it.label) in treeHeaderValues)</ID>
+    <ID>MaxLineLength:EraPlayScreen.kt$remember</ID>
+    <ID>MaxLineLength:EraPlayScreen.kt$}</ID>
+    <ID>MaxLineLength:EraPortraitInteraction.kt$PortraitInteractionState$matchedCommand = findBestCommandForZone(PortraitHitZone.HEAD, intimate, availableButtons, clothingState.isUndressed, favorTier)</ID>
+    <ID>MaxLineLength:EraPortraitInteraction.kt$PortraitInteractionState$matchedCommand = findBestCommandForZone(PortraitHitZone.SKIRT, intimate, availableButtons, clothingState.isUndressed, favorTier)</ID>
+    <ID>MaxLineLength:EraQuickSlotStore.kt$.</ID>
+    <ID>MaxLineLength:EraQuickSlotStore.kt$Text("⚙ 设置右下角 4 个常用快捷按钮", color = Color(0xFFD9B664), fontSize = 13.5.sp, fontWeight = FontWeight.Bold)</ID>
+    <ID>MaxLineLength:EraSpriteStore.kt$EraSpriteStore$(cleanSrc.contains('/') || Regex("""\.(png|webp|jpg|jpeg)$""", RegexOption.IGNORE_CASE).containsMatchIn(cleanSrc))</ID>
+    <ID>MaxLineLength:EraSpriteStore.kt$EraSpriteStore$bytes.size &gt;= 3 &amp;&amp; bytes[0] == 0xEF.toByte() &amp;&amp; bytes[1] == 0xBB.toByte() &amp;&amp; bytes[2] == 0xBF.toByte()</ID>
+    <ID>MaxLineLength:EraSpriteStore.kt$EraSpriteStore$if</ID>
+    <ID>MaxLineLength:EraSpriteStore.kt$EraSpriteStore$synchronized(this) { zip.getInputStream(entry)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) } }</ID>
+    <ID>MaxLineLength:EraStageBackground.kt$matches.firstOrNull { it.nameWithoutExtension.endsWith("_1") || it.nameWithoutExtension.contains("夜") }</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$Column</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$EraStartupLogStore$fun latestLogPath(context: Context): String</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$EraStartupLogStore$fun logDir(context: Context): File</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$LazyColumn</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$Text("⚠ 3级视图 · 启动警告与脚本报错日志", color = Color(0xFFD9B664), fontSize = 13.sp, fontWeight = FontWeight.Bold)</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$Text(tab.title, color = if (selected) Color(0xFFD9B664) else Color(0xFFECE8F2), fontSize = 10.5.sp)</ID>
+    <ID>MaxLineLength:EraStartupLogStore.kt$modifier = Modifier.fillMaxWidth().clickable { inspectedEntry = item }.padding(vertical = 2.dp)</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$"${if (card.summoned) "✦ 在场 " else "○ "}${card.name} (#${card.charaNo}) · ${card.title}"</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$Column</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$LazyColumn</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$Row</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$Text("✎ 4级卡片 · 自定义 CSV 与立绘绑定", color = Color(0xFFD9B664), fontSize = 12.sp, fontWeight = FontWeight.Bold)</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$statusTip = EraCustomCharaStore.syncSummonedToWorkspace(context, gameKeyHint, gameDir, next)</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$textStyle = TextStyle(color = Color(0xFFECE8F2), fontSize = 11.sp, fontFamily = FontFamily.Monospace)</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$val check = EraCustomCharaStore.validateAndNormalizeCsv(rawCsvText, existing?.charaNo ?: defaultNo)</ID>
+    <ID>MaxLineLength:EraSummonDialog.kt$val next = EraCustomCharaStore.saveCard(context, gameKeyHint, card.copy(summoned = !card.summoned))</ID>
+    <ID>MaxLineLength:EraUnifiedMapModal.kt$Box</ID>
+    <ID>MaxLineLength:ImageGenerationClientTest.kt$ImageGenerationClientTest$.</ID>
+    <ID>MaxLineLength:ImageGenerationScreen.kt$ImageGenerationRequest(prompt = promptForRequest, model = modelForRequest)</ID>
+    <ID>MaxLineLength:ImageGenerationScreen.kt$mutableStateOf(settings.getString("image_api_base_url", "https://api.odys.work/v1") ?: "https://api.odys.work/v1")</ID>
+    <ID>MaxLineLength:ImageGenerationScreen.kt$store.save(GeneratedImage(base64Data = encoded), remote.prompt, remote.model)</ID>
+    <ID>MaxLineLength:ImageGenerationScreen.kt$stored += store.save(image, promptForRequest, result.model ?: modelForRequest)</ID>
+    <ID>MaxLineLength:InferenceRuntimeStatus.kt$InferenceBackendSelection$/** Preference order never implies availability; probes must identify their evidence level before claiming hardware execution. */</ID>
+    <ID>MaxLineLength:LegacyCharacterCardImporter.kt$LegacyCharacterCardImporter$exampleDialogue = data.optString("mes_example", data.optString("example_dialogue", data.optString("exampleDialogue", "")))</ID>
+    <ID>MaxLineLength:LegacyCharacterCardImporter.kt$LegacyCharacterCardImporter$firstMessage = data.optString("first_mes", data.optString("first_message", data.optString("firstMessage", "")))</ID>
+    <ID>MaxLineLength:LegacyCharacterCardImporterTest.kt$LegacyCharacterCardImporterTest$"""{"name":"Rowan","firstMessage":"Stay close.","exampleDialogue":"{{char}}: Ready.","creatorcomment":"Notes"}"""</ID>
+    <ID>MaxLineLength:LiteRtBackendAvailability.kt$LiteRtBackendAvailability.Companion$add("Android API $NPU_MIN_ANDROID_API or newer is required for LiteRT NPU; device API is $androidApiLevel")</ID>
+    <ID>MaxLineLength:LiteRtBackendAvailability.kt$LiteRtBackendAvailability.Companion$if (!npuModelCompatible) add("installed model SHA-256 does not match the pinned Qualcomm SM8650 model")</ID>
+    <ID>MaxLineLength:LiteRtBackendAvailabilityTest.kt$LiteRtBackendAvailabilityTest$LiteRtBackendAvailability.SM8650_NPU_REQUIRED_LIBRARIES.forEach { File(directory, it).writeBytes(byteArrayOf(1)) }</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$" status=${evidence.status}; evidence=${evidence.file.name}; apkSha256MatchesCurrent=${evidence.apkSha256MatchesCurrent}"</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$"backend=${backend.name}; cases=${outcomes.size}; successes=$successes; failures=${outcomes.size - successes}"</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$"caseLengths=${lengths.joinToString(",")}; modelProfile=QUALCOMM_SM8650; padding=not_applied; evidenceStatus=pending"</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$"elapsedMs=$elapsedMillis; backend=${backend.name}; runtimeFallbackApplied=${fallbackReason != null}; "</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$"outputCount=${responses.size}; dimensions=${responses.firstOrNull()?.embedding?.size ?: 0}; "</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$"tokenLengths=unavailable; normalize=true; outputSize=${EmbeddingGemma2TextPolicy.NATIVE_DIMENSIONS}"</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$logWarn("embedding.benchmark.started", "backend=${backend.name}; modelProfile=QUALCOMM_SM8650; warmup=1; repeats=5")</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$phase = if (fallbackReason == null) InferencePhase.READY else InferencePhase.FALLBACK</ID>
+    <ID>MaxLineLength:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$runCatching { engine?.close() }.onFailure { logWarn("embedding.engine.close.failed", it::class.java.simpleName) }</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(emptyList&lt;ActivatedWorldBookEntry&gt;(), service.activateEntries(listOf(cooldown), "dragon", state = cooldownState))</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(emptyList&lt;ActivatedWorldBookEntry&gt;(), service.activateEntries(listOf(delayed), "dragon", state = delayedState))</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(emptyList&lt;ActivatedWorldBookEntry&gt;(), service.activateEntries(listOf(delayed), "dragon", state = state))</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(emptyList&lt;ActivatedWorldBookEntry&gt;(), service.activateEntries(listOf(sticky), "unrelated", state = state))</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(listOf("cooldown"), service.activateEntries(listOf(cooldown), "dragon", state = cooldownState).map { it.entry.id })</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(listOf("delayed"), service.activateEntries(listOf(delayed), "unrelated", state = delayedState).map { it.entry.id })</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(listOf("delayed-two"), service.activateEntries(listOf(delayed), "unrelated", state = state).map { it.entry.id })</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(listOf("sticky"), service.activateEntries(listOf(sticky), "dragon", state = state).map { it.entry.id })</ID>
+    <ID>MaxLineLength:LocalWorldBookServiceTest.kt$LocalWorldBookServiceTest$assertEquals(listOf("sticky"), service.activateEntries(listOf(sticky), "unrelated", state = state).map { it.entry.id })</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$.</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$diagnostics.error("embedding.npu.diagnostic_probe.inference_failed", "evidenceStatus=not_generated; $detail")</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$diagnostics.info("embedding.model.import.succeeded", "bytes=${imported.sizeBytes}; sha256=${imported.sha256}")</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$if</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$operationMessage = "GPU/CPU 对照实验无法启动：${error::class.java.simpleName}: ${error.message ?: "unknown error"}"</ID>
+    <ID>MaxLineLength:MainActivity.kt$MainActivity$val detail = "${error::class.java.simpleName}: ${error.message ?: "backend unavailable"}".take(180)</ID>
+    <ID>MaxLineLength:MemoryExtractionClient.kt$MemoryExtractionClient.&lt;no name provided&gt;$httpFailure ?: MemoryExtractionOutcome.Failure("Memory-extraction response could not be processed.")</ID>
+    <ID>MaxLineLength:MemoryExtractionJobRepository.kt$)</ID>
+    <ID>MaxLineLength:MemoryExtractionJobRepository.kt$MemoryExtractionJobRepository$read().filter { it.historyScopeId == historyScopeId &amp;&amp; it.state != MemoryExtractionJob.State.PERMANENT_FAILURE }</ID>
+    <ID>MaxLineLength:MemoryExtractionQueueRunner.kt$MemoryExtractionQueueRunner.RetryableInputException$class</ID>
+    <ID>MaxLineLength:MemoryExtractionQueueWorker.kt$MemoryExtractionQueueWorker$diagnostics.info(event, "job=${job.id.take(JOB_ID_PREFIX_CHARS)}; $detail")</ID>
+    <ID>MaxLineLength:MemoryFactHistoryCodec.kt$MemoryFactHistoryCodec$private fun readNullableString(input: DataInputStream): String?</ID>
+    <ID>MaxLineLength:MemoryIndexRebuilder.kt$MemoryIndexRebuilder$"Vector snapshot could not be saved. Source hashes prevent stale vectors from matching changed text; retry the rebuild."</ID>
+    <ID>MaxLineLength:MemoryJobLedgerCodec.kt$MemoryJobLedgerCodec$private fun readNullableString(input: DataInputStream): String?</ID>
+    <ID>MaxLineLength:MemoryScaleTestProfile.kt$MemoryScaleTestProfile.Companion$fun fromRecordCount(recordCount: Int): MemoryScaleTestProfile?</ID>
+    <ID>MaxLineLength:MemoryTextMemoryCache.kt$MemoryTextMemoryCache.&lt;no name provided&gt;$override fun removeEldestEntry(eldest: MutableMap.MutableEntry&lt;Key, List&lt;MemoryTextRecord&gt;&gt;): Boolean</ID>
+    <ID>MaxLineLength:NpuEvidenceStatusPolicyTest.kt$NpuEvidenceStatusPolicyTest$val wrongLengths = cases().apply { put(0, JSONObject().put("inputChars", 2).put("result", "success").put("dimensions", 768)) }</ID>
+    <ID>MaxLineLength:NpuEvidenceStore.kt$NpuEvidenceStore$Regex("""chars=(\d+)""").find(outcome)?.groupValues?.get(1)?.toIntOrNull() ?: JSONObject.NULL</ID>
+    <ID>MaxLineLength:NpuEvidenceStore.kt$NpuEvidenceStore$Regex("""dimensions=(\d+)""").find(outcome)?.groupValues?.get(1)?.toIntOrNull() ?: JSONObject.NULL</ID>
+    <ID>MaxLineLength:NpuEvidenceStore.kt$NpuEvidenceStore$Regex("""elapsedMs=(-?\d+)""").find(outcome)?.groupValues?.get(1)?.toLongOrNull() ?: JSONObject.NULL</ID>
+    <ID>MaxLineLength:NpuEvidenceStore.kt$NpuEvidenceStore$if (android.os.Build.VERSION.SDK_INT &gt;= 28) info.longVersionCode.toString() else info.versionCode.toString()</ID>
+    <ID>MaxLineLength:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$ChatStreamFailure(ChatFailureKind.NETWORK, safeMessage = "Chat provider request failed.")</ID>
+    <ID>MaxLineLength:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$it.has("cache_read_input_tokens") -&gt; it.optInt("cache_read_input_tokens")</ID>
+    <ID>MaxLineLength:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$kind = if (call.isCanceled()) ChatFailureKind.CANCELLED else ChatFailureKind.NETWORK</ID>
+    <ID>MaxLineLength:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$val completionTokens = usage.optInt("completion_tokens", usage.optInt("output_tokens", 0))</ID>
+    <ID>MaxLineLength:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$val promptTokens = usage.optInt("prompt_tokens", usage.optInt("input_tokens", 0))</ID>
+    <ID>MaxLineLength:PersistedMemoryIndexRebuilder.kt$PersistedMemoryIndexRebuilder$suspend fun rebuild(records: List&lt;MemoryTextRecord&gt;): MemoryIndexRebuildResult</ID>
+    <ID>MaxLineLength:PersistedMemoryIndexRebuilderTest.kt$PersistedMemoryIndexRebuilderTest.FakeTextStore$override fun loadMemoryTexts(): List&lt;MemoryTextRecord&gt;</ID>
+    <ID>MaxLineLength:PromptAssembler.kt$PromptAssembler$if (memoryFacts.isNotEmpty()) add("Relevant memory facts:\n" + memoryFacts.joinToString("\n") { "- $it" })</ID>
+    <ID>MaxLineLength:PromptHistoryBudgetTest.kt$PromptHistoryBudgetTest$assertEquals(emptyList&lt;PromptMessage&gt;(), PromptHistoryBudget.select(listOf(PromptMessage(PromptRole.USER, "x")), 0, 5))</ID>
+    <ID>MaxLineLength:PromptHistoryBudgetTest.kt$PromptHistoryBudgetTest$assertEquals(listOf(PromptMessage(PromptRole.ASSISTANT, oversizedReply)), PromptHistoryBudget.select(history, 5, 2))</ID>
+    <ID>MaxLineLength:RetryPolicy.kt$RetryPolicy$fun</ID>
+    <ID>MaxLineLength:SessionArchiveCodec.kt$SessionArchiveCodec$private fun parseKind(raw: String): SessionKind</ID>
+    <ID>MaxLineLength:SessionArchiveCodecTest.kt$SessionArchiveCodecTest$val invalidJson = """{"format":"mistbell-session","version":1,"messages":[{"id":"ok","role":"user","content":"hi"},42]}"""</ID>
+    <ID>MaxLineLength:StableConversationWindowPlanner.kt$StableConversationWindowPlanner$messages.sumOf { it.content.length.toLong() } &gt; config.maxHistoryChars.toLong() / PIN_BUDGET_DIVISOR</ID>
+    <ID>MaxLineLength:TemporalFactExtractionPipelineTest.kt$TemporalFactExtractionPipelineTest.InMemoryFacts$override fun load(): TemporalFactLoadResult</ID>
+    <ID>MaxLineLength:TemporalFactExtractionPipelineTest.kt$TemporalFactExtractionPipelineTest.InMemoryTexts$override fun load(): MemoryTextLoadResult</ID>
+    <ID>MaxLineLength:TemporalFactExtractionPipelineTest.kt$TemporalFactExtractionPipelineTest.UpdateOnlyFacts$override</ID>
+    <ID>MaxLineLength:TemporalFactLedger.kt$TemporalFactLedger$private fun normalize(value: String): String</ID>
+    <ID>MaxLineLength:TemporalFactLedgerTest.kt$TemporalFactLedgerTest$assertTrue(facts.all { it.validUntilEpochMillis == null || it.validUntilEpochMillis &gt;= it.validFromEpochMillis })</ID>
+    <ID>MaxLineLength:VectorMemoryRetrieverTest.kt$VectorMemoryRetrieverTest$StoredVector("v-${case.distractor.id}", case.distractor.sourceTextSha256, 2L, case.distractorVector)</ID>
+    <ID>MaxLineLength:VectorMemoryRetrieverTest.kt$VectorMemoryRetrieverTest$StoredVector("v-${case.relevant.id}", case.relevant.sourceTextSha256, 1L, case.relevantVector)</ID>
+    <ID>MaxLineLength:VectorMemoryRetrieverTest.kt$VectorMemoryRetrieverTest$val long = MemoryTextRecord("long-keyword", "x".repeat(VectorMemoryRetriever.MAX_KEYWORD_SCAN_CHARACTERS) + " Beijing")</ID>
+    <ID>MaxLineLength:VectorSearchRecallQualityTest.kt$VectorSearchRecallQualityTest$)</ID>
+    <ID>MaxLineLength:VectorSnapshotCodecTest.kt$VectorSnapshotCodecTest$assertTrue("encoded=${encoded.size}; floatVectorBytes=$floatPayloadBytes", encoded.size.toLong() &lt; floatPayloadBytes * 0.30)</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$OutlinedTextField(cooldownText, { cooldownText = it.filter(Char::isDigit).take(4) }, label = { Text("冷却轮数") })</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$OutlinedTextField(delayText, { delayText = it.filter(Char::isDigit).take(4) }, label = { Text("延迟轮数") })</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$OutlinedTextField(depthRole, { depthRole = it }, label = { Text("深度角色（system / user / assistant）") })</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$OutlinedTextField(orderText, { orderText = it.filter(Char::isDigit).take(6) }, label = { Text("插入顺序") })</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$TextButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/json", "*/*")) }) { Text("导入") }</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$if (it.id == entry.id) it.copy(disable = !it.disable) else it</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$store.save(selected.copy(entries = selected.entries.filterNot { it.id == entry.id } + entry))</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$store.save(selected.copy(entries = selected.entries.filterNot { it.id == entry.id }))</ID>
+    <ID>MaxLineLength:WorldBookLibraryScreen.kt$}</ID>
+    <ID>MaxLineLength:WorldBookPlacementTest.kt$WorldBookPlacementTest$entry("depth-zero", WorldBookPlacement.POSITION_DEPTH, depth = 0, role = WorldBookPlacement.DEPTH_ROLE_USER)</ID>
+    <ID>MaxLineLength:WorldbookPlanner.kt$WorldbookPlanner.Companion$internal fun regexCacheContainsForTest(key: String): Boolean</ID>
+    <ID>MaxLineLength:WorldbookPlanner.kt$WorldbookPlanner.Companion.&lt;no name provided&gt;$override fun removeEldestEntry(eldest: MutableMap.MutableEntry&lt;String, Regex?&gt;?): Boolean</ID>
+    <ID>NestedBlockDepth:EraBackgroundStore.kt$EraBackgroundStore$private fun docUri( tree: String, context: Context, displayName: String, ): Uri?</ID>
+    <ID>NestedBlockDepth:EraBackgroundStore.kt$EraBackgroundStore$private fun listNames( context: Context, tree: String, ): List&lt;String&gt;?</ID>
+    <ID>NestedBlockDepth:EraCharaTable.kt$EraCharaTable$fun idFor( gameDir: String?, name: String?, ): Int?</ID>
+    <ID>NestedBlockDepth:EraCustomCharaStore.kt$EraCustomCharaStore$fun allocateSafeId( context: Context, gameKeyHint: String?, gameDir: String?, ): Int</ID>
+    <ID>NestedBlockDepth:EraCustomCharaStore.kt$EraCustomCharaStore$fun patchZipBeforeEngineStart( sourceZip: File, cacheDir: File, ): File</ID>
+    <ID>NestedBlockDepth:EraCustomCharaStore.kt$EraCustomCharaStore$private fun patchMagicErbText(text: String): String</ID>
+    <ID>NestedBlockDepth:EraHudParser.kt$internal fun parseEraHud(lines: List&lt;TurnDisplayLine&gt;): EraHud</ID>
+    <ID>NestedBlockDepth:EraHudParser.kt$internal fun parseMoodAndReasonByColor(lines: List&lt;TurnDisplayLine&gt;): Pair&lt;Int?, Int?&gt;</ID>
+    <ID>NestedBlockDepth:EraMultiStageSprites.kt$private fun extractCharacterPackSelectors(lines: List&lt;TurnDisplayLine&gt;): Map&lt;Int, String&gt;</ID>
+    <ID>NestedBlockDepth:EraPlayParsing.kt$internal fun extractScriptTreeGroups( lines: List&lt;TurnDisplayLine&gt;, minValidLineUid: Long, generation: Long, ): List&lt;EraScriptTreeGroup&gt;</ID>
+    <ID>NestedBlockDepth:EraPortraitRenderer.kt$internal fun trimPortraitMargins(src: Bitmap): Bitmap</ID>
+    <ID>NestedBlockDepth:EraStageBackground.kt$private fun findDiskBackground( gameDir: String, place: String, placeId: Int?, nocturnal: Boolean, ): File?</ID>
+    <ID>NestedBlockDepth:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$suspend fun runNpuInputLengthProbe(): List&lt;String&gt;</ID>
+    <ID>NestedBlockDepth:VectorMemoryRetriever.kt$VectorMemoryRetriever$private fun countMatchedQueryTerms( text: String, queryTerms: Set&lt;String&gt;, ): Int</ID>
+    <ID>RethrowCaughtException:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$throw cancelled</ID>
+    <ID>RethrowCaughtException:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$throw error</ID>
+    <ID>ReturnCount:AndroidKeystoreMemoryCredentialStore.kt$AndroidKeystoreMemoryCredentialStore$@Synchronized override fun resolve(handle: String): String?</ID>
+    <ID>ReturnCount:AtomicMemoryFactHistoryStore.kt$AtomicMemoryFactHistoryStore$@Synchronized override fun load(): MemoryFactHistoryLoadResult</ID>
+    <ID>ReturnCount:AtomicMemoryJobLedgerStore.kt$AtomicMemoryJobLedgerStore$@Synchronized override fun load(): MemoryJobLedgerLoadResult</ID>
+    <ID>ReturnCount:CharacterCardLibraryStore.kt$CharacterCardLibraryStore$fun delete(id: String): Boolean</ID>
+    <ID>ReturnCount:ChatHistoryStore.kt$ChatHistoryStore$@Synchronized fun load(): ChatHistoryLoadResult</ID>
+    <ID>ReturnCount:ChatMemoryExtractionSchedulingCoordinator.kt$ChatMemoryExtractionSchedulingCoordinator$fun schedule( providers: ProviderProfileSet, history: List&lt;ChatLine&gt;, )</ID>
+    <ID>ReturnCount:ChatSendRequestPreflightCoordinator.kt$ChatSendRequestPreflightCoordinator$fun prepare( userText: String, busy: Boolean, worldbooksReady: Boolean, baseUrl: String, modelId: String, apiKey: String, memoryBaseUrl: String, memoryModelId: String, memoryApiKey: String, ): PreparedChatSendRequest?</ID>
+    <ID>ReturnCount:ConversationContextWindow.kt$ConversationContextWindowBuilder$private fun buildExtractiveSummary( history: List&lt;PromptMessage&gt;, maxChars: Int, ): String</ID>
+    <ID>ReturnCount:EmbeddingGemma2RuntimeAdapter.kt$EmbeddingGemma2RuntimeAdapter.Companion$fun cachedQuery( query: String, outputDimensions: Int = EmbeddingGemma2TextPolicy.NATIVE_DIMENSIONS, modelProfileId: String = EmbeddingGemma2TextPolicy.MODEL_ID, onDiagnostic: (String, String) -&gt; Unit = { event, detail -&gt; EmbeddingVectorCache.log(event, detail) }, ): EmbeddingBatch?</ID>
+    <ID>ReturnCount:EndpointPolicy.kt$EndpointPolicy$fun validateBaseUrl(rawValue: String): EndpointValidation</ID>
+    <ID>ReturnCount:EraAmbient.kt$EraAmbient$fun of(file: File?): Color?</ID>
+    <ID>ReturnCount:EraAnimeCutout.kt$EraAnimeCutout$fun processIfOpaque( context: Context, sourceKey: String, raw: Bitmap, forceCard: Boolean = false, ): Bitmap</ID>
+    <ID>ReturnCount:EraAnimeCutout.kt$EraAnimeCutout$private fun runOnnx( context: Context, src: Bitmap, ): Bitmap?</ID>
+    <ID>ReturnCount:EraAnimeCutout.kt$EraAnimeCutout$private fun runOnnxWith( context: Context, src: Bitmap, session: Any, tag: String, ): Bitmap?</ID>
+    <ID>ReturnCount:EraBackgroundStore.kt$EraBackgroundStore$fun find( context: Context, scene: String?, nocturnal: Boolean, ): Uri?</ID>
+    <ID>ReturnCount:EraBackgroundStore.kt$EraBackgroundStore$fun findInGame( gameDir: String?, scene: String?, nocturnal: Boolean, ): File?</ID>
+    <ID>ReturnCount:EraCardImageSource.kt$EraCardImageSource$fun load( context: Context, fileName: String, maxDim: Int, ): Bitmap?</ID>
+    <ID>ReturnCount:EraCommandSearch.kt$EraCommandSearch$private fun score( goal: String, label: String, ): Float</ID>
+    <ID>ReturnCount:EraDockPopover.kt$private fun formatOrbShortLabel(raw: String): String</ID>
+    <ID>ReturnCount:EraEngineSession.kt$EraEngineSession$fun submitInput( value: String, generation: Long? = _state.value.generation, )</ID>
+    <ID>ReturnCount:EraMultiStageSprites.kt$fun recordExactName( raw: String, allowSingleChar: Boolean, )</ID>
+    <ID>ReturnCount:EraMultiStageSprites.kt$fun tryAddGameActor( raw: String?, primary: Boolean, charaNoIn: Int? = null, )</ID>
+    <ID>ReturnCount:EraMultiStageSprites.kt$internal fun extractPortraitPackFromAction(label: String): String?</ID>
+    <ID>ReturnCount:EraMultiStageSprites.kt$internal fun isSameCharacterName( a: String, b: String, ): Boolean</ID>
+    <ID>ReturnCount:EraPlayParsing.kt$internal fun extractScriptTreeGroups( lines: List&lt;TurnDisplayLine&gt;, minValidLineUid: Long, generation: Long, ): List&lt;EraScriptTreeGroup&gt;</ID>
+    <ID>ReturnCount:EraPlayParsing.kt$internal fun isAdaptiveMenuNavButton( label: String, value: String, ): Boolean</ID>
+    <ID>ReturnCount:EraPlayParsing.kt$internal fun isAsciiMapArtLine(text: String): Boolean</ID>
+    <ID>ReturnCount:EraPlayParsing.kt$internal fun isDebugDivider(text: String): Boolean</ID>
+    <ID>ReturnCount:EraPlayParsing.kt$internal fun parseHexColor(hex: String?): Color?</ID>
+    <ID>ReturnCount:EraResourcePak.kt$EraResourcePak$fun findEntry( gameDir: String, relative: String, ): String?</ID>
+    <ID>ReturnCount:EraResourcePak.kt$EraResourcePak$fun loadBitmap( gameDir: String, relatives: List&lt;String&gt;, maxDim: Int, ): Bitmap?</ID>
+    <ID>ReturnCount:EraResourcePak.kt$EraResourcePak$fun resolve( file: File, gameDirHint: String? = null, ): File</ID>
+    <ID>ReturnCount:EraResourcePak.kt$EraResourcePak$private fun extractEntryAtomically( gameDir: String, entry: String, ): File?</ID>
+    <ID>ReturnCount:EraSceneMap.kt$internal fun findSceneMapFile( gameDir: String?, region: String?, ): File?</ID>
+    <ID>ReturnCount:EraStartupLogStore.kt$EraStartupLogStore$private fun classifyLine(raw: String): EraLogLevel?</ID>
+    <ID>ReturnCount:GeneratedImageStore.kt$GeneratedImageStore$fun delete(id: String): Boolean</ID>
+    <ID>ReturnCount:MainActivity.kt$MainActivity$private fun runEmbeddingSelfTest(allowDiagnosticNpuProbe: Boolean = false)</ID>
+    <ID>ReturnCount:MemoryExtractionJobStore.kt$MemoryExtractionJobStore$@Synchronized override fun load(): MemoryExtractionJobLoadResult</ID>
+    <ID>ReturnCount:MemoryExtractionPipeline.kt$MemoryExtractionWorker$@Synchronized fun processNext(observer: (MemoryPipelineResult) -&gt; Unit): Call?</ID>
+    <ID>ReturnCount:MemoryExtractionPipeline.kt$MemoryExtractionWorker$private fun failJob( planId: String, safeMessage: String, permanent: Boolean = false, ): MemoryPipelineResult</ID>
+    <ID>ReturnCount:MemoryExtractionPipeline.kt$MemoryTurnCompletionCoordinator$@Synchronized fun onTurnsCompleted( conversationId: String, orderedTurns: List&lt;EligibleConversationTurn&gt;, ): MemoryEnqueueResult</ID>
+    <ID>ReturnCount:MemoryExtractionQueueRunner.kt$MemoryExtractionQueueRunner$fun &lt;T&gt; runNext( buildInput: (MemoryExtractionJob) -&gt; T, execute: (MemoryExtractionJob, T, (ExecutionResult) -&gt; Unit) -&gt; Unit, observer: (Result) -&gt; Unit = {}, ): Result</ID>
+    <ID>ReturnCount:MemoryFactHistory.kt$FactHistoryReducer$fun append( history: List&lt;MemoryFact&gt;, incoming: MemoryFact, ): FactHistoryUpdate</ID>
+    <ID>ReturnCount:NpuEvidenceStore.kt$NpuEvidenceStatusPolicy$fun shouldVerify( modelHashMatches: Boolean, apkHashMatches: Boolean, cases: JSONArray, mappedLibraries: JSONObject, requiredMappings: List&lt;String&gt;, ): Boolean</ID>
+    <ID>ReturnCount:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient.&lt;no name provided&gt;$override fun onResponse( call: Call, response: Response, )</ID>
+    <ID>ReturnCount:PersistedVectorSnapshotProvider.kt$PersistedVectorSnapshotProvider$override fun loadSnapshot(): VectorSnapshotReadResult</ID>
+    <ID>ReturnCount:PromptHistoryBudget.kt$PromptHistoryBudget$fun select( history: List&lt;PromptMessage&gt;, maxCharacters: Int, maxMessages: Int, ): List&lt;PromptMessage&gt;</ID>
+    <ID>ReturnCount:SessionArchiveCodec.kt$SessionArchiveCodec$fun importAnyDetailed(raw: String): SessionArchiveImportResult</ID>
+    <ID>ReturnCount:SessionArchiveCodec.kt$SessionArchiveCodec$private fun parseJson(raw: String): SessionArchive?</ID>
+    <ID>ReturnCount:SessionArchiveCodec.kt$SessionArchiveCodec$private fun parseJsonl(raw: String): SessionArchive?</ID>
+    <ID>ReturnCount:SessionArchiveCodec.kt$SessionArchiveCodec$private fun parseTimestamp(raw: String?): Long</ID>
+    <ID>ReturnCount:SqliteChatStore.kt$SqliteChatStore$fun importScopeAtomically( scopeId: String, messages: List&lt;PersistedChatMessage&gt;, ): Boolean</ID>
+    <ID>ReturnCount:VectorMemoryContextService.kt$VectorMemoryContextService$suspend fun retrieveForQuery(query: String): VectorMemoryContextResult</ID>
+    <ID>ReturnCount:VectorMemoryPromptComposer.kt$VectorMemoryPromptComposer$fun compose( messages: List&lt;PromptMessage&gt;, memoryResult: VectorMemoryContextResult, ): List&lt;PromptMessage&gt;</ID>
+    <ID>ReturnCount:WorldBookLibraryStore.kt$WorldBookLibraryStore$fun delete(id: String): Boolean</ID>
+    <ID>SwallowedException:AtomicVectorSnapshotStore.kt$AtomicVectorSnapshotStore$failure: BufferUnderflowException</ID>
+    <ID>SwallowedException:AtomicVectorSnapshotStore.kt$AtomicVectorSnapshotStore$failure: IOException</ID>
+    <ID>SwallowedException:MemoryExtractionQueueRunner.kt$MemoryExtractionQueueRunner$retryable: RetryableInputException</ID>
+    <ID>ThrowsCount:EmbeddingContracts.kt$EmbeddingOutputValidator$fun validate( runtime: LocalEmbeddingRuntime, inputTexts: List&lt;String&gt;, output: EmbeddingBatch, ): ValidatedEmbeddingBatch</ID>
+    <ID>ThrowsCount:EmbeddingGemma2RuntimeAdapter.kt$EmbeddingGemma2RuntimeAdapter$private fun validateRawBatch( raw: EmbeddingBatch, expectedCount: Int, )</ID>
+    <ID>ThrowsCount:EmbeddingGemma2RuntimeAdapter.kt$EmbeddingGemma2RuntimeAdapter$private suspend fun inferAndValidate( texts: List&lt;String&gt;, formatter: (String, Int) -&gt; String, ): EmbeddingBatch</ID>
+    <ID>ThrowsCount:GeneratedImageStore.kt$GeneratedImageStore$fun save( image: GeneratedImage, prompt: String, model: String?, ): StoredGeneratedImage</ID>
+    <ID>ThrowsCount:ImageGenerationClient.kt$ImageGenerationClient$@Throws(ImageGenerationException::class) fun generate(request: ImageGenerationRequest): ImageGenerationResult</ID>
+    <ID>ThrowsCount:ImageGenerationClient.kt$ImageGenerationClient$private fun parseResponse( json: String, requestedCount: Int, ): ImageGenerationResult</ID>
+    <ID>ThrowsCount:ImageGenerationScreen.kt$private fun downloadExplicitlySelectedImage(url: String): ByteArray</ID>
+    <ID>ThrowsCount:OpenAiCompatibleChatClient.kt$OpenAiCompatibleChatClient$fun stream( messages: List&lt;PromptMessage&gt;, observer: ChatStreamObserver, options: ChatGenerationOptions = ChatGenerationOptions(), ): Call</ID>
+    <ID>TooGenericExceptionCaught:AtomicMemoryFactHistoryStore.kt$AtomicMemoryFactHistoryStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:AtomicMemoryJobLedgerStore.kt$AtomicMemoryJobLedgerStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:AtomicMemoryTextStore.kt$AtomicMemoryTextStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:AtomicTemporalFactStore.kt$AtomicTemporalFactStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:AtomicVectorSnapshotStore.kt$AtomicVectorSnapshotStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:CharacterCardLibraryStore.kt$CharacterCardLibraryStore$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:ChatHistoryStore.kt$ChatHistoryStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ChatSendStreamFallbackCoordinator.kt$ChatSendStreamFallbackCoordinator$chatError: Exception</ID>
+    <ID>TooGenericExceptionCaught:ChatSendStreamFallbackCoordinator.kt$ChatSendStreamFallbackCoordinator$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:ChatSessionImportCoordinator.kt$ChatSessionImportCoordinator$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:EmbeddingEngineProcessHolder.kt$EmbeddingEngineProcessHolder$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:EmbeddingGemma2ModelAssetManager.kt$EmbeddingGemma2ModelAssetManager$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:GeneratedImageStore.kt$GeneratedImageStore$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:ImageGenerationClient.kt$ImageGenerationClient$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:ImageGenerationScreen.kt$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:MainActivity.kt$MainActivity$error: Exception</ID>
+    <ID>TooGenericExceptionCaught:MemoryExtractionJobStore.kt$MemoryExtractionJobStore$failure: Throwable</ID>
+    <ID>TooGenericExceptionCaught:WorldBookLibraryStore.kt$WorldBookLibraryStore$error: Exception</ID>
+    <ID>TooManyFunctions:EraAnimeCutout.kt$EraAnimeCutout</ID>
+    <ID>TooManyFunctions:EraBackgroundStore.kt$EraBackgroundStore</ID>
+    <ID>TooManyFunctions:EraCharaTable.kt$EraCharaTable</ID>
+    <ID>TooManyFunctions:EraCommandCategories.kt$com.mistbell.tavern.v3.feature.era.ui.EraCommandCategories.kt</ID>
+    <ID>TooManyFunctions:EraCustomCharaStore.kt$EraCustomCharaStore</ID>
+    <ID>TooManyFunctions:EraPortraitInteraction.kt$PortraitInteractionState</ID>
+    <ID>TooManyFunctions:EraResourcePak.kt$EraResourcePak</ID>
+    <ID>TooManyFunctions:EraStartupLogStore.kt$EraStartupLogStore</ID>
+    <ID>TooManyFunctions:LiteRtLmEmbeddingGemma2Engine.kt$LiteRtLmEmbeddingGemma2Engine : EmbeddingGemma2InferenceEngineAutoCloseable</ID>
+    <ID>TooManyFunctions:MainActivity.kt$MainActivity : ComponentActivity</ID>
+    <ID>TooManyFunctions:NpuEvidenceStore.kt$NpuEvidenceStore</ID>
+    <ID>TooManyFunctions:SqliteChatStore.kt$SqliteChatStore : SQLiteOpenHelperChatStore</ID>
+    <ID>UnusedPrivateMember:MainActivity.kt$MainActivity$@Suppress("DEPRECATION") private fun resolveReadableModelFile(uri: Uri): File?</ID>
+    <ID>UnusedPrivateProperty:ChatScreen.kt$val memoryExtractionInFlight = remember { mutableSetOf&lt;String&gt;() }</ID>
+    <ID>UseCheckOrError:CharacterCardLibraryScreen.kt$throw IllegalStateException("无法读取所选文件。")</ID>
+    <ID>UseCheckOrError:CharacterCardLibraryStore.kt$CharacterCardLibraryStore$throw IllegalStateException("Unable to create the character library directory.")</ID>
+    <ID>UseCheckOrError:WorldBookLibraryStore.kt$WorldBookLibraryStore$throw IllegalStateException("Unable to create the worldbook directory.")</ID>
+    <ID>UseRequire:SessionArchiveCodec.kt$SessionArchiveCodec$throw IllegalArgumentException("Too many messages.")</ID>
+  </CurrentIssues>
+</SmellBaseline>

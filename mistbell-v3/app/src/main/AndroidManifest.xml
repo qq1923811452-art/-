@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Android 11+ 包可见性：显式绑定引擎服务前先声明目标包 -->
+    <queries>
+        <package android:name="com.mistbell.era" />
+    </queries>
+
+    <!-- 单包变体：引擎注入同一 APK 时，MonoVM 只在 :era 进程初始化 -->
+    <application
+        android:name=".TavernApp"
+        android:allowBackup="false"
+        android:largeHeap="true"
+        android:label="Mistbell Tavern 3.0 Dev"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Mistbell"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config">
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        <provider
+            android:name="mono.MonoRuntimeProvider"
+            android:authorities="${applicationId}.mono.MonoRuntimeProvider.__mono_init__"
+            android:enabled="${eraMerged}"
+            android:exported="false"
+            android:initOrder="2147483647"
+            android:process=":era" />
+        <service
+            android:name="com.mistbell.era.EraEngineService"
+            android:enabled="${eraMerged}"
+            android:exported="false"
+            android:process=":era" />
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

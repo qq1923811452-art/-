@@ -1,0 +1,42 @@
+# 构建产物
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+*.apk
+*.aab
+*.hprof
+
+# IDE / 本地配置
+.idea/
+*.iml
+local.properties
+.kotlin/
+
+# 数据库文件(含真实用户数据与密钥,严禁上传)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# 密钥 / 签名(预防性)
+*.keystore
+*.jks
+keystore.properties
+
+# 系统 / 杂项
+.DS_Store
+*.log
+
+# 发布说明文档不上传(beta 阶段)
+RELEASE_NOTES_*.md
+RELEASE_DESCRIPTION_*.md
+
+# ���вݸ壨_research_*�������
+_research_*/
+/app/debug/
+
+# --- local build artifacts / large models fetched by CI ---
+*.bak-2026*
