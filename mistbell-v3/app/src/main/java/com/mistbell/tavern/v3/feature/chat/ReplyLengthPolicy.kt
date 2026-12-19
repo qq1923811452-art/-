@@ -23,7 +23,7 @@ internal object ReplyLengthPolicy {
     private val ambiguous =
         Regex(
             "不超过|至多|最多|以内|以下|(?<!不)少于|不多于|小于|低于|" +
-                "[0-9]\\s*(?:[-~～—–至到]|字\\s*(?:至|到))\\s*[0-9]",
+                "[0-9]\\s*(?:(?:个)?$UNITS)?\\s*[-~～—–至到]\\s*[0-9]",
         )
     private val characterCount = Regex("[0-9]+\\s*(?:个)?$UNITS")
 
@@ -45,11 +45,13 @@ internal object ReplyLengthPolicy {
             if (characterCount.findAll(clause).count() != 1) return null
             val match = target.find(clause) ?: return null
             // Later paragraph counts are not length ranges; unrelated prohibitions are style rules.
+            val numberStart = match.groups[2]?.range?.first ?: match.range.first
             val trailingLength =
-                clause.substring(match.range.last + 1)
-                    .substringBefore('：').substringBefore(':').substringBefore('，').substringBefore(',')
+                clause.substring(numberStart, match.range.last + 1) +
+                    clause.substring(match.range.last + 1)
+                        .substringBefore('：').substringBefore(':').substringBefore('，').substringBefore(',')
             if (ambiguous.containsMatchIn(trailingLength)) return null
-            val count = match.groupValues[2].toIntOrNull() ?: return null
+            val count = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
             val mode =
                 when (match.groupValues[1]) {
                     "不少于", "至少", "达到" -> "至少"

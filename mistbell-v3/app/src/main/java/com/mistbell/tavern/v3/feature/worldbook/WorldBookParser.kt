@@ -3,6 +3,7 @@ package com.mistbell.tavern.v3.feature.worldbook
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 /** Parses standalone SillyTavern World Info JSON without Android or Room dependencies. */
@@ -17,8 +18,9 @@ object WorldBookParser {
         runCatching {
             val root = JSONObject(jsonString)
             val rawEntries = root.opt("entries") ?: return null
-            val name = root.optString("name").takeIf(String::isNotBlank) ?: fallbackName
-            val bookId = root.optString("id").takeIf { UUID_PATTERN.matches(it) } ?: UUID.randomUUID().toString()
+            val name = optNonNullString(root, "name").takeIf(String::isNotBlank) ?: fallbackName
+            val bookId =
+                optNonNullString(root, "id").takeIf { UUID_PATTERN.matches(it) } ?: UUID.randomUUID().toString()
             WorldBook(bookId, name, collectEntries(rawEntries, bookId))
         }.getOrNull()
 
@@ -54,20 +56,23 @@ object WorldBookParser {
             WorldBookEntry(
                 id = entryId(node, mapKey, index),
                 bookId = bookId,
-                comment = node.optString("comment"),
+                comment = optNonNullString(node, "comment"),
                 keys = keywordList(node.opt("key")).ifEmpty { keywordList(node.opt("keys")) },
                 secondaryKeys =
-                    keywordList(node.opt("keysecondary")).ifEmpty {
-                        keywordList(node.opt("secondary_keys"))
-                    },
-                requireSecondaryMatch = node.optBoolean("selective", false),
-                recursive = node.optBoolean("recursive", false),
-                content = node.optString("content"),
-                constant = node.optBoolean("constant", false),
-                disable =
-                    (field(node, extensions, "enabled") as? Boolean)?.not()
-                        ?: (field(node, extensions, "disable") as? Boolean)
+                    keywordList(node.opt("keysecondary"))
+                        .ifEmpty { keywordList(node.opt("secondary_keys")) }
+                        .ifEmpty { keywordList(node.opt("secondaryKeys")) },
+                requireSecondaryMatch =
+                    booleanField(node, extensions, "selective")
+                        ?: booleanField(node, extensions, "require_secondary_match")
                         ?: false,
+                recursive = booleanField(node, extensions, "recursive") ?: false,
+                content = optNonNullString(node, "content"),
+                constant =
+                    booleanField(node, extensions, "constant")
+                        ?: booleanField(node, extensions, "always_on")
+                        ?: false,
+                disable = isDisabled(node, extensions),
                 order =
                     nullableInt(node, extensions, "insertion_order")
                         ?: nullableInt(node, extensions, "order")
@@ -75,32 +80,32 @@ object WorldBookParser {
                 insertPosition = placement.position,
                 depth = placement.depth,
                 probability = probabilityOf(node, extensions),
-                depthRole = roleOf(nullableInt(node, extensions, "role")),
-                sticky = WorldBookStickyValue.isPositive(node.opt("sticky")),
-                cooldown = node.optInt("cooldown", 0).coerceAtLeast(0),
-                delay = node.optInt("delay", 0).coerceAtLeast(0),
-                groupName = node.optString("group"),
+                depthRole = roleOf(field(node, extensions, "role")),
+                sticky = WorldBookStickyValue.isPositive(field(node, extensions, "sticky")),
+                cooldown = (nullableInt(node, extensions, "cooldown") ?: 0).coerceAtLeast(0),
+                delay = (nullableInt(node, extensions, "delay") ?: 0).coerceAtLeast(0),
+                groupName = stringField(node, extensions, "group"),
             )
         }.getOrNull()
+
+    private fun isDisabled(
+        node: JSONObject,
+        extensions: JSONObject?,
+    ): Boolean =
+        booleanField(node, extensions, "enabled") == false ||
+            booleanField(node, extensions, "disable") == true ||
+            booleanField(node, extensions, "disabled") == true
 
     private fun placementOf(
         node: JSONObject,
         extensions: JSONObject?,
     ): Placement {
+        val numericPosition = nullableInt(node, extensions, "position")
         val position =
-            when (nullableInt(node, extensions, "position")) {
-                1 -> WorldBookPlacement.POSITION_AFTER_PROMPT
-                2 -> WorldBookPlacement.POSITION_AN_BEFORE
-                3 -> WorldBookPlacement.POSITION_AN_AFTER
-                4 -> WorldBookPlacement.POSITION_DEPTH
-                5 -> WorldBookPlacement.POSITION_EM_BEFORE
-                6 -> WorldBookPlacement.POSITION_EM_AFTER
-                else ->
-                    if (node.optString("position") == "after_char") {
-                        WorldBookPlacement.POSITION_AFTER_PROMPT
-                    } else {
-                        WorldBookPlacement.POSITION_BEFORE_PROMPT
-                    }
+            if (numericPosition != null) {
+                positionFromInt(numericPosition)
+            } else {
+                positionFromString(stringField(node, extensions, "position"))
             }
         val depth =
             if (position == WorldBookPlacement.POSITION_DEPTH) {
@@ -111,11 +116,33 @@ object WorldBookParser {
         return Placement(position, depth)
     }
 
+    private fun positionFromInt(code: Int): String =
+        when (code) {
+            1 -> WorldBookPlacement.POSITION_AFTER_PROMPT
+            2 -> WorldBookPlacement.POSITION_AN_BEFORE
+            3 -> WorldBookPlacement.POSITION_AN_AFTER
+            4 -> WorldBookPlacement.POSITION_DEPTH
+            5 -> WorldBookPlacement.POSITION_EM_BEFORE
+            6 -> WorldBookPlacement.POSITION_EM_AFTER
+            else -> WorldBookPlacement.POSITION_BEFORE_PROMPT
+        }
+
+    private fun positionFromString(raw: String): String =
+        when (raw.trim().lowercase(Locale.ROOT)) {
+            "after_char", WorldBookPlacement.POSITION_AFTER_PROMPT -> WorldBookPlacement.POSITION_AFTER_PROMPT
+            WorldBookPlacement.POSITION_AN_BEFORE -> WorldBookPlacement.POSITION_AN_BEFORE
+            WorldBookPlacement.POSITION_AN_AFTER -> WorldBookPlacement.POSITION_AN_AFTER
+            WorldBookPlacement.POSITION_DEPTH -> WorldBookPlacement.POSITION_DEPTH
+            WorldBookPlacement.POSITION_EM_BEFORE -> WorldBookPlacement.POSITION_EM_BEFORE
+            WorldBookPlacement.POSITION_EM_AFTER -> WorldBookPlacement.POSITION_EM_AFTER
+            else -> WorldBookPlacement.POSITION_BEFORE_PROMPT
+        }
+
     private fun probabilityOf(
         node: JSONObject,
         extensions: JSONObject?,
     ): Double {
-        val enabled = field(node, extensions, "useProbability") as? Boolean
+        val enabled = booleanField(node, extensions, "useProbability")
         val value =
             when (val raw = field(node, extensions, "probability")) {
                 is Number -> raw.toDouble()
@@ -124,7 +151,7 @@ object WorldBookParser {
             }
         return when {
             enabled == false -> 1.0
-            value == null -> 1.0
+            value == null || !value.isFinite() -> 1.0
             value <= 1.0 -> value.coerceIn(0.0, 1.0)
             else -> (value / 100.0).coerceIn(0.0, 1.0)
         }
@@ -135,8 +162,8 @@ object WorldBookParser {
         mapKey: String?,
         index: Int,
     ): String =
-        node.optString("uid").takeIf(String::isNotBlank)
-            ?: node.optString("id").takeIf(String::isNotBlank)
+        optNonNullString(node, "uid").takeIf(String::isNotBlank)
+            ?: optNonNullString(node, "id").takeIf(String::isNotBlank)
             ?: mapKey?.takeIf(String::isNotBlank)
             ?: deterministicFallbackEntryId(node, index)
 
@@ -147,8 +174,8 @@ object WorldBookParser {
         val fingerprint =
             listOf(
                 index.toString(),
-                node.optString("comment"),
-                node.optString("content"),
+                optNonNullString(node, "comment"),
+                optNonNullString(node, "content"),
                 keywordList(node.opt("key")).ifEmpty { keywordList(node.opt("keys")) }.joinToString(","),
             ).joinToString("\u0000")
         val digest =
@@ -167,6 +194,23 @@ object WorldBookParser {
         extensions?.opt(name)?.takeUnless { it == JSONObject.NULL }
             ?: node.opt(name)?.takeUnless { it == JSONObject.NULL }
 
+    private fun booleanField(
+        node: JSONObject,
+        extensions: JSONObject?,
+        name: String,
+    ): Boolean? = field(node, extensions, name) as? Boolean
+
+    private fun stringField(
+        node: JSONObject,
+        extensions: JSONObject?,
+        name: String,
+    ): String = (field(node, extensions, name) as? String).orEmpty()
+
+    private fun optNonNullString(
+        node: JSONObject,
+        name: String,
+    ): String = if (node.isNull(name)) "" else node.optString(name, "")
+
     private fun nullableInt(
         node: JSONObject,
         extensions: JSONObject?,
@@ -178,7 +222,20 @@ object WorldBookParser {
             else -> null
         }
 
-    private fun roleOf(code: Int?): String =
+    private fun roleOf(raw: Any?): String =
+        when (raw) {
+            is Number -> roleFromInt(raw.toInt())
+            is String ->
+                raw.trim().toIntOrNull()?.let(::roleFromInt)
+                    ?: when (raw.trim().lowercase(Locale.ROOT)) {
+                        WorldBookPlacement.DEPTH_ROLE_USER -> WorldBookPlacement.DEPTH_ROLE_USER
+                        WorldBookPlacement.DEPTH_ROLE_ASSISTANT -> WorldBookPlacement.DEPTH_ROLE_ASSISTANT
+                        else -> WorldBookPlacement.DEPTH_ROLE_SYSTEM
+                    }
+            else -> WorldBookPlacement.DEPTH_ROLE_SYSTEM
+        }
+
+    private fun roleFromInt(code: Int): String =
         when (code) {
             1 -> WorldBookPlacement.DEPTH_ROLE_USER
             2 -> WorldBookPlacement.DEPTH_ROLE_ASSISTANT

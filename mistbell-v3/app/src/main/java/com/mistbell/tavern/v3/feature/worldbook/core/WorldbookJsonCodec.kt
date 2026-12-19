@@ -55,24 +55,25 @@ object WorldbookJsonCodec {
                     add(decodeEntry(node))
                 }
             }
-        return WorldbookDocument(name = root.optString("name", ""), entries = entries)
+        return WorldbookDocument(name = optNonNullString(root, "name"), entries = entries)
     }
 
     private fun decodeEntry(node: JSONObject): WorldbookEntry {
-        val position = node.optString("position", WorldbookPositions.BEFORE_PROMPT)
+        val position = optNonNullString(node, "position").ifEmpty { WorldbookPositions.BEFORE_PROMPT }
+        val id =
+            optNonNullString(node, "id").trim().also {
+                require(it.isNotEmpty()) { "Worldbook entry is missing 'id'." }
+            }
         return WorldbookEntry(
-            id =
-                node.optString("id", "").trim().also {
-                    require(it.isNotEmpty()) { "Worldbook entry is missing 'id'." }
-                },
-            comment = node.optString("comment", ""),
+            id = id,
+            comment = optNonNullString(node, "comment"),
             keys = node.optJSONArray("keys").toStringList(),
             secondaryKeys = node.optJSONArray("secondary_keys").toStringList(),
             requireSecondaryMatch = node.optBoolean("require_secondary_match", false),
             recursive = node.optBoolean("recursive", false),
             content =
-                node.optString("content", "").also {
-                    require(it.isNotBlank()) { "Worldbook entry '$it' has empty content." }
+                optNonNullString(node, "content").also {
+                    require(it.isNotBlank()) { "Worldbook entry '$id' has empty content." }
                 },
             constant = node.optBoolean("constant", false),
             disabled = node.optBoolean("disabled", false),
@@ -81,9 +82,9 @@ object WorldbookJsonCodec {
                 position.takeIf { it in WorldbookPositions.supportedPositions }
                     ?: WorldbookPositions.BEFORE_PROMPT,
             depth = node.optInt("depth", 0).coerceIn(0, WorldbookPlanner.MAX_DEPTH),
-            probability = node.optDouble("probability", 1.0).coerceIn(0.0, 1.0),
+            probability = node.optDouble("probability", 1.0).takeIf(Double::isFinite)?.coerceIn(0.0, 1.0) ?: 1.0,
             depthRole =
-                node.optString("role", WorldbookPositions.ROLE_SYSTEM).let { role ->
+                optNonNullString(node, "role").let { role ->
                     if (role == WorldbookPositions.ROLE_USER || role == WorldbookPositions.ROLE_ASSISTANT) {
                         role
                     } else {
@@ -93,15 +94,20 @@ object WorldbookJsonCodec {
             sticky = node.optBoolean("sticky", false),
             cooldown = node.optInt("cooldown", 0).coerceAtLeast(0),
             delay = node.optInt("delay", 0).coerceAtLeast(0),
-            groupName = node.optString("group", ""),
+            groupName = optNonNullString(node, "group"),
         )
     }
+
+    private fun optNonNullString(
+        node: JSONObject,
+        name: String,
+    ): String = if (node.isNull(name)) "" else node.optString(name, "")
 
     private fun JSONArray?.toStringList(): List<String> {
         if (this == null) return emptyList()
         return buildList(length()) {
             for (index in 0 until length()) {
-                val value = optString(index, "").trim()
+                val value = (opt(index) as? String)?.trim().orEmpty()
                 if (value.isNotEmpty()) add(value)
             }
         }

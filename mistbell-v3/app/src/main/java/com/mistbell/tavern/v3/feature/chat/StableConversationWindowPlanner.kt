@@ -82,7 +82,7 @@ internal class StableConversationWindowPlanner {
             WindowSnapshot(
                 scopeId,
                 config,
-                source,
+                source.map { it.copy(variants = it.variants.toList()) },
                 decision(messages, window, "restored", false),
                 state.pinnedMessageCount,
                 pinFrozen,

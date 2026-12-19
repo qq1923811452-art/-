@@ -1,5 +1,7 @@
 package com.mistbell.tavern.v3.feature.chat
 
+import java.util.Locale
+
 /**
  * Known provider request fragments for enabling and disabling reasoning.
  *
@@ -23,12 +25,12 @@ internal object ThinkingModeTemplates {
         modelId: String,
         enabled: Boolean,
     ): String? {
-        val url = baseUrl.lowercase()
-        val model = modelId.lowercase()
+        val url = baseUrl.lowercase(Locale.ROOT)
+        val model = modelId.lowercase(Locale.ROOT)
         val type = if (enabled) "enabled" else "disabled"
         return when {
-            // DeepSeek OpenAI-format API: {"thinking":{"type":"enabled"|"disabled"}}.
-            url.contains("deepseek") || model.contains("deepseek") ->
+            // Match provider-specific endpoints first so hosted DeepSeek models use their host's schema.
+            url.contains("deepseek") ->
                 "{\"thinking\":{\"type\":\"$type\"}}"
             url.contains("dashscope") || url.contains("aliyuncs") ->
                 "{\"enable_thinking\":$enabled}"
@@ -39,6 +41,9 @@ internal object ThinkingModeTemplates {
             url.contains("bigmodel.cn") ->
                 "{\"thinking\":{\"type\":\"$type\"}}"
             url.contains("siliconflow") -> "{\"enable_thinking\":$enabled}"
+            // Fallback for custom/relay endpoints serving DeepSeek OpenAI-format APIs.
+            model.contains("deepseek") ->
+                "{\"thinking\":{\"type\":\"$type\"}}"
             // Anthropic and Gemini use different protocols/versions; do not guess here.
             else -> null
         }

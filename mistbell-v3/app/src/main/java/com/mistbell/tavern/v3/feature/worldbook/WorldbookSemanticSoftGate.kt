@@ -101,7 +101,7 @@ object WorldbookSemanticSoftGate {
     ): List<WorldBookEntry> {
         val eligible = eligible(candidates)
         val queryNorm = norm(queryVector)
-        val invalidQuery = queryVector.isEmpty() || queryNorm == 0.0
+        val invalidQuery = queryVector.isEmpty() || !queryNorm.isFinite() || queryNorm == 0.0
         val invalidBudget = remainingBudget <= 0 || maxEntries <= 0
         if (eligible.isEmpty() || invalidQuery || invalidBudget) return emptyList()
 
@@ -348,12 +348,15 @@ object WorldbookSemanticSoftGate {
             if (vectors.size != batch.size) return null
             batch.forEachIndexed { index, item ->
                 val vectorCopy = vectors[index].toFloatArray().asList()
-                putMemoryCache(item.cacheKey, item.entry.bookId, vectorCopy)
-                computed[item.cacheKey] = vectorCopy
-                if (diskCacheDir != null && item.entry.bookId.isNotBlank() && item.diskRecordId.isNotBlank()) {
-                    newlyComputedByBook
-                        .getOrPut(item.entry.bookId) { mutableListOf() }
-                        .add(CachedWorldbookVector(item.diskRecordId, item.contentHash, vectorCopy))
+                val validVector = vectorCopy.size == dimensions && norm(vectorCopy).let { it.isFinite() && it > 0.0 }
+                if (validVector) {
+                    putMemoryCache(item.cacheKey, item.entry.bookId, vectorCopy)
+                    computed[item.cacheKey] = vectorCopy
+                    if (diskCacheDir != null && item.entry.bookId.isNotBlank() && item.diskRecordId.isNotBlank()) {
+                        newlyComputedByBook
+                            .getOrPut(item.entry.bookId) { mutableListOf() }
+                            .add(CachedWorldbookVector(item.diskRecordId, item.contentHash, vectorCopy))
+                    }
                 }
             }
         }
@@ -510,7 +513,11 @@ object WorldbookSemanticSoftGate {
             rightSquared += b * b
         }
         val rightNorm = sqrt(rightSquared)
-        return if (rightNorm == 0.0) 0.0 else (dot / (leftNorm * rightNorm)).coerceIn(-1.0, 1.0)
+        return if (!dot.isFinite() || !rightNorm.isFinite() || rightNorm == 0.0) {
+            0.0
+        } else {
+            (dot / (leftNorm * rightNorm)).coerceIn(-1.0, 1.0)
+        }
     }
 
     private const val DEFAULT_MIN_SIMILARITY = 0.68

@@ -88,15 +88,23 @@ class WorldbookPlanner(
             return true
         }
 
-        ordered.filter(WorldbookEntry::constant).forEach { tryActivate(it, emptyList(), carried = false) }
-        corpus +=
-            ordered
-                .filter { it.constant && it.recursive && it.id in activated }
-                .joinToString(separator = "\n") { it.content }
-        loweredCorpus = corpus.lowercase()
+        val attemptedThisTurn = mutableSetOf<String>()
+        ordered.filter(WorldbookEntry::constant).forEach { entry ->
+            attemptedThisTurn += entry.id
+            tryActivate(entry, emptyList(), carried = false)
+        }
+        if (limits.maxRecursiveDepth > 0) {
+            val constantRecursive =
+                ordered
+                    .filter { it.constant && it.recursive && it.id in activated }
+                    .joinToString(separator = "\n") { it.content }
+            if (constantRecursive.isNotBlank()) {
+                corpus += constantRecursive
+                loweredCorpus = corpus.lowercase()
+            }
+        }
 
         var recursionDepth = 0
-        val attemptedThisTurn = mutableSetOf<String>()
         while (true) {
             val passLoweredCorpus = loweredCorpus
             val candidates =
@@ -107,9 +115,13 @@ class WorldbookPlanner(
             if (candidates.isEmpty()) break
             val newlyActivated = mutableListOf<WorldbookEntry>()
             for (entry in candidates) {
-                if (entry.groupName.isNotBlank() && entry.groupName in activatedGroups) continue
-                val carried = isCarriedBySticky(entry, turn, state)
                 val delayedDue = (state?.delayedUntilTurn?.get(entry.id) ?: Int.MAX_VALUE) <= turn
+                if (entry.groupName.isNotBlank() && entry.groupName in activatedGroups) {
+                    if (delayedDue) state?.delayedUntilTurn?.remove(entry.id)
+                    attemptedThisTurn += entry.id
+                    continue
+                }
+                val carried = isCarriedBySticky(entry, turn, state)
                 val matched = matchingKeys(entry.keys, corpus, loweredCorpus)
                 val matchedThisTurn =
                     matched.isNotEmpty() &&

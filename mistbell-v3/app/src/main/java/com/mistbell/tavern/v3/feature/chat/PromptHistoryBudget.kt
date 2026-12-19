@@ -23,11 +23,12 @@ object PromptHistoryBudget {
         if (maxCharacters == 0) return emptyList()
 
         val selectedNewestFirst = mutableListOf<PromptMessage>()
-        var usedCharacters = 0
+        var usedCharacters = 0L
+        val maxCharactersLong = maxCharacters.toLong()
         for (message in history.asReversed()) {
             if (selectedNewestFirst.size >= maxMessages) break
-            val size = message.content.length
-            if (usedCharacters + size > maxCharacters) {
+            val size = message.content.length.toLong()
+            if (usedCharacters + size > maxCharactersLong) {
                 // Never truncate a message, especially a character's long-form reply. If the
                 // newest message alone exceeds the budget, keep it whole; otherwise stop before
                 // the first message that would break the contiguous newest-history window.
@@ -44,7 +45,7 @@ object PromptHistoryBudget {
         val alignedStart = start / WINDOW_BLOCK_MESSAGES * WINDOW_BLOCK_MESSAGES
         if (alignedStart >= start) return selected
         val expanded = history.subList(alignedStart, history.size)
-        val expandedChars = expanded.sumOf { it.content.length }
-        return if (expandedChars <= maxCharacters + ALIGNMENT_SLACK_CHARS) expanded else selected
+        val expandedChars = expanded.sumOf { it.content.length.toLong() }
+        return if (expandedChars <= maxCharactersLong + ALIGNMENT_SLACK_CHARS) expanded else selected
     }
 }

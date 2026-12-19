@@ -15,7 +15,7 @@ object CharacterRedlineOocGuard {
     }
 
     fun extractRules(card: CharacterCard): List<String> {
-        val explicit = card.redlines.map(String::trim).filter(String::isNotEmpty)
+        val explicit = card.redlines.map(String::trim).filter(String::isNotEmpty).distinct()
         if (explicit.isNotEmpty()) return explicit.take(MAX_RULES)
         val text = card.systemPrompt + "\n" + card.postHistoryInstructions
         return text.split(SENTENCE_BOUNDARY)
@@ -35,18 +35,30 @@ object CharacterRedlineOocGuard {
     ): String? {
         val rules = extractRules(card)
         if (rules.isEmpty() || latestUserMessage.isBlank()) return null
-        val evidence = ensureEvidence(card, rules, embed)
+        val initialEvidence = ensureEvidence(card, rules, embed)
         val claimVector =
-            embed(listOf(claimText(latestUserMessage, previousAssistantReply)), EmbeddingTaskType.FACT_CHECKING, null)
-                .firstOrNull()
+            if (initialEvidence.isEmpty()) {
+                null
+            } else {
+                embed(listOf(claimText(latestUserMessage, previousAssistantReply)), EmbeddingTaskType.FACT_CHECKING, null)
+                    .firstOrNull()
+            }
         val claimNorm = claimVector?.let(::norm) ?: 0.0
+        val validClaim = claimVector?.takeIf { claimNorm.isFinite() && claimNorm > 0.0 }
+        val evidence =
+            if (validClaim != null && initialEvidence.values.any { it.size != validClaim.size }) {
+                invalidateMismatchedEvidence(card.name, rules, validClaim.size)
+                ensureEvidence(card, rules, embed)
+            } else {
+                initialEvidence
+            }
         val hits =
-            if (evidence.isEmpty() || claimVector == null || claimNorm == 0.0) {
+            if (validClaim == null || evidence.isEmpty()) {
                 emptyList()
             } else {
                 rules.mapNotNull { rule ->
                     val vector = evidence[rule] ?: return@mapNotNull null
-                    val score = cosine(claimVector, vector, claimNorm)
+                    val score = cosine(validClaim, vector, claimNorm)
                     if (score >= triggerThreshold) rule to score else null
                 }.sortedByDescending { it.second }
                     .take(MAX_HITS)
@@ -61,11 +73,25 @@ object CharacterRedlineOocGuard {
         }
     }
 
+    private fun invalidateMismatchedEvidence(
+        cardName: String,
+        rules: List<String>,
+        expectedDimensions: Int,
+    ) {
+        rules.forEach { rule ->
+            val key = evidenceKey(cardName, rule)
+            if (evidenceCache[key]?.size != expectedDimensions) evidenceCache.remove(key)
+        }
+    }
+
     private suspend fun ensureEvidence(
         card: CharacterCard,
         rules: List<String>,
         embed: suspend (List<String>, EmbeddingTaskType, List<String?>?) -> List<List<Float>>,
     ): Map<String, List<Float>> {
+        if (evidenceCache.size >= MAX_CACHE_ENTRIES) {
+            evidenceCache.clear()
+        }
         val missing = rules.filter { rule -> !evidenceCache.containsKey(evidenceKey(card.name, rule)) }
         if (missing.isNotEmpty()) {
             val vectors =
@@ -76,7 +102,11 @@ object CharacterRedlineOocGuard {
                 )
             if (vectors.size == missing.size) {
                 missing.forEachIndexed { index, rule ->
-                    evidenceCache[evidenceKey(card.name, rule)] = vectors[index].toList()
+                    val vector = vectors[index].toList()
+                    val vectorNorm = norm(vector)
+                    if (vector.isNotEmpty() && vectorNorm.isFinite() && vectorNorm > 0.0) {
+                        evidenceCache[evidenceKey(card.name, rule)] = vector
+                    }
                 }
             }
         }
@@ -125,13 +155,18 @@ object CharacterRedlineOocGuard {
             rightSquared += b * b
         }
         val rightNorm = sqrt(rightSquared)
-        return if (rightNorm == 0.0) 0.0 else (dot / (leftNorm * rightNorm)).coerceIn(-1.0, 1.0)
+        return if (!dot.isFinite() || !rightNorm.isFinite() || rightNorm == 0.0) {
+            0.0
+        } else {
+            (dot / (leftNorm * rightNorm)).coerceIn(-1.0, 1.0)
+        }
     }
 
-    private val SENTENCE_BOUNDARY = Regex("[。！？!?；;\\n]+")
+    private val SENTENCE_BOUNDARY = Regex("[。！？!?；;\n]+")
     private const val MAX_RULES = 8
     private const val MAX_RULE_CHARS = 160
     private const val MAX_REPLY_CHARS = 200
     private const val MAX_HITS = 2
+    private const val MAX_CACHE_ENTRIES = 512
     private const val DEFAULT_TRIGGER_THRESHOLD = 0.64
 }

@@ -101,11 +101,13 @@ object MemoryPromptAssembler {
 
         val lines = mutableListOf<MemoryPromptLine>()
         val excludedIds = LinkedHashSet<String>()
+        val seenTexts = HashSet<String>()
         var usedChars = 0
         for (entry in candidates) {
             if (lines.size >= maxPinnedCount) break
             val text = entry.displayText.trim()
             if (text.isEmpty() || usedChars + text.length > maxPinnedChars) continue
+            if (!seenTexts.add(normalize(text))) continue
             val recordId = MemoryProjection.factRecordId(entry.factId)
             lines += MemoryPromptLine(recordId = recordId, text = text, tier = MemoryPromptTier.PINNED_CORE)
             excludedIds += recordId
@@ -161,10 +163,11 @@ object MemoryPromptAssembler {
                 dynamicLines = dynamicLines,
                 queryEntities = queryEntities,
                 alreadySelectedIds = seenRecordIds,
+                seenTexts = seenTexts,
                 nowEpochMillis = nowEpochMillis,
                 maxGraphCount = maxGraphCount,
                 maxGraphChars = maxGraphChars,
-            ).filter { line -> seenTexts.add(normalize(line.text)) }
+            )
 
         return formatBlock(pinnedCore.lines, dynamicLines, graphLines, maxTotalChars)
     }
@@ -193,6 +196,7 @@ object MemoryPromptAssembler {
         dynamicLines: List<MemoryPromptLine>,
         queryEntities: Set<String>,
         alreadySelectedIds: Set<String>,
+        seenTexts: MutableSet<String>,
         nowEpochMillis: Long,
         maxGraphCount: Int,
         maxGraphChars: Int,
@@ -250,6 +254,7 @@ object MemoryPromptAssembler {
             if (result.size >= maxGraphCount) break
             val text = entry.displayText.trim()
             if (text.isEmpty() || usedChars + text.length > maxGraphChars) continue
+            if (!seenTexts.add(normalize(text))) continue
             val timeTag =
                 formatRelativeTimeTag(entry.updatedAtEpochMillis ?: entry.observedAtEpochMillis, nowEpochMillis)
             result +=
@@ -277,15 +282,14 @@ object MemoryPromptAssembler {
             lines: List<MemoryPromptLine>,
         ): List<MemoryPromptLine> {
             if (lines.isEmpty()) return emptyList()
-            val header = if (builder.isEmpty()) "$title\n" else "\n$title\n"
+            val header = if (builder.isEmpty()) "$title\n" else "\n\n$title\n"
             if (builder.length + header.length >= maxTotalChars) return emptyList()
             val written = mutableListOf<MemoryPromptLine>()
             for (line in lines) {
-                val rendered = line.render() + "\n"
-                val needed = (if (written.isNotEmpty()) 0 else header.length) + rendered.length
-                if (builder.length + needed > maxTotalChars) break
-                if (written.isEmpty()) builder.append(header)
-                builder.append(rendered)
+                val rendered = line.render()
+                val prefix = if (written.isEmpty()) header else "\n"
+                if (builder.length + prefix.length + rendered.length > maxTotalChars) break
+                builder.append(prefix).append(rendered)
                 written += line
             }
             return written

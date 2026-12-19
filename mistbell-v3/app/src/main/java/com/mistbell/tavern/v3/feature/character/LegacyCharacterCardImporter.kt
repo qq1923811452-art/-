@@ -11,30 +11,33 @@ object LegacyCharacterCardImporter {
     fun import(json: String): CharacterCard {
         val root = JSONObject(json)
         val data = root.optJSONObject("data") ?: root
-        val name = data.optString("name", "").trim()
+        val name = data.optNonNullString("name").trim()
         require(name.isNotEmpty()) { "Legacy character card is missing its name." }
 
         val book = data.optJSONObject("character_book") ?: root.optJSONObject("character_book")
         return CharacterCard(
             name = name,
-            description = data.optString("description", ""),
-            personality = data.optString("personality", ""),
-            scenario = data.optString("scenario", ""),
-            firstMessage = data.optString("first_mes", data.optString("first_message", data.optString("firstMessage", ""))),
-            exampleDialogue = data.optString("mes_example", data.optString("example_dialogue", data.optString("exampleDialogue", ""))),
-            creatorNotes = data.optString("creator_notes", data.optString("creatorcomment", "")),
-            systemPrompt = data.optString("system_prompt", data.optString("systemPrompt", "")),
+            description = data.optNonNullString("description"),
+            personality = data.optNonNullString("personality"),
+            scenario = data.optNonNullString("scenario"),
+            firstMessage = data.optNonNullString("first_mes", "first_message", "firstMessage"),
+            exampleDialogue = data.optNonNullString("mes_example", "example_dialogue", "exampleDialogue"),
+            creatorNotes = data.optNonNullString("creator_notes", "creatorcomment"),
+            systemPrompt = data.optNonNullString("system_prompt", "systemPrompt"),
             postHistoryInstructions =
-                data.optString(
+                data.optNonNullString(
                     "post_history_instructions",
-                    data.optString("postHistoryInstructions", ""),
+                    "postHistoryInstructions",
                 ),
             alternateGreetings = data.optJSONArray("alternate_greetings").toStringList(),
             tags = data.optJSONArray("tags").toStringList(),
-            creator = data.optString("creator", ""),
+            creator = data.optNonNullString("creator"),
             characterBookJson = book?.toString(),
         )
     }
+
+    private fun JSONObject.optNonNullString(vararg keys: String): String =
+        keys.firstOrNull { has(it) && !isNull(it) }?.let { optString(it, "") }.orEmpty()
 
     private fun JSONArray?.toStringList(): List<String> {
         if (this == null) return emptyList()

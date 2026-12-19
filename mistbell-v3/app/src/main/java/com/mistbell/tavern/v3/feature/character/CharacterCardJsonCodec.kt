@@ -12,23 +12,23 @@ object CharacterCardJsonCodec {
         try {
             val root = JSONObject(rawJson)
             val data = root.optJSONObject("data") ?: root
-            val book = data.optJSONObject("character_book")?.toString()
+            val book = (data.optJSONObject("character_book") ?: root.optJSONObject("character_book"))?.toString()
             CharacterCard(
-                name = data.optString("name", "").trim(),
-                description = data.optString("description", ""),
-                personality = data.optString("personality", ""),
-                scenario = data.optString("scenario", ""),
-                firstMessage = data.optString("first_mes", data.optString("first_message", "")),
-                exampleDialogue = data.optString("mes_example", data.optString("example_dialogue", "")),
-                creatorNotes = data.optString("creator_notes", data.optString("creatorcomment", "")),
-                systemPrompt = data.optString("system_prompt", ""),
-                postHistoryInstructions = data.optString("post_history_instructions", ""),
+                name = data.optNonNullString("name").trim(),
+                description = data.optNonNullString("description"),
+                personality = data.optNonNullString("personality"),
+                scenario = data.optNonNullString("scenario"),
+                firstMessage = data.optNonNullString("first_mes", "first_message"),
+                exampleDialogue = data.optNonNullString("mes_example", "example_dialogue"),
+                creatorNotes = data.optNonNullString("creator_notes", "creatorcomment"),
+                systemPrompt = data.optNonNullString("system_prompt"),
+                postHistoryInstructions = data.optNonNullString("post_history_instructions"),
                 alternateGreetings = data.optStringList("alternate_greetings"),
                 tags = data.optStringList("tags"),
-                creator = data.optString("creator", ""),
+                creator = data.optNonNullString("creator"),
                 characterBookJson = book,
-                avatarFileName = data.optString("avatar_file", "").trim().takeIf(String::isNotEmpty),
-                portraitFileName = data.optString("portrait_file", "").trim().takeIf(String::isNotEmpty),
+                avatarFileName = data.optNonNullString("avatar_file").trim().takeIf(String::isNotEmpty),
+                portraitFileName = data.optNonNullString("portrait_file").trim().takeIf(String::isNotEmpty),
                 redlines = data.optStringList("redlines"),
                 expressionPortraitFileNames =
                     data.optStringList("expression_portrait_files")
@@ -71,6 +71,9 @@ object CharacterCardJsonCodec {
         return JSONObject().put("spec", "chara_card_v2").put("spec_version", "2.0")
             .put("data", data).toString()
     }
+
+    private fun JSONObject.optNonNullString(vararg keys: String): String =
+        keys.firstOrNull { has(it) && !isNull(it) }?.let { optString(it, "") }.orEmpty()
 
     private fun JSONObject.optStringList(key: String): List<String> {
         val array = optJSONArray(key) ?: return emptyList()

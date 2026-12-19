@@ -1,5 +1,6 @@
 package com.mistbell.tavern.v3.feature.chat
 
+import java.util.Locale
 import kotlin.random.Random
 
 /**
@@ -13,6 +14,8 @@ object MacroEngine {
     private const val MAX_DICE_COUNT = 20
     private const val MIN_DICE_SIDES = 2
     private const val MAX_DICE_SIDES = 1_000
+    private val IDENTITY_MACRO =
+        Regex("\\{\\{user\\}\\}|<user>|\\{\\{char\\}\\}|<char>", RegexOption.IGNORE_CASE)
     private val RANDOM_MACRO =
         Regex("\\{\\{random::(.*?)\\}\\}", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val ROLL_MACRO = Regex("\\{\\{roll::([^}]*)\\}\\}", RegexOption.IGNORE_CASE)
@@ -25,22 +28,14 @@ object MacroEngine {
         userName: String = "你",
     ): String {
         if (text.isEmpty()) return text
-        var resolved =
-            replaceIgnoreCase(
-                replaceIgnoreCase(text, "{{user}}", userName),
-                "<user>",
-                userName,
-            )
         val name = charName?.trim()?.takeIf(String::isNotEmpty)
-        if (name != null) {
-            resolved =
-                replaceIgnoreCase(
-                    replaceIgnoreCase(resolved, "{{char}}", name),
-                    "<char>",
-                    name,
-                )
+        return IDENTITY_MACRO.replace(text) { match ->
+            when (match.value.lowercase(Locale.ROOT)) {
+                "{{user}}", "<user>" -> userName
+                "{{char}}", "<char>" -> name ?: match.value
+                else -> match.value
+            }
         }
-        return resolved
     }
 
     fun resolve(
@@ -91,12 +86,4 @@ object MacroEngine {
                 null
             }
         }
-
-    private fun replaceIgnoreCase(
-        text: String,
-        marker: String,
-        replacement: String,
-    ): String =
-        Regex(Regex.escape(marker), RegexOption.IGNORE_CASE)
-            .replace(text, Regex.escapeReplacement(replacement))
 }

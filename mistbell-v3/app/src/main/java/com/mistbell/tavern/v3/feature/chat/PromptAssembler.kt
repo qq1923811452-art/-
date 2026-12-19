@@ -135,6 +135,7 @@ object PromptAssembler {
         val depthInsertions =
             plan.byDepth.entries
                 .filter { it.key.second != WorldBookPlacement.DEPTH_ROLE_SYSTEM }
+                .sortedByDescending { it.key.first }
                 .mapNotNull { (key, entries) ->
                     val content =
                         entries
