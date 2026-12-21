@@ -33,29 +33,40 @@ class MemoryExtractionBatchInputFactory {
                 }
             val user = history[messageIndex]
             require(user.role == "user") { "A queued source turn is not a user message." }
-            val assistant = history.getOrNull(messageIndex + 1)
-            require(assistant != null && assistant.role == "assistant") {
+            val firstAssistant = history.getOrNull(messageIndex + 1)
+            require(firstAssistant != null && firstAssistant.role == "assistant") {
                 "A queued source turn has no assistant reply."
             }
-            if (assistant.deliveryState != PersistedChatMessage.DeliveryState.COMPLETE) {
-                // A failed or still-pending assistant response can be completed by a later retry.
-                // Keep the durable queue job retryable instead of permanently discarding it.
-                throw MemoryExtractionQueueRunner.RetryableInputException()
+            val assistants = mutableListOf<PersistedChatMessage>()
+            var cursor = messageIndex + 1
+            while (cursor < history.size && history[cursor].role == "assistant") {
+                val reply = history[cursor]
+                if (reply.deliveryState != PersistedChatMessage.DeliveryState.COMPLETE) {
+                    // A failed or still-pending assistant response can be completed by a later retry.
+                    // Keep the durable queue job retryable instead of permanently discarding it.
+                    throw MemoryExtractionQueueRunner.RetryableInputException()
+                }
+                assistants += reply
+                cursor++
             }
-            require(assistant.content.isNotBlank()) { "A queued assistant reply is empty." }
+            val nonBlankAssistants = assistants.filter { it.content.isNotBlank() }
+            require(nonBlankAssistants.isNotEmpty()) { "A queued assistant reply is empty." }
 
             turns += EligibleConversationTurn(id = turnId, ordinal = (index + 1).toLong())
             val userText = stripThinkingBlocks(user.content)
-            val assistantText = stripThinkingBlocks(assistant.content)
             val labelledAssistant =
-                assistant.speakerName
-                    ?.takeIf(String::isNotBlank)
-                    ?.let { name -> GroupPromptAssembler.labelAssistantContent(name, assistantText) }
-                    ?: assistantText
+                nonBlankAssistants.joinToString("\n") { reply ->
+                    val cleaned = stripThinkingBlocks(reply.content)
+                    reply.speakerName
+                        ?.takeIf(String::isNotBlank)
+                        ?.let { name -> GroupPromptAssembler.labelAssistantContent(name, cleaned) }
+                        ?: cleaned
+                }
             textByTurnId[turnId] = formatMemoryExtractionTurn(userText, labelledAssistant)
-            // A zero timestamp would sort the fact as ancient and lose later updates.
+            // A zero timestamp would sort the fact as ancient and lose later updates; use global
+            // history position so later batches on imported chats stay strictly monotonic.
             observedAtByTurnId[turnId] =
-                user.createdAtEpochMillis.takeIf { it > 0L } ?: (index + 1).toLong()
+                user.createdAtEpochMillis.takeIf { it > 0L } ?: (messageIndex + 1).toLong()
         }
 
         return MemoryExtractionInput(

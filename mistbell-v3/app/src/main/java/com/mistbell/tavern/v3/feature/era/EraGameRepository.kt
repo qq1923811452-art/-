@@ -55,9 +55,91 @@ class EraGameRepository(context: Context) {
             .apply()
     }
 
-    private fun appendToLibrary(install: EraGameInstall) {
-        val list = games().filterNot { it.zipPath?.absolutePath == install.zipPath?.absolutePath }.toMutableList()
-        list += install
+    /** 彻底删除已导入的游戏（含 ZIP、运行时解压目录、旧存档、补丁缓存与记录）。 */
+    @Suppress("TooGenericExceptionCaught", "LongMethod", "CyclomaticComplexMethod")
+    fun delete(install: EraGameInstall) {
+        val targetZipPath = install.zipPath?.absolutePath
+        val candidates = linkedSetOf<String>()
+        candidates += sanitizeHostDirName(install.name)
+        install.zipPath?.let { z ->
+            candidates += sanitizeHostDirName(z.name)
+            candidates += sanitizeHostDirName(z.nameWithoutExtension)
+        }
+
+        // 1. 删除保存的 ZIP 副本或旧模式解压目录
+        if (install.zipPath != null) {
+            runCatching { install.zipPath.delete() }
+        } else if (install.directory.startsWith(gamesRoot)) {
+            runCatching { install.directory.deleteRecursively() }
+        }
+
+        // 2. 彻底删除 EraHost 运行时解压目录（files/games/<sanitized>，连同旧 sav/ 与 save*.sav）
+        val hostGamesDir = File(appContext.filesDir, HOST_GAMES_DIRECTORY)
+        val deletedHostDirs = hashSetOf<String>()
+        if (hostGamesDir.isDirectory) {
+            for (cand in candidates) {
+                val dir = File(hostGamesDir, cand)
+                if (dir.exists()) {
+                    deletedHostDirs += dir.absolutePath
+                    runCatching { dir.deleteRecursively() }
+                }
+            }
+        }
+
+        // 3. 清理补丁缓存目录里的该游戏缓存 ZIP
+        val patchedDir = File(appContext.cacheDir, PATCHED_ZIP_CACHE_DIRECTORY)
+        if (patchedDir.isDirectory) {
+            val baseStem = install.zipPath?.nameWithoutExtension ?: install.name
+            patchedDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("${baseStem}_") || candidates.any { f.name.startsWith("${it}_") }) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+
+        // 4. 若 EraHost 宿主偏好指向被删目录，一并清空避免命中旧目录复用
+        val hostPrefs = appContext.getSharedPreferences(HOST_PREFS_NAME, Context.MODE_PRIVATE)
+        val hostLastDir = hostPrefs.getString(HOST_KEY_LAST_GAME, null)
+        val hostLastName = hostPrefs.getString(HOST_KEY_LAST_NAME, null)
+        if (hostLastDir in deletedHostDirs || hostLastName in candidates) {
+            hostPrefs.edit()
+                .remove(HOST_KEY_LAST_GAME)
+                .remove(HOST_KEY_LAST_NAME)
+                .remove(HOST_KEY_LAST_VERSION)
+                .apply()
+        }
+
+        // 5. 从游戏库移除，并切换激活指针到剩余首个游戏或置空
+        val remaining =
+            games().filterNot { g ->
+                (targetZipPath != null && g.zipPath?.absolutePath == targetZipPath) ||
+                    (targetZipPath == null && g.name == install.name)
+            }
+        saveLibrary(remaining)
+
+        val currentZipPath = preferences.getString(KEY_ZIP_PATH, null)
+        val currentDirName = preferences.getString(KEY_DIRECTORY_NAME, null)
+        val deletedActive =
+            (targetZipPath != null && currentZipPath == targetZipPath) ||
+                (targetZipPath == null && currentDirName == install.directory.name)
+        if (deletedActive) {
+            val next = remaining.firstOrNull()
+            if (next != null) {
+                activate(next)
+            } else {
+                preferences.edit()
+                    .remove(KEY_ZIP_PATH)
+                    .remove(KEY_DIRECTORY_NAME)
+                    .remove(KEY_DISPLAY_NAME)
+                    .remove(KEY_IMPORTED_AT)
+                    .remove(KEY_FILE_COUNT)
+                    .apply()
+            }
+        }
+        EraGameProfileDetector.clearCache()
+    }
+
+    private fun saveLibrary(list: List<EraGameInstall>) {
         val array = org.json.JSONArray()
         list.forEach { g ->
             array.put(
@@ -69,6 +151,12 @@ class EraGameRepository(context: Context) {
             )
         }
         preferences.edit().putString(KEY_GAMES_LIST, array.toString()).apply()
+    }
+
+    private fun appendToLibrary(install: EraGameInstall) {
+        val list = games().filterNot { it.zipPath?.absolutePath == install.zipPath?.absolutePath }.toMutableList()
+        list += install
+        saveLibrary(list)
     }
 
     private fun currentFromZip(): EraGameInstall? {
@@ -178,8 +266,15 @@ class EraGameRepository(context: Context) {
 
     private companion object {
         const val GAMES_DIRECTORY = "era/games"
+        const val HOST_GAMES_DIRECTORY = "games"
         const val MERGED_ZIP_DIRECTORY = "era-src"
+        const val PATCHED_ZIP_CACHE_DIRECTORY = "era-patched-zips"
         const val PREFERENCES_NAME = "mistbell-era"
+        const val HOST_PREFS_NAME = "mistbell-era-host"
+        const val HOST_KEY_LAST_GAME = "last_game_dir"
+        const val HOST_KEY_LAST_NAME = "last_game_name"
+        const val HOST_KEY_LAST_VERSION = "last_game_version"
+        const val HOST_MAX_DIR_NAME = 64
         const val KEY_DIRECTORY_NAME = "game_directory"
         const val KEY_DISPLAY_NAME = "game_display_name"
         const val KEY_IMPORTED_AT = "game_imported_at"
@@ -188,4 +283,19 @@ class EraGameRepository(context: Context) {
         const val KEY_GAMES_LIST = "games_list"
         const val MAX_NAME_LENGTH = 48
     }
+}
+
+private const val HOST_MAX_DIR_NAME_LEN = 64
+
+private fun sanitizeHostDirName(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        if (ch.isLetterOrDigit() || ch == '-' || ch == '_') {
+            sb.append(ch)
+        } else if (ch == ' ' || ch == '.') {
+            sb.append('_')
+        }
+    }
+    val cleaned = sb.toString().trim('_').ifEmpty { "era" }
+    return if (cleaned.length > HOST_MAX_DIR_NAME_LEN) cleaned.substring(0, HOST_MAX_DIR_NAME_LEN) else cleaned
 }

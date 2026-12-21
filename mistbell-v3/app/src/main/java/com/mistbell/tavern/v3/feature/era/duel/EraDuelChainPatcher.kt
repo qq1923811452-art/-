@@ -121,11 +121,11 @@ internal object EraDuelChainPatcher {
         )
 
     private val FLEX_CHAIN_DONE_ANCHOR =
-        Regex("""^([ \t]*)(RETURN[ \t]+已启动\b)""", RegexOption.MULTILINE)
+        Regex("""^([ \t]*)(RETURN[ \t]+已启动(?![A-Za-z0-9_\u4e00-\u9fff]))""", RegexOption.MULTILINE)
 
     private val CHAIN_DONE_ANCHOR =
         Regex(
-            """^([ \t]*)(CALL[ \t]+BREAK_BUTTON[ \t]*\r?\n\s*RETURN[ \t]+已启动\b)""",
+            """^([ \t]*)(CALL[ \t]+BREAK_BUTTON[ \t]*\r?\n\s*RETURN[ \t]+已启动(?![A-Za-z0-9_\u4e00-\u9fff]))""",
             RegexOption.MULTILINE,
         )
 

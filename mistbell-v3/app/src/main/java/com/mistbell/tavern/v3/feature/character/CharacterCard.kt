@@ -1,5 +1,10 @@
 package com.mistbell.tavern.v3.feature.character
 
+import com.mistbell.tavern.v3.feature.worldbook.WorldBookEntry
+import com.mistbell.tavern.v3.feature.worldbook.WorldBookPlacement
+import org.json.JSONObject
+import java.util.Locale
+
 /**
  * Character definition independent of any interchange format.
  *
@@ -28,6 +33,11 @@ data class CharacterCard(
     val redlines: List<String> = emptyList(),
     /** Additional expression/outfit standing portraits used for zero-tag multimodal auto-matching. */
     val expressionPortraitFileNames: List<String> = emptyList(),
+    /** Preserved raw V2/V3 `data.extensions` JSON object (e.g. `depth_prompt`, talkativeness). */
+    val extensionsJson: String? = null,
+    val characterVersion: String = "",
+    val nickname: String = "",
+    val groupOnlyGreetings: List<String> = emptyList(),
 ) {
     init {
         require(name.isNotBlank()) { "Character name is required." }
@@ -56,5 +66,40 @@ data class CharacterCard(
         // Post-history instructions are deliberately excluded from the stable prefix: the prompt
         // assembler appends them after the conversation instead.
         return blocks.joinToString("\n\n")
+    }
+
+    /**
+     * Extracts SillyTavern's `extensions.depth_prompt` (`{prompt, depth, role}`) as a synthetic
+     * depth-injected [WorldBookEntry], or null when absent/blank.
+     */
+    @Suppress("ReturnCount")
+    fun depthPromptEntry(cardId: String = name): WorldBookEntry? {
+        val raw = extensionsJson?.takeIf(String::isNotBlank) ?: return null
+        val depthPrompt =
+            runCatching { JSONObject(raw).optJSONObject("depth_prompt") }.getOrNull() ?: return null
+        val text = depthPrompt.optString("prompt", "").trim()
+        if (text.isEmpty()) return null
+        val depth = depthPrompt.optInt("depth", DEFAULT_DEPTH_PROMPT_DEPTH).coerceIn(0, MAX_DEPTH_PROMPT_DEPTH)
+        val role =
+            when (depthPrompt.optString("role", "").trim().lowercase(Locale.ROOT)) {
+                WorldBookPlacement.DEPTH_ROLE_USER -> WorldBookPlacement.DEPTH_ROLE_USER
+                WorldBookPlacement.DEPTH_ROLE_ASSISTANT -> WorldBookPlacement.DEPTH_ROLE_ASSISTANT
+                else -> WorldBookPlacement.DEPTH_ROLE_SYSTEM
+            }
+        return WorldBookEntry(
+            id = "depth-prompt:$cardId",
+            bookId = "character-extensions:$cardId",
+            comment = "Character depth_prompt",
+            content = text,
+            constant = true,
+            insertPosition = WorldBookPlacement.POSITION_DEPTH,
+            depth = depth,
+            depthRole = role,
+        )
+    }
+
+    companion object {
+        private const val DEFAULT_DEPTH_PROMPT_DEPTH = 4
+        private const val MAX_DEPTH_PROMPT_DEPTH = 10
     }
 }

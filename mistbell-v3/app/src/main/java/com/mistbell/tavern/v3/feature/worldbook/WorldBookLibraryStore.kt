@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /** Private-file library for worldbooks; import/export remains compatible with World Info JSON. */
 class WorldBookLibraryStore(
@@ -15,6 +16,8 @@ class WorldBookLibraryStore(
 ) {
     private companion object {
         const val MAX_WORLDBOOK_FILE_BYTES = 16L * 1024L * 1024L
+        const val PERCENT_SCALE = 100.0
+        const val MAX_PERCENT = 100
         val ID_PATTERN = Regex("[a-fA-F0-9-]{36}")
     }
 
@@ -104,7 +107,13 @@ class WorldBookLibraryStore(
                     .put("key", JSONArray(entry.keys))
                     .put("keysecondary", JSONArray(entry.secondaryKeys))
                     .put("selective", entry.requireSecondaryMatch)
+                    .put("selectiveLogic", entry.selectiveLogic.code)
                     .put("recursive", entry.recursive)
+                    .put("preventRecursion", entry.preventRecursion)
+                    .put("excludeRecursion", entry.excludeRecursion)
+                    .put("delayUntilRecursion", entry.delayUntilRecursion)
+                    .put("case_sensitive", entry.caseSensitive)
+                    .put("match_whole_words", entry.matchWholeWords)
                     .put("content", entry.content)
                     .put("constant", entry.constant)
                     .put("enabled", !entry.disable)
@@ -112,7 +121,7 @@ class WorldBookLibraryStore(
                     .put("insertion_order", entry.order)
                     .put("position", position)
                     .put("depth", entry.depth)
-                    .put("probability", (entry.probability * 100).toInt().coerceIn(0, 100))
+                    .put("probability", (entry.probability * PERCENT_SCALE).roundToInt().coerceIn(0, MAX_PERCENT))
                     .put("useProbability", true)
                     .put(
                         "role",
@@ -122,7 +131,7 @@ class WorldBookLibraryStore(
                             else -> 0
                         },
                     )
-                    .put("sticky", entry.sticky)
+                    .put("sticky", entry.effectiveStickyTurns)
                     .put("cooldown", entry.cooldown)
                     .put("delay", entry.delay)
                     .put("group", entry.groupName)

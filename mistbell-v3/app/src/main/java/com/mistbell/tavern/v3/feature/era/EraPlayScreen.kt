@@ -179,6 +179,7 @@ internal fun EraPlayScreen(
     var initialHubLevel3 by remember { mutableStateOf(com.mistbell.tavern.v3.feature.era.ui.HubNestedLevel3.NONE) }
     var inputOpen by remember { mutableStateOf(false) }
     var dialogueHistoryOpen by remember { mutableStateOf(false) }
+    var dialogueDrawerTab by remember { mutableStateOf(com.mistbell.tavern.v3.feature.era.ui.EraDrawerTab.AI_GROUP) }
     var pendingAutoReactCmd by remember { mutableStateOf<String?>(null) }
     var preCommandLineUid by remember { mutableLongStateOf(0L) }
     var customCards by remember {
@@ -449,6 +450,7 @@ internal fun EraPlayScreen(
         remember(allButtons) {
             allButtons.filter {
                 it.label.contains("时停解除") || it.label.contains("时间停止解除") ||
+                    it.label.contains("解除时停") || it.label.contains("解除时间停止") ||
                     it.label.contains("停止猥亵") || it.label.contains("结束幽会") ||
                     it.label.contains("解除推倒") || it.label.contains("离开被窝") ||
                     it.label == "放开她" || it.label == "挣脱"
@@ -1404,9 +1406,20 @@ internal fun EraPlayScreen(
         remember(state.lines, state.revision) {
             extractSpokenDialogueLines(state.lines)
         }
+    val kojoStoryLines =
+        remember(state.lines, state.revision) {
+            extractKojoStoryLines(state.lines)
+        }
     val bridgeMessages = EraDialogueBridge.messages
     val bridgeUpdateMs = EraDialogueBridge.lastUpdatedAtMs
-    val lastSpokenUid = spokenEngineLines.lastOrNull()?.uid ?: 0L
+    val lastSpokenUid = kojoStoryLines.lastOrNull()?.uid ?: spokenEngineLines.lastOrNull()?.uid ?: 0L
+    var lastEngineStoryMs by remember(state.gameDir) { mutableLongStateOf(0L) }
+    LaunchedEffect(lastSpokenUid) {
+        if (lastSpokenUid > 0L) {
+            lastEngineStoryMs = System.currentTimeMillis()
+        }
+    }
+    val preferEngineStory = kojoStoryLines.isNotEmpty() && lastEngineStoryMs >= bridgeUpdateMs
 
     var dialogueActive by remember { mutableStateOf(true) }
     var manualWakeTimeMs by remember { mutableLongStateOf(0L) }
@@ -1850,7 +1863,8 @@ internal fun EraPlayScreen(
                 }
             }
 
-            val hasAnyDialogue = spokenEngineLines.isNotEmpty() || bridgeMessages.isNotEmpty()
+            val hasAnyDialogue =
+                kojoStoryLines.isNotEmpty() || spokenEngineLines.isNotEmpty() || bridgeMessages.isNotEmpty()
             val dialogueVisible =
                 !hideMainStageChrome &&
                     stageReady &&
@@ -1871,15 +1885,15 @@ internal fun EraPlayScreen(
                         Modifier
                             .align(Alignment.BottomStart)
                             .padding(start = 16.dp, bottom = 12.dp)
-                            .width(356.dp)
-                            .height(92.dp)
+                            .width(372.dp)
+                            .height(108.dp)
                     } else {
                         Modifier
                             .align(Alignment.BottomCenter)
                             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                             .padding(start = 12.dp, end = 12.dp, bottom = portraitDockClearance)
                             .fillMaxWidth()
-                            .height(94.dp)
+                            .height(108.dp)
                     }
                 Box(
                     modifier =
@@ -1911,6 +1925,12 @@ internal fun EraPlayScreen(
                                 if (tapContinue && !autoAdvance) {
                                     session.submitInput("")
                                 } else {
+                                    dialogueDrawerTab =
+                                        if (preferEngineStory) {
+                                            com.mistbell.tavern.v3.feature.era.ui.EraDrawerTab.KOJO_STORY
+                                        } else {
+                                            com.mistbell.tavern.v3.feature.era.ui.EraDrawerTab.AI_GROUP
+                                        }
                                     dialogueHistoryOpen = true
                                 }
                             }
@@ -1918,11 +1938,19 @@ internal fun EraPlayScreen(
                 ) {
                     EraIsolatedDialogueBox(
                         spokenLines = spokenEngineLines,
+                        kojoStoryLines = kojoStoryLines,
                         bridgeMessages = bridgeMessages,
                         latestBridgeMsg = latestBridgeMsg,
+                        preferEngineStory = preferEngineStory,
                         onQuickCommand = { cmd -> pick(cmd) },
+                        onOpenKojo = {
+                            manualWakeTimeMs = System.currentTimeMillis()
+                            dialogueDrawerTab = com.mistbell.tavern.v3.feature.era.ui.EraDrawerTab.KOJO_STORY
+                            dialogueHistoryOpen = true
+                        },
                         onOpenHistory = {
                             manualWakeTimeMs = System.currentTimeMillis()
+                            dialogueDrawerTab = com.mistbell.tavern.v3.feature.era.ui.EraDrawerTab.AI_GROUP
                             dialogueHistoryOpen = true
                         },
                     )
@@ -2658,6 +2686,10 @@ internal fun EraPlayScreen(
                 spokenEngineLines = spokenEngineLines,
                 allowsAiActions = screenKind.allowsAiActions,
                 isLandscape = isLandscape,
+                initialTab = dialogueDrawerTab,
+                gameDir = state.gameDir,
+                currentTargetName = hud.target?.name,
+                kojoStoryLines = kojoStoryLines,
                 onSelectSpeaker = { eraChatSession.selectSpeaker(it) },
                 onSend = { text ->
                     EraDialogueBridge.pushPlayerLine(text)

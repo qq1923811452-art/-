@@ -18,6 +18,7 @@ import com.mistbell.tavern.v3.core.memory.MemorySalienceScorer
 import com.mistbell.tavern.v3.core.model.ProviderKind
 import com.mistbell.tavern.v3.core.model.ProviderProfile
 import com.mistbell.tavern.v3.core.model.ProviderProfileSet
+import com.mistbell.tavern.v3.core.network.EndpointPolicy
 import com.mistbell.tavern.v3.core.security.AndroidKeystoreMemoryCredentialStore
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryOverrideStore
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryTextStore
@@ -26,6 +27,7 @@ import com.mistbell.tavern.v3.core.storage.MemoryOverrideLoadResult
 import com.mistbell.tavern.v3.core.storage.MemoryScopeFileNames
 import com.mistbell.tavern.v3.core.storage.MemoryTextLoadResult
 import com.mistbell.tavern.v3.core.storage.TemporalFactLoadResult
+import com.mistbell.tavern.v3.feature.character.CharacterCardLibraryStore
 import com.mistbell.tavern.v3.feature.chat.ChatHistoryLoadResult
 import com.mistbell.tavern.v3.feature.chat.ChatHistoryStore
 import com.mistbell.tavern.v3.feature.chat.MemoryExtractionBatchInputFactory
@@ -33,9 +35,11 @@ import com.mistbell.tavern.v3.feature.chat.SqliteChatHistoryRepository
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingEngineProcessHolder
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2RuntimeAdapter
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingTaskType
+import com.mistbell.tavern.v3.feature.sessions.SessionStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -231,13 +235,7 @@ class MemoryExtractionQueueWorker(
                                             historyScopeId.takeIf(String::isNotBlank) ?: conversationId
                                         }
                                     if (turnId != null && !scopeId.isNullOrBlank()) {
-                                        applicationContext.getSharedPreferences(
-                                            SETTINGS_PREFS_NAME,
-                                            Context.MODE_PRIVATE,
-                                        ).edit().putString(
-                                            "memory_extraction_last_success_turn_id_$scopeId",
-                                            turnId,
-                                        ).apply()
+                                        advanceTurnCursorMonotonically(scopeId, completedJob, turnId)
                                     }
                                     completion.complete(true)
                                 }
@@ -285,26 +283,6 @@ class MemoryExtractionQueueWorker(
                     Context.MODE_PRIVATE,
                 )
             val credentialStore = AndroidKeystoreMemoryCredentialStore(applicationContext)
-            val jobHandle =
-                requireNotNull(job.credentialHandle) {
-                    "Durable queue jobs require a saved credential handle."
-                }
-            val activeHandle =
-                preferences.getString("memory_api_credential_handle", null)
-                    ?.trim()?.takeIf(String::isNotEmpty)
-            val handle =
-                try {
-                    when {
-                        credentialStore.contains(jobHandle) -> jobHandle
-                        activeHandle != null && credentialStore.contains(activeHandle) -> activeHandle
-                        else -> throw IllegalArgumentException("Saved memory credential is unavailable.")
-                    }
-                } catch (missing: IllegalArgumentException) {
-                    throw missing
-                } catch (keystoreError: Exception) {
-                    // Keystore can be temporarily unavailable when the device is locked; retry later.
-                    throw MemoryExtractionQueueRunner.RetryableInputException(keystoreError)
-                }
             val modelId =
                 preferences.getString("memory_model_id", null)
                     ?.trim()?.takeIf(String::isNotEmpty)
@@ -313,6 +291,25 @@ class MemoryExtractionQueueWorker(
                 preferences.getString("memory_api_base_url", DEFAULT_MEMORY_API_BASE_URL)
                     ?.trim()?.takeIf(String::isNotEmpty)
                     ?: error("Memory extraction endpoint is no longer configured.")
+            val isLoopback = EndpointPolicy.isLoopbackHttp(baseUrl)
+            val jobHandle = job.credentialHandle?.trim()?.takeIf(String::isNotEmpty)
+            val activeHandle =
+                preferences.getString("memory_api_credential_handle", null)
+                    ?.trim()?.takeIf(String::isNotEmpty)
+            val handle =
+                try {
+                    when {
+                        jobHandle != null && credentialStore.contains(jobHandle) -> jobHandle
+                        activeHandle != null && credentialStore.contains(activeHandle) -> activeHandle
+                        isLoopback -> null
+                        else -> throw IllegalArgumentException("Saved memory credential is unavailable.")
+                    }
+                } catch (missing: IllegalArgumentException) {
+                    throw missing
+                } catch (keystoreError: Exception) {
+                    // Keystore can be temporarily unavailable when the device is locked; retry later.
+                    throw MemoryExtractionQueueRunner.RetryableInputException(keystoreError)
+                }
 
             val historyScopeId = job.historyScopeId
             val legacyScopeId =
@@ -403,13 +400,16 @@ class MemoryExtractionQueueWorker(
             val scopeId = job.conversationId
             val userName =
                 (
-                    preferences.getString("memory_user_display_name_$scopeId", null)
+                    preferences.getString("memory_user_display_name_${job.historyScopeId}", null)
+                        ?: preferences.getString("memory_user_display_name_$scopeId", null)
                         ?: preferences.getString("memory_user_display_name", null)
                 )?.trim()?.take(MemoryExtractionContext.MAX_NAME_CHARS)?.takeIf(String::isNotEmpty)
             val characterName =
                 (
-                    preferences.getString("memory_character_display_name_$scopeId", null)
+                    preferences.getString("memory_character_display_name_${job.historyScopeId}", null)
+                        ?: preferences.getString("memory_character_display_name_$scopeId", null)
                         ?: preferences.getString("memory_character_display_name", null)
+                        ?: resolveCharacterNameFromStore(job.historyScopeId)
                 )?.trim()?.take(MemoryExtractionContext.MAX_NAME_CHARS)?.takeIf(String::isNotEmpty)
 
             val factStore =
@@ -529,6 +529,67 @@ class MemoryExtractionQueueWorker(
      * `Result.success()`). Alternates across [UNIQUE_WORK_NAME] and [UNIQUE_RETRY_WORK_NAME]
      * using `KEEP`, and only replaces a non-running delayed retry when an earlier due time arrives.
      */
+    private fun resolveCharacterNameFromStore(historyScopeId: String): String? =
+        runCatching {
+            val session = SessionStore(applicationContext).list().firstOrNull { it.id == historyScopeId } ?: return@runCatching null
+            if (session.roleId.isBlank()) return@runCatching null
+            CharacterCardLibraryStore(File(applicationContext.filesDir, "characters"))
+                .list()
+                .firstOrNull { it.id == session.roleId }
+                ?.card
+                ?.name
+                ?.trim()
+                ?.takeIf(String::isNotEmpty)
+        }.getOrNull()
+
+    private fun advanceTurnCursorMonotonically(
+        historyScopeId: String,
+        completedJob: MemoryExtractionJob,
+        newTurnId: String,
+    ) {
+        val prefs = applicationContext.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+        val cursorKey = "memory_extraction_last_success_turn_id_$historyScopeId"
+        val currentCursor = prefs.getString(cursorKey, null)?.trim()?.takeIf(String::isNotEmpty)
+        if (currentCursor == null || currentCursor == newTurnId) {
+            prefs.edit().putString(cursorKey, newTurnId).apply()
+            return
+        }
+        val legacyScopeId =
+            (completedJob.legacyHistoryScopeId ?: completedJob.conversationId)
+                .takeIf { it.isNotBlank() && it != historyScopeId }
+        val shouldAdvance =
+            runCatching {
+                val repo =
+                    SqliteChatHistoryRepository(
+                        applicationContext,
+                        historyScopeId,
+                        ChatHistoryStore(
+                            applicationContext,
+                            MemoryScopeFileNames.forScope(ChatHistoryStore.DEFAULT_FILE_NAME, historyScopeId),
+                        ),
+                        legacyScopeId = legacyScopeId,
+                        legacyFileStore =
+                            legacyScopeId?.let { scope ->
+                                ChatHistoryStore(
+                                    applicationContext,
+                                    MemoryScopeFileNames.forScope(ChatHistoryStore.DEFAULT_FILE_NAME, scope),
+                                )
+                            },
+                    )
+                try {
+                    val messages = (repo.load() as? ChatHistoryLoadResult.Loaded)?.messages.orEmpty()
+                    val oldIdx = messages.indexOfFirst { it.id == currentCursor }
+                    val newIdx = messages.indexOfFirst { it.id == newTurnId }
+                    oldIdx < 0 || newIdx >= oldIdx
+                } finally {
+                    repo.close()
+                }
+            }.getOrDefault(true)
+        if (shouldAdvance) {
+            prefs.edit().putString(cursorKey, newTurnId).apply()
+        }
+    }
+
     @Suppress("CyclomaticComplexMethod")
     private fun scheduleNextRetry(repository: MemoryExtractionJobRepository): Long {
         val nextTime = repository.nextScheduledAttemptAtMillis() ?: return -1L
@@ -536,16 +597,23 @@ class MemoryExtractionQueueWorker(
         val delay = (nextTime - now).coerceAtLeast(0L)
         val workManager = WorkManager.getInstance(applicationContext)
         val runningImmediateChain = UNIQUE_WORK_NAME in tags
-        val targetWorkName = if (runningImmediateChain) UNIQUE_RETRY_WORK_NAME else UNIQUE_WORK_NAME
+        // Never schedule long backoff timers onto UNIQUE_WORK_NAME so immediate enqueue() calls are never starved.
+        val targetWorkName =
+            if (delay > CONTINUATION_DELAY_MILLIS) {
+                UNIQUE_RETRY_WORK_NAME
+            } else if (runningImmediateChain) {
+                UNIQUE_RETRY_WORK_NAME
+            } else {
+                UNIQUE_WORK_NAME
+            }
         val effectiveDelay = if (delay == 0L) CONTINUATION_DELAY_MILLIS else delay
 
         val prefs = applicationContext.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
         val previousScheduledAt = prefs.getLong(PREF_NEXT_RETRY_AT_PREFIX + targetWorkName, Long.MAX_VALUE)
-        val targetRunning =
-            runCatching {
-                workManager.getWorkInfosForUniqueWork(targetWorkName).get()
-                    .any { it.state == WorkInfo.State.RUNNING }
-            }.getOrDefault(true)
+        val existingInfos =
+            runCatching { workManager.getWorkInfosForUniqueWork(targetWorkName).get() }.getOrDefault(emptyList())
+        val targetRunning = existingInfos.any { it.state == WorkInfo.State.RUNNING }
+        val hasPendingEnqueued = existingInfos.any { it.state == WorkInfo.State.ENQUEUED }
         val shouldShortenTimer =
             !targetRunning && (nextTime + MIN_RESCHEDULE_IMPROVEMENT_MILLIS < previousScheduledAt)
 
@@ -556,7 +624,9 @@ class MemoryExtractionQueueWorker(
                 .build()
         val policy = if (shouldShortenTimer) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
         workManager.enqueueUniqueWork(targetWorkName, policy, request)
-        prefs.edit().putLong(PREF_NEXT_RETRY_AT_PREFIX + targetWorkName, now + effectiveDelay).apply()
+        if (policy == ExistingWorkPolicy.REPLACE || (!targetRunning && !hasPendingEnqueued)) {
+            prefs.edit().putLong(PREF_NEXT_RETRY_AT_PREFIX + targetWorkName, now + effectiveDelay).apply()
+        }
         return delay
     }
 
@@ -593,18 +663,30 @@ class MemoryExtractionQueueWorker(
             )
 
         fun enqueue(context: Context) {
-            val workManager = WorkManager.getInstance(context.applicationContext)
-            // Never cancel UNIQUE_RETRY_WORK_NAME here: a delayed retry worker may already be
-            // in-flight waiting on the LLM. workerExecutionMutex serializes both chains safely.
+            val appCtx = context.applicationContext
+            val workManager = WorkManager.getInstance(appCtx)
+            // Replace an ENQUEUED delayed timer on UNIQUE_WORK_NAME so new jobs or manual retries
+            // start immediately, while never cancelling an already-RUNNING worker.
+            val immediateRunning =
+                runCatching {
+                    workManager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME).get()
+                        .any { it.state == WorkInfo.State.RUNNING }
+                }.getOrDefault(false)
             val request =
                 OneTimeWorkRequestBuilder<MemoryExtractionQueueWorker>()
                     .addTag(UNIQUE_WORK_NAME)
                     .build()
             workManager.enqueueUniqueWork(
                 UNIQUE_WORK_NAME,
-                ExistingWorkPolicy.KEEP,
+                if (immediateRunning) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
                 request,
             )
+            if (!immediateRunning) {
+                appCtx.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(PREF_NEXT_RETRY_AT_PREFIX + UNIQUE_WORK_NAME)
+                    .apply()
+            }
         }
 
         /**

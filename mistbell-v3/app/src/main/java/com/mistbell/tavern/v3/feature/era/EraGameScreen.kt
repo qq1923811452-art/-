@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -100,6 +102,8 @@ fun EraGameScreen(
     var autoImportLaunched by rememberSaveable { mutableStateOf(false) }
     var playing by rememberSaveable { mutableStateOf(false) }
     var games by remember(repository) { mutableStateOf(repository.games()) }
+    var pendingDelete by remember { mutableStateOf<EraGameInstall?>(null) }
+    var deleting by remember { mutableStateOf(false) }
     var duelDir by remember { mutableStateOf(EraCardImageSource.displayName(context)) }
     // 玩家自选 DUEL 卡图目录（ZIP 里的图不在本地，需要外部目录补图）
     val duelPicker =
@@ -220,10 +224,14 @@ fun EraGameScreen(
                             EraGameListCard(
                                 games = games,
                                 installed = installed,
+                                deleting = deleting,
                                 onActivate = { target ->
                                     repository.activate(target)
                                     installed = repository.current()
                                     playing = true
+                                },
+                                onRequestDelete = { target ->
+                                    pendingDelete = target
                                 },
                             )
                             Spacer(modifier = Modifier.height(CARD_GAP))
@@ -235,11 +243,15 @@ fun EraGameScreen(
                         Spacer(modifier = Modifier.height(CARD_GAP))
                         EraImportCard(
                             installed = installed,
-                            importing = importing,
+                            importing = importing || deleting,
                             message = importMessage,
                             onImport = {
                                 zipPicker.launch(ZIP_MIME_TYPES)
                             },
+                            onRequestDeleteCurrent =
+                                installed?.takeIf { games.isEmpty() }?.let { cur ->
+                                    { pendingDelete = cur }
+                                },
                         )
                         Spacer(modifier = Modifier.height(24.dp))
                     }
@@ -259,6 +271,67 @@ fun EraGameScreen(
                     )
                 }
             }
+        }
+        pendingDelete?.let { target ->
+            AlertDialog(
+                onDismissRequest = { if (!deleting) pendingDelete = null },
+                containerColor = StigmaPalette.VoidPurple,
+                titleContentColor = StigmaPalette.StigmaGoldBright,
+                textContentColor = StigmaPalette.TextSecondary,
+                title = {
+                    Text(
+                        text = "彻底删除「${target.name}」？",
+                        style = EraStigmaTypography.titleMedium,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "将同时清除该游戏的 ZIP 副本、运行时解压目录、补丁缓存与全部本地存档（sav/ 与 save*.sav）。删除后重新导入新版 ZIP 即可完整载入新包内的存档。",
+                        style = EraStigmaTypography.bodyMedium,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !deleting,
+                        onClick = {
+                            scope.launch {
+                                deleting = true
+                                val deletedName = target.name
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        repository.delete(target)
+                                    }
+                                }.onSuccess {
+                                    installed = repository.current()
+                                    games = repository.games()
+                                    importMessage = "已彻底删除 $deletedName（含旧存档与缓存），可重新导入新版 ZIP。"
+                                }.onFailure { err ->
+                                    importMessage = "导入失败：删除出错 ${err.message ?: err.javaClass.simpleName}"
+                                }
+                                deleting = false
+                                pendingDelete = null
+                            }
+                        },
+                    ) {
+                        Text(
+                            text = if (deleting) "删除中…" else "彻底删除",
+                            color = StigmaPalette.Crimson,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !deleting,
+                        onClick = { pendingDelete = null },
+                    ) {
+                        Text(
+                            text = "取消",
+                            color = StigmaPalette.TextSecondary,
+                        )
+                    }
+                },
+            )
         }
     }
 }
@@ -401,7 +474,9 @@ private fun EraStatusRow(
 private fun EraGameListCard(
     games: List<EraGameInstall>,
     installed: EraGameInstall?,
+    deleting: Boolean,
     onActivate: (EraGameInstall) -> Unit,
+    onRequestDelete: (EraGameInstall) -> Unit,
 ) {
     StigmaCard(
         modifier = Modifier.fillMaxWidth(),
@@ -412,7 +487,7 @@ private fun EraGameListCard(
     ) {
         StigmaSectionTitle(
             title = "已导入的游戏",
-            subtitle = "可同时保留多份，随时切换",
+            subtitle = "可切换或彻底删除（含旧存档与缓存）",
             trailingText = "${games.size} 份",
         )
         Spacer(modifier = Modifier.height(10.dp))
@@ -424,7 +499,7 @@ private fun EraGameListCard(
             Row(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = if (active) "✦ ${game.name}" else "◇ ${game.name}",
@@ -440,9 +515,20 @@ private fun EraGameListCard(
                     onClick = { onActivate(game) },
                     modifier = Modifier.height(32.dp),
                     style = if (active) StigmaButtonStyle.Gold else StigmaButtonStyle.Glass,
+                    enabled = !deleting,
                     compact = true,
                     shape = StigmaShape.Pill,
                     contentDescription = "切换到 ${game.name}",
+                )
+                StigmaButton(
+                    label = "删除",
+                    onClick = { onRequestDelete(game) },
+                    modifier = Modifier.height(32.dp),
+                    style = StigmaButtonStyle.Danger,
+                    enabled = !deleting,
+                    compact = true,
+                    shape = StigmaShape.Pill,
+                    contentDescription = "删除 ${game.name}",
                 )
             }
         }
@@ -512,6 +598,7 @@ private fun EraImportCard(
     importing: Boolean,
     message: String?,
     onImport: () -> Unit,
+    onRequestDeleteCurrent: (() -> Unit)? = null,
 ) {
     StigmaCard(
         modifier = Modifier.fillMaxWidth(),
@@ -543,6 +630,16 @@ private fun EraImportCard(
             enabled = !importing,
             contentDescription = "选择 eraTW ZIP 包",
         )
+        if (onRequestDeleteCurrent != null) {
+            StigmaButton(
+                label = "删除当前游戏（含存档与缓存）",
+                onClick = onRequestDeleteCurrent,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(40.dp),
+                style = StigmaButtonStyle.Danger,
+                enabled = !importing,
+                contentDescription = "删除当前游戏",
+            )
+        }
         if (importing) {
             Row(
                 modifier = Modifier.padding(top = 10.dp),

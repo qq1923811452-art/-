@@ -10,6 +10,7 @@ import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +47,11 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mistbell.tavern.v3.core.diagnostics.DiagnosticLogStore
+import com.mistbell.tavern.v3.core.memory.VectorSnapshotCache
+import com.mistbell.tavern.v3.core.model.ProviderKind
+import com.mistbell.tavern.v3.core.model.ProviderProfile
+import com.mistbell.tavern.v3.core.model.ProviderProfileSet
+import com.mistbell.tavern.v3.core.network.EndpointPolicy
 import com.mistbell.tavern.v3.core.security.AndroidKeystoreMemoryCredentialStore
 import com.mistbell.tavern.v3.core.security.ChatCredentialStore
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryOverrideStore
@@ -54,6 +61,9 @@ import com.mistbell.tavern.v3.core.storage.AtomicVectorSnapshotStore
 import com.mistbell.tavern.v3.core.storage.MemoryScopeFileNames
 import com.mistbell.tavern.v3.core.storage.MemoryScopeId
 import com.mistbell.tavern.v3.core.storage.MemoryScopeMigration
+import com.mistbell.tavern.v3.core.storage.MemoryScopeStorageLock
+import com.mistbell.tavern.v3.core.storage.MemoryTextMemoryCache
+import com.mistbell.tavern.v3.core.storage.VectorSnapshotMemoryCache
 import com.mistbell.tavern.v3.feature.character.CharacterArtMemory
 import com.mistbell.tavern.v3.feature.character.CharacterVisualIndex
 import com.mistbell.tavern.v3.feature.companion.AiCompanionSignals
@@ -63,12 +73,16 @@ import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2ModelAssetManager
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2RuntimeAdapter
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2TextPolicy
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingModalityConfig
+import com.mistbell.tavern.v3.feature.memory.MemoryConsolidationClient
+import com.mistbell.tavern.v3.feature.memory.MemoryConsolidationCoordinator
+import com.mistbell.tavern.v3.feature.memory.MemoryCredentialResolver
 import com.mistbell.tavern.v3.feature.memory.MemoryEditDraft
 import com.mistbell.tavern.v3.feature.memory.MemoryExtractionJobRepository
 import com.mistbell.tavern.v3.feature.memory.MemoryExtractionJobStore
 import com.mistbell.tavern.v3.feature.memory.MemoryExtractionQueueWorker
 import com.mistbell.tavern.v3.feature.memory.MemoryStatusReader
 import com.mistbell.tavern.v3.feature.memory.MemoryStatusSnapshot
+import com.mistbell.tavern.v3.feature.memory.SessionMemoryDeleteResult
 import com.mistbell.tavern.v3.feature.memory.SessionMemoryLoadResult
 import com.mistbell.tavern.v3.feature.memory.SessionMemoryRepository
 import com.mistbell.tavern.v3.feature.memory.SessionMemoryRollbackResult
@@ -80,7 +94,9 @@ import com.mistbell.tavern.v3.feature.sessions.ui.GroupCandidate
 import com.mistbell.tavern.v3.feature.sessions.ui.SessionListScreen
 import com.mistbell.tavern.v3.feature.worldbook.WorldBookLibraryStore
 import com.mistbell.tavern.v3.ui.tavern.SendButtonState
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
 import com.mistbell.tavern.v3.ui.tavern.TavernSendButton
+import com.mistbell.tavern.v3.ui.tavern.TavernShape
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -180,16 +196,32 @@ fun ChatScreen(
     val sessionStore = remember(context) { SessionStore(context) }
     // Resolve persisted kind before selecting a memory scope, including initial app startup.
     var sessions by remember(sessionStore) { mutableStateOf(sessionStore.list()) }
+    LaunchedEffect(memoryConversationId, sessions) {
+        val currentSession = sessions.firstOrNull { it.id == memoryConversationId }
+        val sessionRole = currentSession?.roleId?.takeIf(String::isNotBlank)
+        if (sessionRole != null &&
+            currentSession.kind == SessionKind.SINGLE &&
+            sessionRole != selectedCharacterId
+        ) {
+            selectedCharacterId = sessionRole
+            ChatCharacterSelectionCoordinator(settings).select(sessionRole)
+        }
+    }
     val isGroupMemoryScope = sessions.firstOrNull { it.id == memoryConversationId }?.kind == SessionKind.GROUP
     // Only one-to-one conversations share character memory. A group's other participants must
-    // not write facts into the host character's private conversations.
+    // not write facts into the host character's private conversations, and group scopes use their
+    // own `group:` namespace so importing a group archive never collides with 1-on-1 tombstones.
     val conversationMemoryScopeId =
         remember(activeMemoryRoleId, memoryConversationId) {
             MemoryScopeId.forRoleAndConversation(activeMemoryRoleId, memoryConversationId)
         }
     val memoryScopeId =
-        remember(activeMemoryRoleId, conversationMemoryScopeId, isGroupMemoryScope) {
-            if (isGroupMemoryScope) conversationMemoryScopeId else MemoryScopeId.forRole(activeMemoryRoleId)
+        remember(activeMemoryRoleId, memoryConversationId, isGroupMemoryScope) {
+            if (isGroupMemoryScope) {
+                MemoryScopeId.forGroupConversation(memoryConversationId)
+            } else {
+                MemoryScopeId.forRole(activeMemoryRoleId)
+            }
         }
     var showSessionList by remember { mutableStateOf(true) }
     LaunchedEffect(showSessionList) { onSessionListVisibilityChange(showSessionList) }
@@ -286,6 +318,7 @@ fun ChatScreen(
         }
     var memorySummary by remember(memoryScopeId) { mutableStateOf<String?>(null) }
     var showMemoryScreen by remember(memoryScopeId) { mutableStateOf(false) }
+    var consolidatingMemory by remember(memoryScopeId) { mutableStateOf(false) }
     var memoryScreenState by remember(memoryScopeId) {
         mutableStateOf<SessionMemoryUiState>(SessionMemoryUiState.Loading)
     }
@@ -465,6 +498,7 @@ fun ChatScreen(
         memoryScopeReady = false
         memoryScopeFailed = false
         if (isGroupMemoryScope) {
+            MemoryExtractionQueueWorker.enqueue(context.applicationContext)
             memoryScopeReady = true
             return@LaunchedEffect
         }
@@ -496,10 +530,13 @@ fun ChatScreen(
         remember(settings) {
             settings.getString("active_worldbook_id", "") ?: ""
         }
-    val worldbookLibrary =
-        remember(context) {
-            WorldBookLibraryStore(File(context.filesDir, "worldbooks")).list()
-        }
+    var worldbookLibrary by remember(context) { mutableStateOf(emptyList<com.mistbell.tavern.v3.feature.worldbook.WorldBook>()) }
+    LaunchedEffect(context) {
+        worldbookLibrary =
+            withContext(Dispatchers.IO) {
+                WorldBookLibraryStore(File(context.filesDir, "worldbooks")).list()
+            }
+    }
     val sessionWorldbookId =
         sessions.firstOrNull { it.id == memoryConversationId }
             ?.worldbookId.orEmpty()
@@ -712,7 +749,10 @@ fun ChatScreen(
         context = context,
         coordinator = libraryLoadingCoordinator,
         selectedCharacterId = selectedCharacterId,
-        setSelectedCharacterId = { selectedCharacterId = it },
+        setSelectedCharacterId = { nextId ->
+            selectedCharacterId = nextId
+            ChatCharacterSelectionCoordinator(settings).select(nextId)
+        },
         setCharacterCards = { characterCards = it },
         revision = com.mistbell.tavern.v3.feature.character.CharacterLibraryRevision.value,
     )
@@ -901,9 +941,47 @@ fun ChatScreen(
         val requestConversationId = memoryConversationId
         val requestMemoryScopeId = memoryScopeId
         val requestHistoryScopeId = conversationHistoryScope
-        val requestCharacterId = selectedCharacterId
+        val targetAssistantLine = history.firstOrNull { it.id == targetMessageId }
+        val regenSession = sessions.firstOrNull { it.id == requestConversationId }
+        val regenGroupMembers =
+            regenSession?.participants
+                ?.map { participant ->
+                    val card = characterCards.firstOrNull { it.id == participant.id }?.card
+                    val userNameForGroup =
+                        (
+                            settings.getString("memory_user_display_name_$requestHistoryScopeId", null)
+                                ?: settings.getString("memory_user_display_name", null)
+                        )?.trim()?.takeIf(String::isNotEmpty) ?: "你"
+                    val rawBrief =
+                        card?.description.orEmpty()
+                            .ifBlank { card?.personality.orEmpty() }
+                            .trim()
+                    val brief =
+                        MacroEngine.resolveDeterministic(rawBrief, card?.name ?: participant.name, userNameForGroup)
+                            .take(GROUP_MEMBER_BRIEF_CHARS)
+                    GroupPromptAssembler.Member(participant.id, participant.name, brief)
+                }
+                .orEmpty()
+        val isRegenGroup = regenSession?.kind == SessionKind.GROUP && regenGroupMembers.isNotEmpty()
+        val regenSpeakerId =
+            if (isRegenGroup) {
+                targetAssistantLine?.speakerId?.takeIf(String::isNotBlank)
+                    ?: regenGroupMembers.first().id
+            } else {
+                selectedCharacterId
+            }
+        val regenSpeakerName =
+            if (isRegenGroup) {
+                targetAssistantLine?.speakerName?.takeIf(String::isNotBlank)
+                    ?: regenGroupMembers.firstOrNull { it.id == regenSpeakerId }?.name
+                    ?: regenGroupMembers.first().name
+            } else {
+                null
+            }
+        val requestCharacterId = regenSpeakerId
+        val regenCard = characterCards.firstOrNull { it.id == requestCharacterId }?.card
         val requestWorldbookEntries = worldbookSession.entries
-        val requestWorldbookState = worldbookSession.activation.activationState
+        val requestWorldbookState = worldbookSession.activation.activationState.snapshot()
         val requestWorldbookStateKey = worldbookSession.activation.stateKey
         busy = true
         status = "正在准备重新生成…"
@@ -927,7 +1005,7 @@ fun ChatScreen(
                     status = "重新生成失败：API 配置不完整。"
                     return@launch
                 }
-                val messages =
+                val promptPrep =
                     withContext(Dispatchers.IO) {
                         ChatTurnPromptPreparationCoordinator(
                             settings = settings,
@@ -946,9 +1024,20 @@ fun ChatScreen(
                             worldbookState = requestWorldbookState,
                             worldbookStateKey = requestWorldbookStateKey,
                             historyIsComplete = true,
+                            groupContext =
+                                if (isRegenGroup && regenSpeakerName != null) {
+                                    GroupChatPromptContext(
+                                        members = regenGroupMembers,
+                                        speakerName = regenSpeakerName,
+                                    )
+                                } else {
+                                    null
+                                },
                             invalidateHistoryWindow = true,
+                            persistWorldbookState = false,
                         )
                     }
+                val messages = promptPrep.messages
                 if (memoryConversationId != requestConversationId || !ownsRequest()) {
                     if (ownsRequest()) {
                         busy = false
@@ -1068,10 +1157,11 @@ fun ChatScreen(
                     observer,
                     effectiveMaxTokens(),
                     memoryQuery = plan.userText,
-                    character = selectedCharacter?.card,
-                    worldbookEntries = worldbookSession.entries,
-                    worldbookBudget =
-                        settings.getInt("worldbook_max_chars", 4_000).coerceIn(4_000, 64_000),
+                    character = regenCard,
+                    worldbookEntries = promptPrep.softGateCandidates,
+                    worldbookBudget = promptPrep.remainingWorldbookBudget,
+                    worldbookEntriesPreFiltered = true,
+                    userDisplayName = promptPrep.userDisplayName,
                     attachments = regenAttachments,
                     attachmentCaption = regenCaption,
                     ingestAttachments = false,
@@ -1108,6 +1198,19 @@ fun ChatScreen(
                 sessions.firstOrNull { it.id == memoryConversationId }?.participants
                     .orEmpty(),
             onImported = { archive ->
+                val targetHistoryScope = memoryConversationId
+                if (targetHistoryScope.isNotBlank()) {
+                    coroutineScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            MemoryExtractionJobRepository(
+                                MemoryExtractionJobStore(context.applicationContext),
+                            ).invalidateHistoryScope(targetHistoryScope)
+                        }
+                    }
+                    settings.edit()
+                        .remove("memory_extraction_last_success_turn_id_$targetHistoryScope")
+                        .apply()
+                }
                 val metadataUpdated =
                     sessionStore.updateImportedMetadata(
                         id = memoryConversationId,
@@ -1166,18 +1269,32 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(historyReady, historyLoadFailed, selectedCharacterId, memoryConversationId) {
-        if (!historyReady || historyLoadFailed || history.isNotEmpty()) return@LaunchedEffect
+    LaunchedEffect(
+        historyReady,
+        historyLoadFailed,
+        selectedCharacterId,
+        memoryConversationId,
+        characterCards,
+        activeSession?.kind,
+        showSessionList,
+    ) {
+        val readyForOpening = historyReady && !historyLoadFailed && history.isEmpty()
+        if (!readyForOpening || showSessionList) return@LaunchedEffect
         val session = sessions.firstOrNull { it.id == memoryConversationId }
         if (session != null && session.kind != SessionKind.SINGLE) return@LaunchedEffect
         val card =
             characterCards.firstOrNull { it.id == selectedCharacterId }?.card
                 ?: return@LaunchedEffect
-        val primary = MacroEngine.resolve(card.firstMessage.trim(), card.name)
+        val userName =
+            (
+                settings.getString("memory_user_display_name_$conversationHistoryScope", null)
+                    ?: settings.getString("memory_user_display_name", null)
+            )?.trim()?.takeIf(String::isNotEmpty) ?: "你"
+        val primary = MacroEngine.resolve(card.firstMessage.trim(), card.name, userName)
         if (primary.isEmpty()) return@LaunchedEffect
         val alternates =
             card.alternateGreetings
-                .map { greeting -> MacroEngine.resolve(greeting.trim(), card.name) }
+                .map { greeting -> MacroEngine.resolve(greeting.trim(), card.name, userName) }
                 .filter(String::isNotEmpty)
         val variants =
             (listOf(primary) + alternates)
@@ -1249,6 +1366,7 @@ fun ChatScreen(
                     }.getOrNull()
                 if (created != null) {
                     selectedCharacterId = roleId.ifBlank { activeMemoryRoleId }
+                    ChatCharacterSelectionCoordinator(settings).select(selectedCharacterId)
                     sessionStore.setRoleId(created.id, selectedCharacterId)
                     memoryConversationId = created.id
                     settings.edit().putString("memory_extraction_conversation_id", created.id).apply()
@@ -1276,7 +1394,10 @@ fun ChatScreen(
                 }
                 sessions.firstOrNull { it.id == id }?.roleId
                     ?.takeIf(String::isNotBlank)
-                    ?.let { roleId -> selectedCharacterId = roleId }
+                    ?.let { roleId ->
+                        selectedCharacterId = roleId
+                        ChatCharacterSelectionCoordinator(settings).select(roleId)
+                    }
                 memoryConversationId = id
                 settings.edit().putString("memory_extraction_conversation_id", id).apply()
                 lastGroupSpeakerId = null
@@ -1344,8 +1465,12 @@ fun ChatScreen(
                                 emptyList()
                             }
                         if (deletedSessionKind == SessionKind.GROUP) {
-                            val scopeId = MemoryScopeId.forRoleAndConversation(deletedRoleId, id)
-                            ChatMultimodalMemoryCoordinator.invalidateAndDrainScope(scopeId)
+                            val scopesToDelete =
+                                listOf(
+                                    MemoryScopeId.forGroupConversation(id),
+                                    MemoryScopeId.forRoleAndConversation(deletedRoleId, id),
+                                ).distinct()
+                            scopesToDelete.forEach { ChatMultimodalMemoryCoordinator.invalidateAndDrainScope(it) }
                             val memoryFiles =
                                 listOf(
                                     AtomicMemoryTextStore.DEFAULT_FILE_NAME,
@@ -1354,14 +1479,39 @@ fun ChatScreen(
                                     AtomicMemoryOverrideStore.DEFAULT_FILE_NAME,
                                 )
                             withContext(Dispatchers.IO) {
-                                memoryFiles.forEach { defaultName ->
-                                    val scoped = MemoryScopeFileNames.forScope(defaultName, scopeId)
-                                    val baseFile = File(context.filesDir, scoped)
-                                    baseFile.delete()
-                                    File(context.filesDir, "$scoped.bak").delete()
-                                    if (defaultName == AtomicVectorSnapshotStore.DEFAULT_FILE_NAME) {
-                                        File(context.filesDir, "$scoped.delta").delete()
+                                runCatching {
+                                    MemoryExtractionJobRepository(
+                                        MemoryExtractionJobStore(context.applicationContext),
+                                    ).invalidateHistoryScope(id)
+                                }
+                                scopesToDelete.forEach { scopeId ->
+                                    memoryFiles.forEach { defaultName ->
+                                        val scoped = MemoryScopeFileNames.forScope(defaultName, scopeId)
+                                        val baseFile = File(context.filesDir, scoped)
+                                        MemoryScopeStorageLock.withLock(baseFile) {
+                                            if (defaultName == AtomicVectorSnapshotStore.DEFAULT_FILE_NAME) {
+                                                AtomicVectorSnapshotStore(context.applicationContext, scoped).delete()
+                                                VectorSnapshotCache.invalidate(baseFile)
+                                                VectorSnapshotMemoryCache.invalidate(baseFile)
+                                                File(context.filesDir, "$scoped.delta").delete()
+                                            } else {
+                                                baseFile.delete()
+                                                File(context.filesDir, "$scoped.bak").delete()
+                                                if (defaultName == AtomicMemoryTextStore.DEFAULT_FILE_NAME) {
+                                                    MemoryTextMemoryCache.invalidate(baseFile)
+                                                }
+                                            }
+                                        }
                                     }
+                                    MemoryExtractionQueueWorker.clearVectorIndexDirty(context.applicationContext, scopeId)
+                                }
+                            }
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    MemoryExtractionJobRepository(
+                                        MemoryExtractionJobStore(context.applicationContext),
+                                    ).invalidateHistoryScope(id)
                                 }
                             }
                         }
@@ -1381,6 +1531,8 @@ fun ChatScreen(
                             .remove("chat_last_prompt_$id")
                             .remove("chat_usage_$id")
                             .remove("memory_extraction_last_success_turn_id_$id")
+                            .remove("worldbook_activation_state_${deletedRoleId}_$id")
+                            .remove("worldbook_activation_state_$id")
                             .apply()
                         sessions = sessionStore.list()
                         diagnosticStore.info("chat.session.deleted", "remaining=${sessions.size}")
@@ -1393,6 +1545,10 @@ fun ChatScreen(
                                             sessions = sessionStore.list()
                                         }
                             if (next != null) {
+                                next.roleId.takeIf(String::isNotBlank)?.let { nextRole ->
+                                    selectedCharacterId = nextRole
+                                    ChatCharacterSelectionCoordinator(settings).select(nextRole)
+                                }
                                 memoryConversationId = next.id
                                 settings.edit().putString("memory_extraction_conversation_id", next.id).apply()
                                 diagnosticStore.info("chat.session.switched", "reason=delete_fallback")
@@ -1475,6 +1631,7 @@ fun ChatScreen(
                 },
             state = memoryScreenState,
             status = memoryStatus,
+            consolidating = consolidatingMemory,
             actions =
                 SessionMemoryActions(
                     onBack = { showMemoryScreen = false },
@@ -1490,6 +1647,12 @@ fun ChatScreen(
                                         MemoryEditDraft(subject, predicate, value),
                                     )
                                 }
+                            if (result is SessionMemorySaveResult.Saved) {
+                                MemoryExtractionQueueWorker.markVectorIndexDirty(
+                                    context.applicationContext,
+                                    memoryScopeId,
+                                )
+                            }
                             refreshSessionMemory(
                                 when (result) {
                                     is SessionMemorySaveResult.Saved ->
@@ -1507,8 +1670,14 @@ fun ChatScreen(
                         coroutineScope.launch {
                             val result =
                                 withContext(Dispatchers.IO) {
-                                    sessionMemoryRepository.revert(factId, revision)
+                                    sessionMemoryRepository.revert(memoryScopeId, factId, revision)
                                 }
+                            if (result is SessionMemorySaveResult.Saved) {
+                                MemoryExtractionQueueWorker.markVectorIndexDirty(
+                                    context.applicationContext,
+                                    memoryScopeId,
+                                )
+                            }
                             refreshSessionMemory(
                                 when (result) {
                                     is SessionMemorySaveResult.Saved -> result.projectionWarning ?: "已恢复自动抽取版本。"
@@ -1520,14 +1689,141 @@ fun ChatScreen(
                             )
                         }
                     },
+                    onDelete = { factId ->
+                        coroutineScope.launch {
+                            val result =
+                                withContext(Dispatchers.IO) {
+                                    sessionMemoryRepository.deleteFact(memoryScopeId, factId)
+                                }
+                            if (result is SessionMemoryDeleteResult.Deleted) {
+                                MemoryExtractionQueueWorker.markVectorIndexDirty(
+                                    context.applicationContext,
+                                    memoryScopeId,
+                                )
+                            }
+                            refreshSessionMemory(
+                                when (result) {
+                                    is SessionMemoryDeleteResult.Deleted ->
+                                        result.projectionWarning ?: "已遗忘该条记忆；不会再注入提示词。"
+                                    SessionMemoryDeleteResult.NotFound -> "这条记忆已不存在，已刷新。"
+                                    is SessionMemoryDeleteResult.Failed -> "遗忘失败：${result.safeReason}"
+                                },
+                            )
+                        }
+                    },
+                    onConsolidate = {
+                        if (consolidatingMemory) return@SessionMemoryActions
+                        consolidatingMemory = true
+                        coroutineScope.launch {
+                            val notice =
+                                try {
+                                    val summary =
+                                        withContext(Dispatchers.IO) {
+                                            val appCtx = context.applicationContext
+                                            val memBaseUrl =
+                                                settings.getString(
+                                                    "memory_api_base_url",
+                                                    MemoryExtractionQueueWorker.DEFAULT_MEMORY_API_BASE_URL,
+                                                )?.trim().orEmpty()
+                                            val memModel = settings.getString("memory_model_id", null)?.trim().orEmpty()
+                                            val memHandle =
+                                                settings.getString("memory_api_credential_handle", null)
+                                                    ?.trim()
+                                                    ?.takeIf { it.isNotEmpty() && memoryCredentialStore.contains(it) }
+                                            val canUseLlm =
+                                                memModel.isNotEmpty() &&
+                                                    EndpointPolicy.validateBaseUrl(memBaseUrl).isAllowed &&
+                                                    (memHandle != null || EndpointPolicy.isLoopbackHttp(memBaseUrl))
+                                            val llmClient =
+                                                if (canUseLlm) {
+                                                    val profile =
+                                                        ProviderProfile(
+                                                            id = "memory-consolidation",
+                                                            kind = ProviderKind.MEMORY_EXTRACTION,
+                                                            baseUrl = memBaseUrl,
+                                                            modelId = memModel,
+                                                            credentialHandle = memHandle,
+                                                        )
+                                                    MemoryConsolidationClient(
+                                                        providers =
+                                                            ProviderProfileSet(
+                                                                profiles = listOf(profile),
+                                                                selectedProfileIds = mapOf(ProviderKind.MEMORY_EXTRACTION to profile.id),
+                                                            ),
+                                                        credentials = MemoryCredentialResolver(memoryCredentialStore::resolve),
+                                                        onDiagnostic = { ev, detail -> diagnosticStore.info(ev, detail) },
+                                                    )
+                                                } else {
+                                                    null
+                                                }
+                                            val coordinator =
+                                                MemoryConsolidationCoordinator(
+                                                    factStore =
+                                                        AtomicTemporalFactStore(
+                                                            appCtx,
+                                                            MemoryScopeFileNames.forScope(
+                                                                AtomicTemporalFactStore.DEFAULT_FILE_NAME,
+                                                                memoryScopeId,
+                                                            ),
+                                                        ),
+                                                    memoryTextStore =
+                                                        AtomicMemoryTextStore(
+                                                            appCtx,
+                                                            MemoryScopeFileNames.forScope(
+                                                                AtomicMemoryTextStore.DEFAULT_FILE_NAME,
+                                                                memoryScopeId,
+                                                            ),
+                                                        ),
+                                                    overrideStore =
+                                                        AtomicMemoryOverrideStore(
+                                                            appCtx,
+                                                            MemoryScopeFileNames.forScope(
+                                                                AtomicMemoryOverrideStore.DEFAULT_FILE_NAME,
+                                                                memoryScopeId,
+                                                            ),
+                                                        ),
+                                                    consolidationClient = llmClient,
+                                                    clusteringEmbedder = MemoryConsolidationCoordinator.processClusteringEmbedder(),
+                                                    onTextsMutated = { scope ->
+                                                        MemoryExtractionQueueWorker.markVectorIndexDirty(appCtx, scope)
+                                                    },
+                                                )
+                                            coordinator.consolidateScope(memoryScopeId)
+                                        }
+                                    buildString {
+                                        append("整理完成：本地去重 ${summary.localRetracted} 条")
+                                        if (summary.llmRetracted > 0 || summary.llmMergedCreated > 0) {
+                                            append("，深度合并 ${summary.llmRetracted} -> ${summary.llmMergedCreated} 条")
+                                        }
+                                        if (summary.remainingFragmentedGroups > 0) {
+                                            append("，剩余 ${summary.remainingFragmentedGroups} 组可继续整理")
+                                        }
+                                        if (summary.warnings.isNotEmpty()) {
+                                            append("（${summary.warnings.first()}）")
+                                        }
+                                    }
+                                } catch (error: Exception) {
+                                    "记忆整理未完成：${error::class.java.simpleName}"
+                                } finally {
+                                    consolidatingMemory = false
+                                }
+                            refreshSessionMemory(notice)
+                        }
+                    },
                     onRetryFailed = {
                         coroutineScope.launch {
                             val retried =
                                 withContext(Dispatchers.IO) {
+                                    val memBaseUrl =
+                                        settings.getString(
+                                            "memory_api_base_url",
+                                            MemoryExtractionQueueWorker.DEFAULT_MEMORY_API_BASE_URL,
+                                        )?.trim().orEmpty()
                                     val handle =
                                         settings.getString("memory_api_credential_handle", null)
                                             ?.takeIf { it.isNotBlank() && memoryCredentialStore.contains(it) }
-                                    if (handle == null) {
+                                    val localLoopback = EndpointPolicy.isLoopbackHttp(memBaseUrl)
+                                    if (handle == null && !localLoopback) {
                                         null
                                     } else {
                                         MemoryExtractionJobRepository(
@@ -1595,6 +1891,18 @@ fun ChatScreen(
                 val targetScopeId = memoryScopeId
                 val targetHistoryScope = conversationHistoryScope
                 history.clear()
+                worldbookSession.activation.activationState.reset()
+                settings.edit()
+                    .remove(worldbookSession.activation.stateKey)
+                    .remove("memory_extraction_last_success_turn_id_$targetHistoryScope")
+                    .apply()
+                coroutineScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        MemoryExtractionJobRepository(
+                            MemoryExtractionJobStore(context.applicationContext),
+                        ).invalidateHistoryScope(targetHistoryScope)
+                    }
+                }
                 val stillPending = pendingAttachmentsRef.get().mapTo(HashSet()) { it.fileName }
                 ChatMultimodalMemoryCoordinator.launchSerializedForScope(targetScopeId) {
                     ChatMultimodalMemoryCoordinator.withMediaIndexIo {
@@ -1893,9 +2201,19 @@ fun ChatScreen(
                     Text(
                         text = status,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color =
+                            if (status.contains("失败") || status.contains("超时") || status.contains("请先")) {
+                                TavernPalette.Danger
+                            } else {
+                                TavernPalette.TextSecondary
+                            },
                         maxLines = 2,
-                        modifier = Modifier.padding(horizontal = 4.dp),
+                        modifier =
+                            Modifier
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .clip(TavernShape.CardSmall)
+                                .background(TavernPalette.Glass)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
                 Box(modifier = Modifier.fillMaxWidth()) {
@@ -2002,7 +2320,7 @@ fun ChatScreen(
                         }
                     TavernSendButton(
                         state = sendButtonState,
-                        modifier = Modifier.align(Alignment.CenterEnd).padding(end = 2.dp),
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 2.dp, bottom = 4.dp),
                         onClick = {
                             if (busy) {
                                 activeCall?.cancel()
@@ -2064,11 +2382,13 @@ fun ChatScreen(
                                 val userText = preparedRequest.userText
                                 val providersForRequest = preparedRequest.providers
                                 val client = preparedRequest.client
-                                val openingMessage =
-                                    characterCards.firstOrNull { it.id == selectedCharacterId }
-                                        ?.card?.firstMessage?.trim().orEmpty()
                                 val historyBeforeTurn = history.toList()
                                 val currentSession = sessions.firstOrNull { it.id == memoryConversationId }
+                                val userNameForTurn =
+                                    (
+                                        settings.getString("memory_user_display_name_$requestHistoryScopeId", null)
+                                            ?: settings.getString("memory_user_display_name", null)
+                                    )?.trim()?.takeIf(String::isNotEmpty) ?: "你"
                                 val groupMembers =
                                     currentSession?.participants
                                         ?.map { participant ->
@@ -2076,17 +2396,29 @@ fun ChatScreen(
                                                 characterCards
                                                     .firstOrNull { it.id == participant.id }
                                                     ?.card
-                                            val brief =
+                                            val rawBrief =
                                                 card?.description.orEmpty()
                                                     .ifBlank { card?.personality.orEmpty() }
                                                     .trim()
-                                                    .take(GROUP_MEMBER_BRIEF_CHARS)
+                                            val brief =
+                                                MacroEngine.resolveDeterministic(
+                                                    rawBrief,
+                                                    card?.name ?: participant.name,
+                                                    userNameForTurn,
+                                                ).take(GROUP_MEMBER_BRIEF_CHARS)
                                             GroupPromptAssembler.Member(participant.id, participant.name, brief)
                                         }
                                         .orEmpty()
                                 val isGroupTurn =
                                     currentSession?.kind == SessionKind.GROUP &&
                                         groupMembers.isNotEmpty()
+                                val openingMessage =
+                                    if (isGroupTurn) {
+                                        ""
+                                    } else {
+                                        characterCards.firstOrNull { it.id == selectedCharacterId }
+                                            ?.card?.firstMessage?.trim().orEmpty()
+                                    }
                                 val groupPrepared =
                                     if (isGroupTurn) {
                                         val cardDefinition =
@@ -2110,6 +2442,10 @@ fun ChatScreen(
                                     } else {
                                         null
                                     }
+                                val effectiveCharacterId = groupPrepared?.speakerId ?: requestCharacterId
+                                val effectiveCard =
+                                    characterCards.firstOrNull { it.id == effectiveCharacterId }?.card
+                                        ?: selectedCharacter?.card
                                 ChatSendTurnStartCoordinator(
                                     history = history,
                                     persistHistory = ::persistHistory,
@@ -2169,7 +2505,7 @@ fun ChatScreen(
                                 }
                                 val requestHistory = history.toList()
                                 diagnosticStore.info("chat.send.prepare.begin", "history=${requestHistory.size}")
-                                val messages =
+                                val promptPrep =
                                     try {
                                         withTimeoutOrNull(PROMPT_PREPARE_TIMEOUT_MS) {
                                             withContext(Dispatchers.IO) {
@@ -2185,7 +2521,7 @@ fun ChatScreen(
                                                     history = requestHistory,
                                                     userText = userText,
                                                     characterCards = characterCards,
-                                                    selectedCharacterId = requestCharacterId,
+                                                    selectedCharacterId = effectiveCharacterId,
                                                     localWorldbookEntries = requestWorldbookEntries,
                                                     worldbookState = requestWorldbookState,
                                                     worldbookStateKey = requestWorldbookStateKey,
@@ -2208,12 +2544,13 @@ fun ChatScreen(
                                         }
                                         return@launch
                                     }
-                                if (messages == null) {
+                                if (promptPrep == null) {
                                     if (ownsSendRequest()) {
                                         failPendingAssistant("提示词准备超时，请重试。")
                                     }
                                     return@launch
                                 }
+                                val messages = promptPrep.messages
                                 diagnosticStore.info("chat.send.prepare.done", "messages=${messages.size}")
                                 if (!ownsSendRequest() || memoryConversationId != requestConversationId) {
                                     if (ownsSendRequest()) {
@@ -2341,12 +2678,11 @@ fun ChatScreen(
                                             observer,
                                             requestMaxTokens,
                                             memoryQuery = userText,
-                                            character = selectedCharacter?.card,
-                                            worldbookEntries = requestWorldbookEntries,
-                                            worldbookBudget =
-                                                settings
-                                                    .getInt("worldbook_max_chars", 4_000)
-                                                    .coerceIn(4_000, 64_000),
+                                            character = effectiveCard,
+                                            worldbookEntries = promptPrep.softGateCandidates,
+                                            worldbookBudget = promptPrep.remainingWorldbookBudget,
+                                            worldbookEntriesPreFiltered = true,
+                                            userDisplayName = promptPrep.userDisplayName,
                                             attachments = turnAttachments,
                                             attachmentCaption = rawCaption.takeIf(String::isNotEmpty),
                                             canIngest = ::ownsSendRequest,
@@ -2388,7 +2724,20 @@ private fun turnIdForMessageIndex(
     val target = lines.getOrNull(index) ?: return null
     return when (target.role) {
         "user" -> target.id
-        "assistant" -> ((index - 1) downTo 0).firstOrNull { lines[it].role == "user" }?.let { lines[it].id }
+        "assistant" -> {
+            // Walk back across contiguous assistant replies in a group turn, but stop at any
+            // non-assistant message so deleting an orphaned assistant reply never rolls back a
+            // previous unrelated user turn.
+            var cursor = index - 1
+            while (cursor >= 0 && lines[cursor].role == "assistant") {
+                cursor--
+            }
+            if (cursor >= 0 && lines[cursor].role == "user" && cursor == index - 1) {
+                lines[cursor].id
+            } else {
+                null
+            }
+        }
         else -> null
     }
 }

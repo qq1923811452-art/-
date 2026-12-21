@@ -27,10 +27,17 @@ object WorldbookJsonCodec {
                     .put("depth", entry.depth)
                     .put("probability", entry.probability)
                     .put("role", entry.depthRole)
-                    .put("sticky", entry.sticky)
+                    .put("sticky", entry.effectiveStickyTurns > 0)
+                    .put("sticky_turns", entry.effectiveStickyTurns)
                     .put("cooldown", entry.cooldown)
                     .put("delay", entry.delay)
-                    .put("group", entry.groupName),
+                    .put("group", entry.groupName)
+                    .put("selective_logic", entry.selectiveLogic.code)
+                    .put("prevent_recursion", entry.preventRecursion)
+                    .put("exclude_recursion", entry.excludeRecursion)
+                    .put("delay_until_recursion", entry.delayUntilRecursion)
+                    .put("case_sensitive", entry.caseSensitive)
+                    .put("match_whole_words", entry.matchWholeWords),
             )
         }
         return JSONObject()
@@ -42,7 +49,7 @@ object WorldbookJsonCodec {
     }
 
     fun decode(rawJson: String): WorldbookDocument {
-        val root = JSONObject(rawJson)
+        val root = JSONObject(rawJson.removePrefix("\uFEFF"))
         val version = root.optInt("version", FORMAT_VERSION)
         require(version == FORMAT_VERSION) { "Unsupported worldbook format version: $version" }
         val array =
@@ -63,6 +70,16 @@ object WorldbookJsonCodec {
         val id =
             optNonNullString(node, "id").trim().also {
                 require(it.isNotEmpty()) { "Worldbook entry is missing 'id'." }
+            }
+        val stickyTurns =
+            if (node.has("sticky_turns")) {
+                node.optInt("sticky_turns", 0).coerceAtLeast(0)
+            } else {
+                when (val rawSticky = node.opt("sticky")) {
+                    is Boolean -> if (rawSticky) 1 else 0
+                    is Number -> rawSticky.toInt().coerceAtLeast(0)
+                    else -> 0
+                }
             }
         return WorldbookEntry(
             id = id,
@@ -91,10 +108,17 @@ object WorldbookJsonCodec {
                         WorldbookPositions.ROLE_SYSTEM
                     }
                 },
-            sticky = node.optBoolean("sticky", false),
+            sticky = stickyTurns > 0,
+            stickyTurns = stickyTurns,
             cooldown = node.optInt("cooldown", 0).coerceAtLeast(0),
             delay = node.optInt("delay", 0).coerceAtLeast(0),
             groupName = optNonNullString(node, "group"),
+            selectiveLogic = SelectiveLogic.fromRaw(node.opt("selective_logic") ?: node.opt("selectiveLogic")),
+            preventRecursion = node.optBoolean("prevent_recursion", false),
+            excludeRecursion = node.optBoolean("exclude_recursion", false),
+            delayUntilRecursion = node.optBoolean("delay_until_recursion", false),
+            caseSensitive = node.optBoolean("case_sensitive", false),
+            matchWholeWords = node.optBoolean("match_whole_words", false),
         )
     }
 

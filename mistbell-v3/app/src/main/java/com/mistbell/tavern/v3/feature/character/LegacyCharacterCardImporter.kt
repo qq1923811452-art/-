@@ -9,12 +9,19 @@ import org.json.JSONObject
  */
 object LegacyCharacterCardImporter {
     fun import(json: String): CharacterCard {
-        val root = JSONObject(json)
+        val root = JSONObject(json.removePrefix("\uFEFF"))
         val data = root.optJSONObject("data") ?: root
         val name = data.optNonNullString("name").trim()
         require(name.isNotEmpty()) { "Legacy character card is missing its name." }
 
         val book = data.optJSONObject("character_book") ?: root.optJSONObject("character_book")
+        val extensions =
+            (data.optJSONObject("extensions") ?: root.optJSONObject("extensions"))
+                ?.takeIf { it.length() > 0 }
+                ?.toString()
+        val creatorNotes =
+            data.optNonNullString("creator_notes", "creatorcomment")
+                .ifBlank { root.optNonNullString("creator_notes", "creatorcomment") }
         return CharacterCard(
             name = name,
             description = data.optNonNullString("description"),
@@ -22,7 +29,7 @@ object LegacyCharacterCardImporter {
             scenario = data.optNonNullString("scenario"),
             firstMessage = data.optNonNullString("first_mes", "first_message", "firstMessage"),
             exampleDialogue = data.optNonNullString("mes_example", "example_dialogue", "exampleDialogue"),
-            creatorNotes = data.optNonNullString("creator_notes", "creatorcomment"),
+            creatorNotes = creatorNotes,
             systemPrompt = data.optNonNullString("system_prompt", "systemPrompt"),
             postHistoryInstructions =
                 data.optNonNullString(
@@ -33,6 +40,11 @@ object LegacyCharacterCardImporter {
             tags = data.optJSONArray("tags").toStringList(),
             creator = data.optNonNullString("creator"),
             characterBookJson = book?.toString(),
+            redlines = data.optJSONArray("redlines").toStringList(),
+            extensionsJson = extensions,
+            characterVersion = data.optNonNullString("character_version"),
+            nickname = data.optNonNullString("nickname"),
+            groupOnlyGreetings = data.optJSONArray("group_only_greetings").toStringList(),
         )
     }
 

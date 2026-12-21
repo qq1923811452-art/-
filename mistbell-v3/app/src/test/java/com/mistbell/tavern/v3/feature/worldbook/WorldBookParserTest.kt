@@ -130,4 +130,28 @@ class WorldBookParserTest {
         assertEquals(1, activated.size)
         assertTrue(activated.single().entry.constant)
     }
+
+    @Test fun handlesBomIntegerOnePercentProbabilityDuplicateIdsAndRecursiveScanning() {
+        val raw =
+            "\uFEFF" +
+                """{"name":"BOM Book","recursive_scanning":true,"entries":[
+                    {"uid":"dup","name":"Entry One","key":"alpha, /\\d{1,3}/, beta","probability":1,"sticky":3,"selectiveLogic":2,"content":"body 1"},
+                    {"uid":"dup","content":"body 2","preventRecursion":true}
+                ]}"""
+        val book = WorldBookParser.parse(raw, "fallback")
+        assertNotNull(book)
+        assertEquals(2, book!!.entries.size)
+        val first = book.entries[0]
+        val second = book.entries[1]
+        assertEquals("dup", first.id)
+        assertEquals("dup#2", second.id)
+        assertEquals("Entry One", first.comment)
+        assertEquals(listOf("alpha", "/\\d{1,3}/", "beta"), first.keys)
+        assertEquals(0.01, first.probability, 0.0001)
+        assertEquals(3, first.stickyTurns)
+        assertEquals(com.mistbell.tavern.v3.feature.worldbook.core.SelectiveLogic.NOT_ANY, first.selectiveLogic)
+        assertTrue(first.recursive)
+        assertTrue(second.preventRecursion)
+        assertEquals(false, second.recursive)
+    }
 }

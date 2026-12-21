@@ -31,6 +31,34 @@ object WorldbookPositions {
         )
 }
 
+/** SillyTavern `selectiveLogic` modes for secondary keyword evaluation. */
+@Suppress("MagicNumber")
+enum class SelectiveLogic(val code: Int) {
+    AND_ANY(0),
+    NOT_ALL(1),
+    NOT_ANY(2),
+    AND_ALL(3),
+    ;
+
+    companion object {
+        fun fromCode(code: Int): SelectiveLogic = entries.firstOrNull { it.code == code } ?: AND_ANY
+
+        fun fromRaw(raw: Any?): SelectiveLogic =
+            when (raw) {
+                is Number -> fromCode(raw.toInt())
+                is String ->
+                    raw.trim().toIntOrNull()?.let(::fromCode)
+                        ?: when (raw.trim().uppercase(java.util.Locale.ROOT)) {
+                            "AND_ALL", "AND ALL" -> AND_ALL
+                            "NOT_ANY", "NOT ANY" -> NOT_ANY
+                            "NOT_ALL", "NOT ALL" -> NOT_ALL
+                            else -> AND_ANY
+                        }
+                else -> AND_ANY
+            }
+    }
+}
+
 data class WorldbookDocument(
     val name: String = "",
     val entries: List<WorldbookEntry>,
@@ -58,10 +86,20 @@ data class WorldbookEntry(
     val probability: Double = 1.0,
     val depthRole: String = WorldbookPositions.ROLE_SYSTEM,
     val sticky: Boolean = false,
+    val stickyTurns: Int = if (sticky) 1 else 0,
     val cooldown: Int = 0,
     val delay: Int = 0,
     val groupName: String = "",
+    val selectiveLogic: SelectiveLogic = SelectiveLogic.AND_ANY,
+    val preventRecursion: Boolean = false,
+    val excludeRecursion: Boolean = false,
+    val delayUntilRecursion: Boolean = false,
+    val caseSensitive: Boolean = false,
+    val matchWholeWords: Boolean = false,
 ) {
+    val effectiveStickyTurns: Int
+        get() = stickyTurns.coerceAtLeast(if (sticky) 1 else 0)
+
     init {
         require(id.isNotBlank()) { "Worldbook entry ID must not be blank." }
         require(content.isNotBlank()) { "Worldbook entry content must not be blank." }

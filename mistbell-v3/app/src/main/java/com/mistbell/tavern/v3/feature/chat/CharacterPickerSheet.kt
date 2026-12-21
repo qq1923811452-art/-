@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -172,11 +173,11 @@ private fun PagerDots(
                     Modifier
                         .padding(horizontal = 3.dp)
                         .height(6.dp)
+                        .width(if (active) 18.dp else 6.dp)
                         .clip(CircleShape)
                         .background(
                             if (active) TavernPalette.Purple else TavernPalette.BorderStrong,
-                        )
-                        .then(Modifier.fillMaxWidth(if (active) 0.035f else 0.012f)),
+                        ),
             )
         }
     }

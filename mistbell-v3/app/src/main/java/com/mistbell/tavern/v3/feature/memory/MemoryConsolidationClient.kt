@@ -10,6 +10,7 @@ import com.mistbell.tavern.v3.core.memory.ConsolidationCandidateGroup
 import com.mistbell.tavern.v3.core.memory.ConsolidationPlan
 import com.mistbell.tavern.v3.core.memory.EffectiveMemoryResolver
 import com.mistbell.tavern.v3.core.memory.MemoryFactConsolidator
+import com.mistbell.tavern.v3.core.memory.TemporalFactLedger
 import com.mistbell.tavern.v3.core.memory.TemporalFactObservation
 import com.mistbell.tavern.v3.core.model.ProviderKind
 import com.mistbell.tavern.v3.core.model.ProviderProfileSet
@@ -483,7 +484,7 @@ class MemoryConsolidationClient(
             !response.finishReason.equals("length", ignoreCase = true) &&
             response.reasoning.isNotBlank()
         ) {
-            val reasoningJson = parseJsonObject(stripThinkingBlocks(response.reasoning).trim().removePrefix("\uFEFF"))
+            val reasoningJson = parseJsonObject(response.reasoning)
             if (reasoningJson != null && (reasoningJson.has("merged_facts") || reasoningJson.has("drop_ids"))) {
                 candidateText = response.reasoning
             } else {
@@ -493,8 +494,7 @@ class MemoryConsolidationClient(
             return ParsePlanOutcome.Truncated(preTrunc, blankOrSpaceContent = response.content.isBlank())
         }
 
-        val cleaned = stripThinkingBlocks(candidateText).trim().removePrefix("\uFEFF")
-        val jsonObject = parseJsonObject(cleaned)
+        val jsonObject = parseJsonObject(candidateText)
         if (jsonObject == null) {
             val postTrunc =
                 MemoryProviderCompatibility.detectTruncationReason(
@@ -526,8 +526,23 @@ class MemoryConsolidationClient(
             val count = minOf(mergedArray.length(), MAX_MERGED_FACTS)
             for (index in 0 until count) {
                 val item = mergedArray.optJSONObject(index) ?: continue
-                val subject = item.optNonBlankString("subject")?.trim().orEmpty().ifBlank { group.subject }
-                val predicate = item.optNonBlankString("predicate")?.trim().orEmpty().ifBlank { group.canonicalPredicate }
+                val rawSubject = item.optNonBlankString("subject")?.trim().orEmpty()
+                val subject =
+                    if (rawSubject.isNotBlank() && normalize(rawSubject) == normalize(group.subject)) {
+                        rawSubject
+                    } else {
+                        group.subject
+                    }
+                val rawPredicate = item.optNonBlankString("predicate")?.trim().orEmpty()
+                val predicate =
+                    if (rawPredicate.isNotBlank() &&
+                        TemporalFactLedger.isAdditivePredicate(rawPredicate) &&
+                        MemoryFactConsolidator.canonicalConsolidatableGroup(rawPredicate) == group.canonicalPredicate
+                    ) {
+                        rawPredicate
+                    } else {
+                        group.canonicalPredicate
+                    }
                 val value = item.optNonBlankString("value")?.trim().orEmpty()
                 val replacesArray = item.optJSONArray("replaces") ?: continue
                 val replacedFacts =
@@ -615,24 +630,11 @@ class MemoryConsolidationClient(
         )
     }
 
-    @Suppress("ReturnCount")
-    private fun parseJsonObject(text: String): JSONObject? {
-        val unfenced =
-            if (text.startsWith("```")) {
-                text.replaceFirst(Regex("^```[A-Za-z0-9_-]*\\s*"), "")
-                    .substringBeforeLast("```")
-                    .trim()
-            } else {
-                text
-            }
-        runCatching { JSONObject(unfenced) }.getOrNull()?.let { return it }
-        val start = unfenced.indexOf('{')
-        val end = unfenced.lastIndexOf('}')
-        if (start >= 0 && end > start) {
-            return runCatching { JSONObject(unfenced.substring(start, end + 1)) }.getOrNull()
-        }
-        return null
-    }
+    private fun parseJsonObject(text: String): JSONObject? =
+        MemoryJsonRecovery.parseObjectWithRecovery(
+            rawText = text,
+            preferredKeys = CONSOLIDATION_PREFERRED_KEYS,
+        )
 
     private fun normalizedTriple(
         subject: String,
@@ -652,6 +654,7 @@ class MemoryConsolidationClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val SHARED_HTTP_CLIENT = OkHttpClient()
         private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "::1")
+        private val CONSOLIDATION_PREFERRED_KEYS = setOf("merged_facts", "drop_ids", "error")
         private const val CONSOLIDATION_TEMPERATURE = 0.1
         private const val CONNECT_TIMEOUT_SECONDS = 30L
         private const val WRITE_TIMEOUT_SECONDS = 60L
@@ -678,6 +681,7 @@ class MemoryConsolidationCoordinator(
     private val consolidationClient: MemoryConsolidationClient? = null,
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val clusteringEmbedder: (suspend (List<String>) -> List<List<Float>>)? = null,
+    private val onTextsMutated: (scopeId: String) -> Unit = {},
 ) {
     @Suppress("CyclomaticComplexMethod", "LongMethod")
     suspend fun consolidateScope(
@@ -778,8 +782,10 @@ class MemoryConsolidationCoordinator(
 
             if (localRetracted > 0 || llmRetracted > 0 || llmMergedCreated > 0) {
                 val sync = TemporalFactTextSynchronizer(factStore, memoryTextStore, overrideStore).synchronize()
-                if (sync is TemporalFactTextSyncResult.Skipped) {
-                    warnings += sync.safeReason
+                when {
+                    sync is TemporalFactTextSyncResult.Skipped -> warnings += sync.safeReason
+                    sync is TemporalFactTextSyncResult.Synchronized && sync.changed ->
+                        runCatching { onTextsMutated(scopeId) }
                 }
             }
 

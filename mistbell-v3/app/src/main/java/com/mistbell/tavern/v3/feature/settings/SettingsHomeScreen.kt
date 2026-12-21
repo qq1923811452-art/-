@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -101,6 +102,7 @@ fun SettingsHomeScreen(
     Column(
         Modifier
             .fillMaxSize()
+            .statusBarsPadding()
             .verticalScroll(rememberTavernScrollState("settings"))
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -125,7 +127,13 @@ fun SettingsHomeScreen(
             SettingsRow("Embedding API", "本地向量、模型与 NPU 诊断", onOpenEmbedding)
         }
         SettingsGroup("对话设置") {
-            MaxOutputTokensRow(maxOutputTokens, onMaxOutputTokensChange)
+            NumberSettingRow(
+                title = "最大输出 token",
+                subtitle = "过小会导致回答被截断；1–200000",
+                value = maxOutputTokens,
+                range = 1..200_000,
+                onChange = onMaxOutputTokensChange,
+            )
             SettingsDivider()
             TemperatureSettingRow(
                 value = temperature,
@@ -365,65 +373,6 @@ private fun NumberSettingRow(
             supportingText = {
                 Text(
                     text = if (invalid) "请输入 ${range.first}–${range.last}，当前输入不会保存" else "实际生效：$value",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (invalid) TavernPalette.Danger else TavernPalette.TextTertiary,
-                )
-            },
-            colors = fieldColors,
-            shape = TavernShape.CardSmall,
-            modifier = Modifier.padding(start = 12.dp).width(TEXT_FIELD_WIDTH.dp),
-        )
-    }
-}
-
-@Suppress("FunctionNaming")
-@Composable
-private fun MaxOutputTokensRow(
-    value: Int,
-    onChange: (Int) -> Unit,
-) {
-    var text by remember(value) { mutableStateOf(value.toString()) }
-    val parsed = text.toIntOrNull()
-    val invalid =
-        text.length !in 1..6 || text.any { it !in '0'..'9' } || parsed == null || parsed !in 1..200_000
-    val fieldColors =
-        OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = TavernPalette.Purple,
-            unfocusedBorderColor = TavernPalette.Border,
-            focusedTextColor = TavernPalette.TextPrimary,
-            unfocusedTextColor = TavernPalette.TextPrimary,
-            cursorColor = TavernPalette.Purple,
-            focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = Color.Transparent,
-        )
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text("最大输出 token", style = MaterialTheme.typography.bodyLarge, color = TavernPalette.TextPrimary)
-            Text(
-                text = "过小会导致回答被截断",
-                style = MaterialTheme.typography.bodySmall,
-                color = TavernPalette.TextTertiary,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        OutlinedTextField(
-            value = text,
-            onValueChange = { raw ->
-                text = raw
-                if (raw.all { it in '0'..'9' }) {
-                    raw.toIntOrNull()?.takeIf { it in 1..200_000 }?.let(onChange)
-                }
-            },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            isError = invalid,
-            supportingText = {
-                Text(
-                    text = if (invalid) "请输入纯数字 1–200000，当前输入不会保存" else "实际生效：$value",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (invalid) TavernPalette.Danger else TavernPalette.TextTertiary,
                 )

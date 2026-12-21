@@ -86,7 +86,9 @@ private val FAVOR_REGEX = Regex("""好感度?\s*[:：]?\s*(\d+)(?:\s*[（(]([^)�
 private val FAVOR_RATIO_REGEX = Regex("""好感\s*(\d+)\s*/\s*(\d+)""")
 private val TRUST_REGEX = Regex("""信赖度?\s*[:：]?\s*(\d+)(?:\s*[（(]([^)）]+)[)）])?""")
 private val OATH_MUL_REGEX = Regex("""誓约(?:全属性)?乘区\s*[:：]?\s*([×xX]?\d+(?:\.\d+)?)""")
-private val SIX_DIM_PAIR_REGEX = Regex("""(体力|体|物攻|魔攻|物防|魔防|速度|速)\s*[:：]?\s*(\d[\d.,eE+]*)""")
+private val SIX_DIM_PAIR_REGEX =
+    Regex("""(体力|体|气力|法力|物攻|魔攻|物防|魔防|速度|速|战斗能力|教养|话术|清扫|料理|音乐|技巧|欲望)\s*[:：]?\s*(\d[\d.,eE+/]*)""")
+private val GENERIC_KV_LINE_REGEX = Regex("""^[\u4e00-\u9fa5A-Za-z0-9]{1,8}\s*[:：]""")
 
 /**
  * 尝试将当前自适应菜单解析为通用「角色档案与誓约」界面；非档案页返回 null。
@@ -157,22 +159,47 @@ internal fun parseEraProfileMenu(
             oathMul = if (raw.startsWith("×")) raw else "×$raw"
         }
 
-        // 解析由 ｜ 分隔的通用字段
+        // 解析由 ｜ 分隔的通用字段（保留未命中固定槽位的其余键值项，避免吞掉教养/话术/所属地域等字段）
         if (line.contains("战斗能力") || line.contains("所在地") || line.contains("种族") || line.contains("巅峰战力")) {
+            val extraPairs = ArrayList<Pair<String, String>>()
             line.split('｜', '|').map { it.trim() }.forEach { seg ->
                 when {
-                    seg.startsWith("战斗能力") -> combatPower = seg.substringAfter("战斗能力").trimStart(':', '：', ' ')
+                    seg.startsWith("战斗能力") -> {
+                        val v = seg.substringAfter("战斗能力").trimStart(':', '：', ' ')
+                        combatPower = v
+                        if (v.isNotBlank()) sixDim["战斗能力"] = v
+                    }
                     seg.startsWith("所在地") -> location = seg.substringAfter("所在地").trimStart(':', '：', ' ')
+                    seg.startsWith("所属地域") -> {
+                        val v = seg.substringAfter("所属地域").trimStart(':', '：', ' ')
+                        if (v.isNotBlank()) {
+                            if (race == null) race = v else extraPairs += "所属地域" to v
+                        }
+                    }
                     seg.startsWith("种族") -> race = seg.substringAfter("种族").trimStart(':', '：', ' ')
                     seg.startsWith("系别") -> element = seg.substringAfter("系别").trimStart(':', '：', ' ')
                     seg.startsWith("神性") -> divinity = seg.substringAfter("神性").trimStart(':', '：', ' ')
                     seg.startsWith("巅峰战力") -> peakPower = seg.substringAfter("巅峰战力").trimStart(':', '：', ' ')
+                    else -> {
+                        val m = SIX_DIM_PAIR_REGEX.find(seg)
+                        if (m != null && seg.startsWith(m.groupValues[1])) {
+                            sixDim[m.groupValues[1]] = m.groupValues[2]
+                        } else {
+                            val cIdx = seg.indexOf('：').takeIf { it in 1..10 } ?: seg.indexOf(':').takeIf { it in 1..10 }
+                            if (cIdx != null) {
+                                val k = seg.substring(0, cIdx).trim()
+                                val v = seg.substring(cIdx + 1).trim()
+                                if (k.isNotEmpty() && v.isNotEmpty()) extraPairs += k to v
+                            }
+                        }
+                    }
                 }
             }
+            detailRows += extraPairs
             continue
         }
 
-        if (line.startsWith("六维")) {
+        if (line.startsWith("六维") || (line.startsWith("体力") && line.contains("气力"))) {
             for (m in SIX_DIM_PAIR_REGEX.findAll(line)) {
                 val rawKey = m.groupValues[1]
                 val stdKey =
@@ -186,11 +213,27 @@ internal fun parseEraProfileMenu(
             continue
         }
 
+        if (line.contains('｜')) {
+            var parsedAny = false
+            line.split('｜').map { it.trim() }.forEach { seg ->
+                val cIdx = seg.indexOf('：').takeIf { it in 1..10 } ?: seg.indexOf(':').takeIf { it in 1..10 }
+                if (cIdx != null) {
+                    val key = seg.substring(0, cIdx).trim()
+                    val value = seg.substring(cIdx + 1).trim()
+                    if (key !in setOf("好感度", "信赖度", "誓约状态", "状态摘要") && value.isNotBlank()) {
+                        detailRows += key to value
+                        parsedAny = true
+                    }
+                }
+            }
+            if (parsedAny) continue
+        }
+
         val colonIdx = line.indexOf('：').takeIf { it in 1..10 } ?: line.indexOf(':').takeIf { it in 1..10 }
         if (colonIdx != null) {
             val key = line.substring(0, colonIdx).trim()
             val value = line.substring(colonIdx + 1).trim()
-            if (key !in setOf("好感度", "誓约状态", "状态摘要") && value.isNotBlank()) {
+            if (key !in setOf("好感度", "信赖度", "誓约状态", "状态摘要") && value.isNotBlank()) {
                 detailRows += key to value
             }
         }
@@ -235,11 +278,16 @@ internal fun parseEraProfileMenu(
 
 private fun mergeWrappedProfileLines(lines: List<String>): List<String> {
     val out = ArrayList<String>(lines.size)
-    val startKeyRegex = Regex("""^(?:◈|好感度?|誓约|时空收束|同位体映射组|战斗能力|种族|六维|养成|星铁线|黑魂童话线|原神神座线|龙族龙血线|神性权柄|专属特性|技能|已习得魔法|人设与支援|状态摘要|跨世界)""")
+    val startKeyRegex =
+        Regex(
+            """^(?:◈|好感度?|誓约|时空收束|同位体映射组|战斗能力|种族|六维|养成|星铁线|黑魂童话线|原神神座线|龙族龙血线|""" +
+                """神性权柄|专属特性|技能|已习得魔法|人设与支援|状态摘要|跨世界|所在地|所属地域|体力|气力|法力|""" +
+                """基本状态|日常作息|累计绝顶|角色简介|当前口上|所持素质|着装状态|工作情报)""",
+        )
     for (raw in lines) {
         val t = raw.trim()
         if (t.isEmpty()) continue
-        if (out.isEmpty() || startKeyRegex.containsMatchIn(t)) {
+        if (out.isEmpty() || startKeyRegex.containsMatchIn(t) || GENERIC_KV_LINE_REGEX.containsMatchIn(t)) {
             out += t
         } else {
             out[out.lastIndex] = out.last() + t
@@ -265,7 +313,7 @@ internal fun EraProfileMenuBody(
             value =
                 withContext(Dispatchers.IO) {
                     val cid = EraCharaTable.idFor(gameDir, model.charaName)
-                    loadCharaPanelPortrait(gameDir, cid, null)
+                    loadCharaPanelPortrait(gameDir, cid, null, charaNameHint = model.charaName)
                 }
         }
 
@@ -333,12 +381,16 @@ private fun ProfilePortraitColumn(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (portrait != null) {
+                val isTransparentSprite = portrait.hasAlpha()
                 Image(
                     bitmap = portrait.asImageBitmap(),
                     contentDescription = model.charaName,
-                    contentScale = ContentScale.Crop,
+                    contentScale = if (isTransparentSprite) ContentScale.Fit else ContentScale.Crop,
                     alignment = Alignment.TopCenter,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .then(if (isTransparentSprite) Modifier.padding(top = 8.dp, bottom = 52.dp) else Modifier),
                 )
                 Box(
                     modifier =
@@ -545,7 +597,7 @@ private fun ProfileDossierColumn(
                     contentPadding = PaddingValues(10.dp),
                 ) {
                     StigmaSectionTitle(
-                        title = "基础六维（含誓约加成）",
+                        title = "核心能力与属性",
                         trailingText = model.combatPowerText?.let { "战斗能力 $it" },
                     )
                     Spacer(modifier = Modifier.height(7.dp))
@@ -598,7 +650,7 @@ private fun ProfileDossierColumn(
                     elevation = 1.dp,
                     contentPadding = PaddingValues(10.dp),
                 ) {
-                    StigmaSectionTitle(title = "命途养成与档案记录")
+                    StigmaSectionTitle(title = "角色档案与状态记录")
                     Spacer(modifier = Modifier.height(6.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         model.detailRows.forEach { (k, v) ->

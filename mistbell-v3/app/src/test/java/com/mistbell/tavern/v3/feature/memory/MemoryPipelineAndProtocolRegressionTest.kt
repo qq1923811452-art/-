@@ -1,4 +1,4 @@
-@file:Suppress("LongMethod", "LongParameterList", "MaxLineLength", "ktlint:standard:max-line-length")
+@file:Suppress("LargeClass", "LongMethod", "LongParameterList", "MaxLineLength", "ktlint:standard:max-line-length")
 
 package com.mistbell.tavern.v3.feature.memory
 
@@ -6,6 +6,7 @@ import com.mistbell.tavern.v3.core.memory.ConsolidationCandidateGroup
 import com.mistbell.tavern.v3.core.memory.EffectiveMemory
 import com.mistbell.tavern.v3.core.memory.EligibleConversationTurn
 import com.mistbell.tavern.v3.core.memory.MemoryFactConsolidator
+import com.mistbell.tavern.v3.core.memory.MemoryLogicalKey
 import com.mistbell.tavern.v3.core.memory.MemoryOrigin
 import com.mistbell.tavern.v3.core.memory.MemoryTextRecord
 import com.mistbell.tavern.v3.core.memory.TemporalFactLedger
@@ -512,6 +513,128 @@ class MemoryPipelineAndProtocolRegressionTest {
             assertEquals(1, saved.currentFacts)
             val loadedFacts = (factStore.load() as TemporalFactLoadResult.Loaded).facts
             assertEquals("t3", loadedFacts.single(TemporalMemoryFact::isCurrent).sourceTurnId)
+        }
+
+    @Test
+    fun rt07JsonRecoveryHandlesUnbalancedPreambleTrailingEmptyObjectAndTrailingCommas() {
+        val raw =
+            "<think>草稿 {未闭合\n" +
+                "</think>先思考一下 { 不完整前缀\n" +
+                "```json\n" +
+                "{\"facts\": [{\"subject\": \"用户\", \"predicate\": \"likes\", \"value\": \"抹茶\", \"source_turn_id\": \"t1\",},],}\n" +
+                "```\n" +
+                "补充说明：{}"
+        val client =
+            MemoryExtractionClient(
+                providers = localProviders("test-model"),
+                credentials = MemoryCredentialResolver { null },
+                client =
+                    interceptedClient { chain ->
+                        val payload =
+                            JSONObject()
+                                .put(
+                                    "choices",
+                                    org.json.JSONArray().put(
+                                        JSONObject()
+                                            .put("finish_reason", "stop")
+                                            .put("message", JSONObject().put("content", raw)),
+                                    ),
+                                )
+                        jsonResponse(chain, payload.toString())
+                    },
+                options = MemoryExtractionOptions(useJsonMode = false, useStreaming = false),
+            )
+        val outcome = runExtractSync(client, singleTurnInput("t1"))
+        assertTrue(outcome is MemoryExtractionOutcome.Success)
+        val facts = (outcome as MemoryExtractionOutcome.Success).result.facts
+        assertEquals(1, facts.size)
+        assertEquals("抹茶", facts.single().value)
+    }
+
+    @Test
+    fun rt08RollbackRespectsSurvivingRetractionsAndManualDeletesWhileSynonymsShareLogicalKey() {
+        val f1 = makeFact("conv-1", "t1", "用户", "居住", "北京", 1_000L)
+        val closedByManual = f1.copy(validUntilEpochMillis = 2_000L, closedByTurnId = "manual:delete")
+        val f2 = makeFact("conv-1", "t2", "用户", "location", "上海", 3_000L)
+        val afterRollback = TemporalFactLedger.rollbackTurns(listOf(closedByManual, f2), "conv-1", setOf("t2"))
+        // Manual deletion must stay closed even when t2 is rolled back.
+        assertFalse(afterRollback.single { it.id == f1.id }.isCurrent)
+        assertEquals(
+            MemoryLogicalKey.of("用户", "location"),
+            MemoryLogicalKey.of("用户", "居住"),
+        )
+    }
+
+    @Test
+    fun rt09ConsolidationConstrainsHallucinatedPredicateAndQueueRunnerBisectsPoisonBuildInput() =
+        runBlocking {
+            val f1 = makeFact("conv-1", "t1", "用户", "likes", "喝绿茶", 1_000L)
+            val f2 = makeFact("conv-1", "t2", "用户", "likes", "喝乌龙茶", 2_000L)
+            val f3 = makeFact("conv-1", "t3", "用户", "likes", "喝红茶", 3_000L)
+            val group =
+                ConsolidationCandidateGroup(
+                    subject = "用户",
+                    canonicalPredicate = "likes",
+                    facts =
+                        listOf(f1, f2, f3).map { f ->
+                            EffectiveMemory(
+                                factId = f.id,
+                                subject = f.subject,
+                                predicate = f.predicate,
+                                value = f.value,
+                                origin = MemoryOrigin.AUTOMATIC,
+                                revision = 0L,
+                                sourceTurnId = f.sourceTurnId,
+                                observedAtEpochMillis = f.observedAtEpochMillis,
+                                updatedAtEpochMillis = null,
+                                isCurrent = true,
+                            )
+                        },
+                )
+            val badPayload =
+                """
+                {
+                  "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                      "content": "{\"merged_facts\":[{\"subject\":\"别人\",\"predicate\":\"location\",\"value\":\"喜欢喝各类中式茶\",\"replaces\":[\"f1\",\"f2\",\"f3\"]}],\"drop_ids\":[]}"
+                    }
+                  }]
+                }
+                """.trimIndent()
+            val client =
+                MemoryConsolidationClient(
+                    providers = localProviders("test-model"),
+                    credentials = MemoryCredentialResolver { null },
+                    client = interceptedClient { chain -> jsonResponse(chain, badPayload) },
+                    options = MemoryExtractionOptions(useJsonMode = true, useStreaming = false),
+                )
+            val outcome = client.consolidateGroup("conv-1", group, nowEpochMillis = 4_000L)
+            assertTrue(outcome is MemoryConsolidationGroupOutcome.Ready)
+            val merged = (outcome as MemoryConsolidationGroupOutcome.Ready).plan.mergedObservations.single()
+            assertEquals("用户", merged.subject)
+            assertEquals("likes", merged.predicate)
+
+            // QueueRunner bisects a multi-turn job when buildInput fails permanently on one turn.
+            val jobStore = InMemoryJobStore()
+            val jobRepo = MemoryExtractionJobRepository(jobStore)
+            jobRepo.enqueueNextBatch(
+                memoryScopeId = "scope-b",
+                historyScopeId = "hist-b",
+                orderedTurns = listOf(EligibleConversationTurn("t1", 1L), EligibleConversationTurn("t2", 2L)),
+                providerProfileId = "p1",
+                credentialHandle = null,
+                now = 1_000L,
+                batchSize = 2,
+            )
+            val runner = MemoryExtractionQueueRunner(jobRepo, clockMillis = { 2_000L })
+            runner.runNext<Unit>(
+                buildInput = { throw IllegalArgumentException("poison turn") },
+                execute = { _, _, _ -> error("should not execute") },
+                observer = {},
+            )
+            val bisected = jobRepo.list().filter { it.id.startsWith("memory:bisect:") }
+            assertEquals(2, bisected.size)
         }
 
     private fun runExtractSync(

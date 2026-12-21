@@ -5,6 +5,7 @@ import com.mistbell.tavern.v3.core.model.ProviderKind
 import com.mistbell.tavern.v3.core.model.ProviderProfile
 import com.mistbell.tavern.v3.core.model.ProviderProfileSet
 import com.mistbell.tavern.v3.core.security.AndroidKeystoreMemoryCredentialStore
+import com.mistbell.tavern.v3.core.settings.ApiProfileRepository
 
 internal data class ChatRequestClientConfiguration(
     val providers: ProviderProfileSet,
@@ -36,6 +37,10 @@ internal class ChatRequestClientCoordinator(
             settings.getString("chat_thinking_disabled_template", null)
                 ?.takeIf(String::isNotBlank)
                 ?: ThinkingModeTemplates.disabled(trimmedBaseUrl, modelId.trim())
+        val customHeaders =
+            ApiProfileRepository.decodeHeaders(
+                settings.getString(ApiProfileRepository.PREF_CHAT_CUSTOM_HEADERS_JSON, null),
+            )
         val profile =
             ProviderProfile(
                 id = "session-chat",
@@ -45,6 +50,7 @@ internal class ChatRequestClientCoordinator(
                 credentialHandle = if (apiKey.isBlank()) null else "session-chat-key",
                 thinkingBodyTemplate = enabledTemplate,
                 thinkingDisabledBody = disabledTemplate,
+                customHeaders = customHeaders,
             )
         val secretForThisRequest = apiKey
         val memorySecretForThisRequest = memoryApiKey

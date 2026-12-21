@@ -363,14 +363,19 @@ class EmbeddingGemma2ModelAssetManager(
     }
 
     /** Hashes outside installLock, then atomically writes a unique temp stamp if metadata is unchanged. */
-    private fun computeFullSha256AndStamp(snapshot: InstalledSnapshot): String {
+    private suspend fun computeFullSha256AndStamp(snapshot: InstalledSnapshot): String {
         val digest = MessageDigest.getInstance("SHA-256")
         modelFile.inputStream().buffered().use { input ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var chunks = 0
             while (true) {
+                if ((chunks and 0x1F) == 0) {
+                    currentCoroutineContext().ensureActive()
+                }
                 val count = input.read(buffer)
                 if (count < 0) break
                 digest.update(buffer, 0, count)
+                chunks++
             }
         }
         val actual = digest.digest().toHex()

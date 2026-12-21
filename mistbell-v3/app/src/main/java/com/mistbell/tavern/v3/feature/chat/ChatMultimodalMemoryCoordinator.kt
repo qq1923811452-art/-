@@ -5,6 +5,7 @@ import com.mistbell.tavern.v3.core.memory.MemoryTextRecord
 import com.mistbell.tavern.v3.core.memory.StoredVector
 import com.mistbell.tavern.v3.core.memory.VectorDeltaSegment
 import com.mistbell.tavern.v3.core.memory.VectorSnapshot
+import com.mistbell.tavern.v3.core.memory.VectorSnapshotCache
 import com.mistbell.tavern.v3.core.memory.VectorSnapshotCodec
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryTextStore
 import com.mistbell.tavern.v3.core.storage.AtomicVectorSnapshotStore
@@ -292,8 +293,15 @@ object ChatMultimodalMemoryCoordinator {
                 return@runCatching
             }
             if (!baseExists || vectorFile.length() > VectorSnapshotCodec.MAX_SNAPSHOT_BYTES) return@runCatching
-            val base = VectorSnapshotCodec.decode(vectorFile.readBytes())
-            if (base.records.none { it.id in idsToRemove }) return@runCatching
+            val base = VectorSnapshotCache.loadOrMap(vectorFile)
+            val baseCol = base.columnarIndex
+            val hasAnyTarget =
+                if (baseCol != null) {
+                    (0 until baseCol.count).any { baseCol.idAt(it) in idsToRemove }
+                } else {
+                    base.records.any { it.id in idsToRemove }
+                }
+            if (!hasAnyTarget) return@runCatching
             val baseSha = IncrementalVectorIndexPolicy.readSnapshotChecksum(vectorFile)
             val tombstoneDelta =
                 VectorDeltaSegment(

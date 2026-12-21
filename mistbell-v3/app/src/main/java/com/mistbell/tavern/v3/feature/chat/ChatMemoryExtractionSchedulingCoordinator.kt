@@ -2,11 +2,13 @@ package com.mistbell.tavern.v3.feature.chat
 
 import android.content.Context
 import com.mistbell.tavern.v3.core.diagnostics.DiagnosticLogStore
+import com.mistbell.tavern.v3.core.memory.EligibleConversationTurn
 import com.mistbell.tavern.v3.core.memory.MacroDialogueTurn
 import com.mistbell.tavern.v3.core.memory.MacroSceneChunker
 import com.mistbell.tavern.v3.core.memory.MemoryBatchPolicy
 import com.mistbell.tavern.v3.core.model.ProviderKind
 import com.mistbell.tavern.v3.core.model.ProviderProfileSet
+import com.mistbell.tavern.v3.core.network.EndpointPolicy
 import com.mistbell.tavern.v3.core.security.AndroidKeystoreMemoryCredentialStore
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryTextStore
 import com.mistbell.tavern.v3.core.storage.MemoryScopeFileNames
@@ -20,7 +22,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -49,7 +50,8 @@ internal class ChatMemoryExtractionSchedulingCoordinator(
         val credentialHandle =
             preferences.getString("memory_api_credential_handle", null)
                 ?.takeIf(memoryCredentialStore::contains)
-        if (credentialHandle == null) {
+        val isLoopback = EndpointPolicy.isLoopbackHttp(profile.baseUrl)
+        if (credentialHandle == null && !isLoopback) {
             setStatus("记忆整理任务尚未排队：请先安全保存独立记忆 API Key。")
             return
         }
@@ -59,9 +61,11 @@ internal class ChatMemoryExtractionSchedulingCoordinator(
         while (index + 1 < history.size) {
             val user = history[index]
             val assistant = history[index + 1]
-            if (user.role == "user" && assistant.role == "assistant" &&
-                assistant.deliveryState == PersistedChatMessage.DeliveryState.COMPLETE
-            ) {
+            val isCompleteAssistant =
+                assistant.role == "assistant" &&
+                    assistant.deliveryState == PersistedChatMessage.DeliveryState.COMPLETE &&
+                    assistant.content.isNotBlank()
+            if (user.role == "user" && isCompleteAssistant) {
                 pairs += user to assistant
             }
             index += 1
@@ -75,6 +79,10 @@ internal class ChatMemoryExtractionSchedulingCoordinator(
         val pending = if (previousIndex >= 0) pairs.drop(previousIndex + 1) else pairs
         if (pending.size < MemoryBatchPolicy.DEFAULT_BATCH_SIZE) return
 
+        val orderedTurns =
+            pairs.mapIndexed { pairIdx, (user, _) ->
+                EligibleConversationTurn(id = user.id, ordinal = (pairIdx + 1).toLong())
+            }
         val conversationId = memoryScopeId
         val snapshotRevision = historySaveRevision.get()
         val historySnapshot = ChatHistorySnapshotFactory.create(history)
@@ -93,42 +101,25 @@ internal class ChatMemoryExtractionSchedulingCoordinator(
                                 MemoryExtractionJobRepository(
                                     MemoryExtractionJobStore(context.applicationContext),
                                 )
-                            val existingJobs = repository.list()
-                            // A failed or still-running batch keeps its turns pending. Without this
-                            // filter every new turn would enqueue another growing batch that overlaps
-                            // the unfinished one, so the queue would accumulate duplicate work.
-                            val activeTurnIds = repository.coveredTurnIds(historyScopeId)
-                            val jobs =
-                                pending
-                                    .filterNot { it.first.id in activeTurnIds }
-                                    .chunked(MemoryBatchPolicy.DEFAULT_BATCH_SIZE)
-                                    .filter { it.size >= MemoryBatchPolicy.DEFAULT_BATCH_SIZE }
-                                    .mapIndexed { batchIndex, batch ->
-                                        val turnIds = batch.map { it.first.id }
-                                        val stableId =
-                                            UUID.nameUUIDFromBytes(
-                                                (conversationId + "|" + turnIds.joinToString("|")).toByteArray(Charsets.UTF_8),
-                                            ).toString()
-                                        MemoryExtractionJob(
-                                            id = stableId,
-                                            conversationId = conversationId,
-                                            historyScopeId = historyScopeId,
-                                            turnIds = turnIds,
-                                            providerProfileId = profile.id,
-                                            credentialHandle = credentialHandle,
-                                            createdAtEpochMillis =
-                                                (System.currentTimeMillis().coerceAtLeast(0L) + batchIndex)
-                                                    .coerceAtMost(Long.MAX_VALUE),
-                                        )
-                                    }
                             var added = 0
-                            jobs.forEach { job ->
-                                val existing = existingJobs.firstOrNull { it.id == job.id }
-                                if (existing == null && repository.enqueue(job)) added += 1
+                            val baseNow = System.currentTimeMillis().coerceAtLeast(0L)
+                            while (true) {
+                                repository.enqueueNextBatch(
+                                    memoryScopeId = conversationId,
+                                    historyScopeId = historyScopeId,
+                                    orderedTurns = orderedTurns,
+                                    providerProfileId = profile.id,
+                                    credentialHandle = credentialHandle,
+                                    now = (baseNow + added).coerceAtMost(Long.MAX_VALUE),
+                                    batchSize = MemoryBatchPolicy.DEFAULT_BATCH_SIZE,
+                                    flushPartialBatch = false,
+                                    completedThroughTurnId = lastSuccessfulTurnId,
+                                ) ?: break
+                                added += 1
                             }
                             val now = System.currentTimeMillis()
                             val hasDueExisting =
-                                existingJobs.any { job ->
+                                repository.list().any { job ->
                                     job.state == MemoryExtractionJob.State.PENDING ||
                                         (
                                             job.state == MemoryExtractionJob.State.RETRY_WAIT &&

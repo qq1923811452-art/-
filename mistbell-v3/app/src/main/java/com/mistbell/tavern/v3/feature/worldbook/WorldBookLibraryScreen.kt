@@ -1,28 +1,27 @@
+@file:Suppress("FunctionNaming", "LongMethod", "CyclomaticComplexMethod", "MagicNumber", "TooGenericExceptionCaught")
+
 package com.mistbell.tavern.v3.feature.worldbook
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,16 +29,51 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mistbell.tavern.v3.R
+import com.mistbell.tavern.v3.feature.worldbook.core.SelectiveLogic
+import com.mistbell.tavern.v3.ui.tavern.TavernCheck
+import com.mistbell.tavern.v3.ui.tavern.TavernDialog
+import com.mistbell.tavern.v3.ui.tavern.TavernDialogActions
+import com.mistbell.tavern.v3.ui.tavern.TavernDialogTitle
+import com.mistbell.tavern.v3.ui.tavern.TavernGlassCard
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
+import com.mistbell.tavern.v3.ui.tavern.TavernPill
+import com.mistbell.tavern.v3.ui.tavern.TavernShape
+import com.mistbell.tavern.v3.ui.tavern.TavernSubScreenScaffold
+import com.mistbell.tavern.v3.ui.tavern.tavernTextFieldColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val PLACEMENT_CHOICES =
+    listOf(
+        WorldBookPlacement.POSITION_BEFORE_PROMPT to "角色前",
+        WorldBookPlacement.POSITION_AFTER_PROMPT to "角色后",
+        WorldBookPlacement.POSITION_DEPTH to "指定深度",
+        WorldBookPlacement.POSITION_AN_BEFORE to "AN 前",
+        WorldBookPlacement.POSITION_AN_AFTER to "AN 后",
+        WorldBookPlacement.POSITION_EM_BEFORE to "示例前",
+        WorldBookPlacement.POSITION_EM_AFTER to "示例后",
+    )
+
+private val DEPTH_ROLE_CHOICES =
+    listOf(
+        WorldBookPlacement.DEPTH_ROLE_SYSTEM to "system",
+        WorldBookPlacement.DEPTH_ROLE_USER to "user",
+        WorldBookPlacement.DEPTH_ROLE_ASSISTANT to "assistant",
+    )
+
 @Composable
 fun WorldBookLibraryScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -100,7 +134,7 @@ fun WorldBookLibraryScreen(onBack: () -> Unit) {
         orderText = (entry?.order ?: 0).toString()
         insertPosition = entry?.insertPosition ?: WorldBookPlacement.POSITION_BEFORE_PROMPT
         depthText = (entry?.depth ?: 0).toString()
-        probabilityText = ((entry?.probability ?: 1.0) * 100).toInt().toString()
+        probabilityText = ((entry?.probability ?: 1.0) * 100.0).roundToInt().coerceIn(0, 100).toString()
         depthRole = entry?.depthRole ?: WorldBookPlacement.DEPTH_ROLE_SYSTEM
         groupName = entry?.groupName.orEmpty()
         sticky = entry?.sticky ?: false
@@ -163,120 +197,220 @@ fun WorldBookLibraryScreen(onBack: () -> Unit) {
         }
 
     LaunchedEffect(Unit) { refresh(null) }
-    Scaffold(topBar = {
-        TopAppBar(
-            title = { Text(selected?.name ?: "世界书管理") },
-            navigationIcon = {
-                TextButton(onClick = { if (selectedId != null) selectedId = null else onBack() }) { Text("返回") }
-            },
-            actions = {
-                if (selected != null) {
-                    TextButton(onClick = { editEntry(null) }) { Text("添加条目") }
-                } else {
-                    TextButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/json", "*/*")) }) { Text("导入") }
-                }
-            },
-        )
-    }) { padding ->
+
+    TavernSubScreenScaffold(
+        title = selected?.name ?: "世界书管理",
+        subtitle = if (selected != null) "${selected.entries.size} 个条目" else "共 ${books.size} 本世界书",
+        backgroundDrawable = R.drawable.bg_tavern,
+        onBack = { if (selectedId != null) selectedId = null else onBack() },
+        trailing = {
+            if (selected != null) {
+                TavernPill(label = "+ 添加条目", filled = true, onClick = { editEntry(null) })
+            } else {
+                TavernPill(
+                    label = "导入 JSON",
+                    onClick = { importLauncher.launch(arrayOf("application/json", "text/json", "*/*")) },
+                )
+            }
+        },
+    ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item { Text(status, style = MaterialTheme.typography.bodyMedium) }
+            item {
+                Text(
+                    text = status,
+                    color = TavernPalette.TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                )
+            }
             if (selected == null) {
                 item {
-                    Button(onClick = {
-                        newBookName = ""
-                        showBookDialog = true
-                    }, modifier = Modifier.fillMaxWidth()) {
-                        Text("新建世界书")
-                    }
+                    TavernPill(
+                        label = "+ 新建世界书",
+                        filled = true,
+                        onClick = {
+                            newBookName = ""
+                            showBookDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 items(books, key = WorldBook::id) { book ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(14.dp)) {
-                            Text(book.name, style = MaterialTheme.typography.titleMedium)
-                            Text(book.entries.size.toString() + " 个条目 · " + book.entries.count { !it.disable } + " 个启用")
+                    val isActive = activeBookId == book.id
+                    TavernGlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        borderColor = if (isActive) TavernPalette.Purple.copy(alpha = 0.65f) else TavernPalette.Border,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = book.name,
+                                    color = TavernPalette.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (isActive) "全局启用中" else "未启用",
+                                    color = if (isActive) TavernPalette.Success else TavernPalette.TextTertiary,
+                                    fontSize = 11.sp,
+                                )
+                            }
                             Text(
-                                if (activeBookId == book.id) "聊天启用中（仅此一本外部世界书）" else "未在聊天中启用",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "${book.entries.size} 个条目 · ${book.entries.count { !it.disable }} 个启用",
+                                color = TavernPalette.TextSecondary,
+                                fontSize = 12.sp,
                             )
-                            Row {
-                                TextButton(onClick = { selectedId = book.id }) { Text("管理条目") }
-                                TextButton(onClick = {
-                                    activeBookId = if (activeBookId == book.id) "" else book.id
-                                    settings.edit().apply {
-                                        if (activeBookId.isBlank()) {
-                                            remove("active_worldbook_id")
-                                        } else {
-                                            putString("active_worldbook_id", activeBookId)
-                                        }
-                                    }.apply()
-                                    status = if (activeBookId == book.id) "聊天已启用世界书：${book.name}" else "已停用外部世界书"
-                                }) { Text(if (activeBookId == book.id) "停用聊天" else "启用聊天") }
-                                TextButton(onClick = {
-                                    exportTarget.value = book
-                                    exportLauncher.launch(book.name + ".json")
-                                }) { Text("导出") }
-                                TextButton(onClick = { deleteBook = book }) { Text("删除") }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TavernPill(label = "管理条目", filled = true, onClick = { selectedId = book.id })
+                                TavernPill(
+                                    label = if (isActive) "停用聊天" else "启用聊天",
+                                    onClick = {
+                                        activeBookId = if (isActive) "" else book.id
+                                        settings.edit().apply {
+                                            if (activeBookId.isBlank()) {
+                                                remove("active_worldbook_id")
+                                            } else {
+                                                putString("active_worldbook_id", activeBookId)
+                                            }
+                                        }.apply()
+                                        status =
+                                            if (activeBookId == book.id) {
+                                                "聊天已启用世界书：${book.name}"
+                                            } else {
+                                                "已停用外部世界书"
+                                            }
+                                    },
+                                )
+                                TavernPill(
+                                    label = "导出",
+                                    onClick = {
+                                        exportTarget.value = book
+                                        exportLauncher.launch(book.name + ".json")
+                                    },
+                                )
+                                TavernPill(
+                                    label = "删除",
+                                    danger = true,
+                                    onClick = { deleteBook = book },
+                                )
                             }
                         }
                     }
                 }
             } else {
                 items(selected.entries.sortedBy { it.order }, key = WorldBookEntry::id) { entry ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(14.dp)) {
+                    TavernGlassCard(Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = entry.comment.ifBlank { entry.keys.joinToString(", ").ifBlank { "未命名条目" } },
+                                    color = TavernPalette.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text =
+                                        when {
+                                            entry.disable -> "已停用"
+                                            entry.constant -> "常驻"
+                                            else -> "关键词"
+                                        },
+                                    color =
+                                        when {
+                                            entry.disable -> TavernPalette.TextTertiary
+                                            entry.constant -> TavernPalette.PurpleSoft
+                                            else -> TavernPalette.Success
+                                        },
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            if (entry.keys.isNotEmpty()) {
+                                Text(
+                                    text = "词条：${entry.keys.joinToString(", ")}",
+                                    color = TavernPalette.TextTertiary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Text(
-                                entry.comment.ifBlank { entry.keys.joinToString(", ").ifBlank { "未命名条目" } },
-                                style = MaterialTheme.typography.titleMedium,
+                                text = entry.content,
+                                color = TavernPalette.TextSecondary,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                if (entry.disable) {
-                                    "已停用"
-                                } else if (entry.constant) {
-                                    "常驻条目"
-                                } else {
-                                    "关键词触发"
-                                },
-                            )
-                            Text(entry.content, maxLines = 3)
-                            Row {
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                store.save(
-                                                    selected.copy(
-                                                        entries =
-                                                            selected.entries.map {
-                                                                if (it.id == entry.id) it.copy(disable = !it.disable) else it
-                                                            },
-                                                    ),
-                                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TavernPill(
+                                    label = if (entry.disable) "启用" else "停用",
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    store.save(
+                                                        selected.copy(
+                                                            entries =
+                                                                selected.entries.map {
+                                                                    if (it.id == entry.id) it.copy(disable = !it.disable) else it
+                                                                },
+                                                        ),
+                                                    )
+                                                }
+                                            }.onSuccess {
+                                                refresh(selected.id)
+                                                status = "条目状态已更新"
                                             }
-                                        }.onSuccess {
-                                            refresh(selected.id)
-                                            status = "条目状态已更新"
+                                                .onFailure { status = "更新失败：" + (it.message ?: it::class.java.simpleName) }
                                         }
-                                            .onFailure { status = "更新失败：" + (it.message ?: it::class.java.simpleName) }
-                                    }
-                                }) { Text(if (entry.disable) "启用" else "停用") }
-                                TextButton(onClick = { editEntry(entry) }) { Text("编辑") }
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                store.save(selected.copy(entries = selected.entries.filterNot { it.id == entry.id }))
+                                    },
+                                )
+                                TavernPill(label = "编辑", filled = true, onClick = { editEntry(entry) })
+                                TavernPill(
+                                    label = "删除",
+                                    danger = true,
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    store.save(selected.copy(entries = selected.entries.filterNot { it.id == entry.id }))
+                                                }
+                                            }.onSuccess {
+                                                refresh(selected.id)
+                                                status = "条目已删除"
                                             }
-                                        }.onSuccess {
-                                            refresh(selected.id)
-                                            status = "条目已删除"
+                                                .onFailure { status = "删除失败：" + (it.message ?: it::class.java.simpleName) }
                                         }
-                                            .onFailure { status = "删除失败：" + (it.message ?: it::class.java.simpleName) }
-                                    }
-                                }) { Text("删除") }
+                                    },
+                                )
                             }
                         }
                     }
@@ -286,101 +420,194 @@ fun WorldBookLibraryScreen(onBack: () -> Unit) {
     }
 
     if (showBookDialog) {
-        AlertDialog(
-            onDismissRequest = { showBookDialog = false },
-            title = { Text("新建世界书") },
-            text = { OutlinedTextField(newBookName, { newBookName = it }, label = { Text("名称") }) },
-            confirmButton = {
-                TextButton(enabled = newBookName.isNotBlank(), onClick = {
+        TavernDialog(onDismissRequest = { showBookDialog = false }) {
+            TavernDialogTitle(title = "新建世界书", subtitle = "创建后可添加常驻或关键词条目")
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = newBookName,
+                onValueChange = { newBookName = it },
+                label = { Text("世界书名称") },
+                singleLine = true,
+                shape = TavernShape.CardSmall,
+                colors = tavernTextFieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            TavernDialogActions(
+                confirmLabel = "创建",
+                confirmEnabled = newBookName.isNotBlank(),
+                onDismiss = { showBookDialog = false },
+                onConfirm = {
                     showBookDialog = false
                     scope.launch {
                         runCatching {
-                            withContext(
-                                Dispatchers.IO,
-                            ) { store.save(WorldBook(UUID.randomUUID().toString(), newBookName.trim(), emptyList())) }
+                            withContext(Dispatchers.IO) {
+                                store.save(WorldBook(UUID.randomUUID().toString(), newBookName.trim(), emptyList()))
+                            }
                         }.onSuccess {
                             refresh(it.id)
                             status = "世界书已创建"
                         }
                             .onFailure { status = "创建失败：" + (it.message ?: it::class.java.simpleName) }
                     }
-                }) { Text("创建") }
-            },
-            dismissButton = { TextButton(onClick = { showBookDialog = false }) { Text("取消") } },
-        )
+                },
+            )
+        }
     }
 
     if (showEntryDialog && selected != null) {
-        AlertDialog(
-            onDismissRequest = { showEntryDialog = false },
-            title = { Text(if (editingEntryId == null) "新建条目" else "编辑条目") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+        TavernDialog(onDismissRequest = { showEntryDialog = false }) {
+            TavernDialogTitle(
+                title = if (editingEntryId == null) "新建条目" else "编辑条目",
+                subtitle = selected.name,
+            )
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = comment,
+                    onValueChange = { comment = it },
+                    label = { Text("条目名称") },
+                    singleLine = true,
+                    shape = TavernShape.CardSmall,
+                    colors = tavernTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = keys,
+                    onValueChange = { keys = it },
+                    label = { Text("关键词（逗号分隔，支持 /正则/）") },
+                    shape = TavernShape.CardSmall,
+                    colors = tavernTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = secondaryKeys,
+                    onValueChange = { secondaryKeys = it },
+                    label = { Text("二级关键词（逗号分隔）") },
+                    shape = TavernShape.CardSmall,
+                    colors = tavernTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                EntryCheckRow("要求匹配二级关键词", requireSecondaryMatch) { requireSecondaryMatch = it }
+                EntryCheckRow("递归扫描新内容", recursive) { recursive = it }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = orderText,
+                        onValueChange = { orderText = it.filter(Char::isDigit).take(6) },
+                        label = { Text("插入顺序") },
+                        singleLine = true,
+                        shape = TavernShape.CardSmall,
+                        colors = tavernTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = probabilityText,
+                        onValueChange = { probabilityText = it.filter(Char::isDigit).take(3) },
+                        label = { Text("概率 0-100%") },
+                        singleLine = true,
+                        shape = TavernShape.CardSmall,
+                        colors = tavernTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text("插入位置", color = TavernPalette.TextSecondary, fontSize = 12.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    OutlinedTextField(comment, { comment = it }, label = { Text("条目名称") })
-                    OutlinedTextField(keys, { keys = it }, label = { Text("关键词（逗号分隔）") })
-                    OutlinedTextField(secondaryKeys, { secondaryKeys = it }, label = { Text("二级关键词（逗号分隔）") })
-                    Row {
-                        Checkbox(requireSecondaryMatch, { requireSecondaryMatch = it })
-                        Text("要求匹配二级关键词", modifier = Modifier.padding(top = 12.dp))
-                    }
-                    Row {
-                        Checkbox(recursive, { recursive = it })
-                        Text("递归扫描新内容", modifier = Modifier.padding(top = 12.dp))
-                    }
-                    OutlinedTextField(orderText, { orderText = it.filter(Char::isDigit).take(6) }, label = { Text("插入顺序") })
-                    OutlinedTextField(insertPosition, {
-                        insertPosition = it
-                    }, label = { Text("插入位置（before_prompt / depth / after_prompt / an_before / an_after / em_before / em_after）") })
-                    OutlinedTextField(
-                        depthText,
-                        { depthText = it.filter(Char::isDigit).take(2) },
-                        label = { Text("深度（0-10；位置选 depth 时，0 表示深度 0）") },
-                    )
-                    OutlinedTextField(
-                        probabilityText,
-                        { probabilityText = it.filter(Char::isDigit).take(3) },
-                        label = { Text("触发概率（0-100%）") },
-                    )
-                    OutlinedTextField(depthRole, { depthRole = it }, label = { Text("深度角色（system / user / assistant）") })
-                    OutlinedTextField(groupName, { groupName = it }, label = { Text("互斥组名称（可选）") })
-                    OutlinedTextField(cooldownText, { cooldownText = it.filter(Char::isDigit).take(4) }, label = { Text("冷却轮数") })
-                    OutlinedTextField(delayText, { delayText = it.filter(Char::isDigit).take(4) }, label = { Text("延迟轮数") })
-                    Row {
-                        Checkbox(sticky, { sticky = it })
-                        Text("粘性触发", modifier = Modifier.padding(top = 12.dp))
-                    }
-                    OutlinedTextField(content, { content = it }, label = { Text("内容") }, minLines = 4)
-                    Row {
-                        Checkbox(constant, { constant = it })
-                        Text("常驻注入", modifier = Modifier.padding(top = 12.dp))
-                    }
-                    Row {
-                        Checkbox(disabled, { disabled = it })
-                        Text("停用条目", modifier = Modifier.padding(top = 12.dp))
+                    PLACEMENT_CHOICES.forEach { (value, label) ->
+                        TavernPill(
+                            label = label,
+                            filled = insertPosition == value,
+                            onClick = { insertPosition = value },
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
+                if (insertPosition == WorldBookPlacement.POSITION_DEPTH) {
+                    OutlinedTextField(
+                        value = depthText,
+                        onValueChange = { depthText = it.filter(Char::isDigit).take(2) },
+                        label = { Text("深度（0-10）") },
+                        singleLine = true,
+                        shape = TavernShape.CardSmall,
+                        colors = tavernTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("深度角色", color = TavernPalette.TextSecondary, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        DEPTH_ROLE_CHOICES.forEach { (value, label) ->
+                            TavernPill(
+                                label = label,
+                                filled = depthRole == value,
+                                onClick = { depthRole = value },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { groupName = it },
+                    label = { Text("互斥组名称（可选）") },
+                    singleLine = true,
+                    shape = TavernShape.CardSmall,
+                    colors = tavernTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = cooldownText,
+                        onValueChange = { cooldownText = it.filter(Char::isDigit).take(4) },
+                        label = { Text("冷却轮数") },
+                        singleLine = true,
+                        shape = TavernShape.CardSmall,
+                        colors = tavernTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = delayText,
+                        onValueChange = { delayText = it.filter(Char::isDigit).take(4) },
+                        label = { Text("延迟轮数") },
+                        singleLine = true,
+                        shape = TavernShape.CardSmall,
+                        colors = tavernTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                EntryCheckRow("粘性触发", sticky) { sticky = it }
+                EntryCheckRow("常驻注入", constant) { constant = it }
+                EntryCheckRow("停用条目", disabled) { disabled = it }
+                OutlinedTextField(
+                    value = content,
+                    onValueChange = { content = it },
+                    label = { Text("条目内容 *") },
+                    minLines = 4,
+                    shape = TavernShape.CardSmall,
+                    colors = tavernTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            TavernDialogActions(
+                confirmLabel = "保存",
+                confirmEnabled = content.isNotBlank(),
+                onDismiss = { showEntryDialog = false },
+                onConfirm = {
+                    val normalizedPosition = insertPosition.trim().lowercase(Locale.ROOT)
                     val entryPosition =
-                        insertPosition.takeIf {
-                            it in
-                                setOf(
-                                    WorldBookPlacement.POSITION_BEFORE_PROMPT,
-                                    WorldBookPlacement.POSITION_DEPTH,
-                                    WorldBookPlacement.POSITION_AFTER_PROMPT,
-                                    WorldBookPlacement.POSITION_AN_BEFORE,
-                                    WorldBookPlacement.POSITION_AN_AFTER,
-                                    WorldBookPlacement.POSITION_EM_BEFORE,
-                                    WorldBookPlacement.POSITION_EM_AFTER,
-                                )
-                        } ?: WorldBookPlacement.POSITION_BEFORE_PROMPT
+                        normalizedPosition.takeIf { pos -> PLACEMENT_CHOICES.any { it.first == pos } }
+                            ?: WorldBookPlacement.POSITION_BEFORE_PROMPT
                     val entryDepth =
                         if (entryPosition == WorldBookPlacement.POSITION_DEPTH) {
                             depthText.toIntOrNull()?.coerceIn(0, 10) ?: 0
+                        } else {
+                            0
+                        }
+                    val normalizedRole = depthRole.trim().lowercase(Locale.ROOT)
+                    val existingEntry = selected.entries.firstOrNull { it.id == editingEntryId }
+                    val stickyTurns =
+                        if (sticky) {
+                            existingEntry?.effectiveStickyTurns?.coerceAtLeast(1) ?: 1
                         } else {
                             0
                         }
@@ -389,36 +616,38 @@ fun WorldBookLibraryScreen(onBack: () -> Unit) {
                             id = editingEntryId ?: UUID.randomUUID().toString(),
                             bookId = selected.id,
                             comment = comment.trim(),
-                            keys = keys.split(',').map(String::trim).filter(String::isNotEmpty),
+                            keys = WorldBookParser.splitKeywordString(keys),
                             content = content,
                             requireSecondaryMatch = requireSecondaryMatch,
                             recursive = recursive,
                             constant = constant,
                             disable = disabled,
-                            secondaryKeys = secondaryKeys.split(',').map(String::trim).filter(String::isNotEmpty),
+                            secondaryKeys = WorldBookParser.splitKeywordString(secondaryKeys),
                             order = orderText.toIntOrNull()?.coerceIn(0, 999999) ?: 0,
                             insertPosition = entryPosition,
                             depth = entryDepth,
                             probability = (probabilityText.toIntOrNull() ?: 100).coerceIn(0, 100) / 100.0,
                             depthRole =
-                                depthRole.takeIf {
-                                    it in
-                                        setOf(
-                                            WorldBookPlacement.DEPTH_ROLE_SYSTEM,
-                                            WorldBookPlacement.DEPTH_ROLE_USER,
-                                            WorldBookPlacement.DEPTH_ROLE_ASSISTANT,
-                                        )
-                                } ?: WorldBookPlacement.DEPTH_ROLE_SYSTEM,
+                                normalizedRole.takeIf { r -> DEPTH_ROLE_CHOICES.any { it.first == r } }
+                                    ?: WorldBookPlacement.DEPTH_ROLE_SYSTEM,
                             groupName = groupName.trim(),
                             sticky = sticky,
+                            stickyTurns = stickyTurns,
                             cooldown = cooldownText.toIntOrNull()?.coerceIn(0, 9999) ?: 0,
                             delay = delayText.toIntOrNull()?.coerceIn(0, 9999) ?: 0,
+                            selectiveLogic = existingEntry?.selectiveLogic ?: SelectiveLogic.AND_ANY,
+                            preventRecursion = existingEntry?.preventRecursion ?: false,
+                            excludeRecursion = existingEntry?.excludeRecursion ?: false,
+                            delayUntilRecursion = existingEntry?.delayUntilRecursion ?: false,
+                            caseSensitive = existingEntry?.caseSensitive ?: false,
+                            matchWholeWords = existingEntry?.matchWholeWords ?: false,
                         )
                     showEntryDialog = false
                     scope.launch {
                         runCatching {
                             withContext(Dispatchers.IO) {
-                                store.save(selected.copy(entries = selected.entries.filterNot { it.id == entry.id } + entry))
+                                val latest = store.list().firstOrNull { it.id == selected.id } ?: selected
+                                store.save(latest.copy(entries = latest.entries.filterNot { it.id == entry.id } + entry))
                             }
                         }.onSuccess {
                             refresh(selected.id)
@@ -426,19 +655,22 @@ fun WorldBookLibraryScreen(onBack: () -> Unit) {
                         }
                             .onFailure { status = "保存失败：" + (it.message ?: it::class.java.simpleName) }
                     }
-                }) { Text("保存") }
-            },
-            dismissButton = { TextButton(onClick = { showEntryDialog = false }) { Text("取消") } },
-        )
+                },
+            )
+        }
     }
 
     deleteBook?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteBook = null },
-            title = { Text("删除世界书？") },
-            text = { Text("将从本机删除：" + target.name) },
-            confirmButton = {
-                TextButton(onClick = {
+        TavernDialog(onDismissRequest = { deleteBook = null }) {
+            TavernDialogTitle(
+                title = "删除世界书？",
+                subtitle = "将从本机删除“${target.name}”。",
+            )
+            TavernDialogActions(
+                confirmLabel = "删除",
+                dangerConfirm = true,
+                onDismiss = { deleteBook = null },
+                onConfirm = {
                     deleteBook = null
                     scope.launch {
                         runCatching { withContext(Dispatchers.IO) { store.delete(target.id) } }
@@ -452,9 +684,28 @@ fun WorldBookLibraryScreen(onBack: () -> Unit) {
                             }
                             .onFailure { status = "删除失败：" + (it.message ?: it::class.java.simpleName) }
                     }
-                }) { Text("删除") }
-            },
-            dismissButton = { TextButton(onClick = { deleteBook = null }) { Text("取消") } },
-        )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun EntryCheckRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable { onCheckedChange(!checked) }
+                .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        TavernCheck(checked = checked)
+        Text(text = label, color = TavernPalette.TextPrimary, fontSize = 13.sp)
     }
 }

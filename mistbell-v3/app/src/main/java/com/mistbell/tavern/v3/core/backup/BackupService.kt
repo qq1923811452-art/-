@@ -9,6 +9,7 @@ import com.mistbell.tavern.v3.core.storage.MemoryTextMemoryCache
 import com.mistbell.tavern.v3.core.storage.VectorSnapshotMemoryCache
 import com.mistbell.tavern.v3.feature.character.CharacterArtMemory
 import com.mistbell.tavern.v3.feature.character.CharacterLibraryRevision
+import com.mistbell.tavern.v3.feature.chat.ChatStagePortraitCache
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -104,6 +105,7 @@ class BackupService(
                 VectorSnapshotMemoryCache.clear()
                 MemoryTextMemoryCache.clear()
                 CharacterArtMemory.clear()
+                ChatStagePortraitCache.clear()
                 // Compose state must be observed on the main thread; restore runs on an IO worker.
                 Handler(Looper.getMainLooper()).post { CharacterLibraryRevision.bump() }
                 log("backup.restore", started, entryCount, archiveHash)

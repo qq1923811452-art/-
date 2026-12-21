@@ -9,29 +9,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mistbell.tavern.v3.R
 import com.mistbell.tavern.v3.core.diagnostics.DiagnosticLogStore
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingEngineProcessHolder
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2MemoryRuntime
@@ -49,7 +42,16 @@ import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2RuntimeAdapter
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingGemma2TextPolicy
 import com.mistbell.tavern.v3.feature.embedding.EmbeddingModalityConfig
 import com.mistbell.tavern.v3.ui.CharacterAvatar
+import com.mistbell.tavern.v3.ui.tavern.TavernDialog
+import com.mistbell.tavern.v3.ui.tavern.TavernDialogActions
+import com.mistbell.tavern.v3.ui.tavern.TavernDialogTitle
+import com.mistbell.tavern.v3.ui.tavern.TavernGlassCard
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
+import com.mistbell.tavern.v3.ui.tavern.TavernPill
+import com.mistbell.tavern.v3.ui.tavern.TavernShape
+import com.mistbell.tavern.v3.ui.tavern.TavernSubScreenScaffold
 import com.mistbell.tavern.v3.ui.tavern.rememberTavernListState
+import com.mistbell.tavern.v3.ui.tavern.tavernTextFieldColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,7 +62,6 @@ import java.util.Locale
 
 private const val MAX_CHARACTER_ART_BYTES = 8 * 1024 * 1024
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Suppress("LongMethod", "ThrowsCount", "CyclomaticComplexMethod", "FunctionNaming", "TooGenericExceptionCaught")
 @Composable
 fun CharacterCardLibraryScreen(onBack: () -> Unit) {
@@ -83,8 +84,9 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
     var creatorNotes by remember { mutableStateOf("") }
     var systemPrompt by remember { mutableStateOf("") }
     var postHistoryInstructions by remember { mutableStateOf("") }
-    var alternateGreetingsText by remember { mutableStateOf("") }
+    val alternateGreetings = remember { mutableStateListOf<String>() }
     var characterBookJson by remember { mutableStateOf("") }
+    var characterBookError by remember { mutableStateOf<String?>(null) }
     var tagsText by remember { mutableStateOf("") }
     var creator by remember { mutableStateOf("") }
     var visualSearchQuery by remember { mutableStateOf("") }
@@ -251,8 +253,10 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
         creatorNotes = card?.creatorNotes.orEmpty()
         systemPrompt = card?.systemPrompt.orEmpty()
         postHistoryInstructions = card?.postHistoryInstructions.orEmpty()
-        alternateGreetingsText = card?.alternateGreetings.orEmpty().joinToString("\n")
+        alternateGreetings.clear()
+        alternateGreetings.addAll(card?.alternateGreetings.orEmpty())
         characterBookJson = card?.characterBookJson.orEmpty()
+        characterBookError = null
         tagsText = card?.tags.orEmpty().joinToString(", ")
         creator = card?.creator.orEmpty()
         showEditor = true
@@ -288,21 +292,19 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                                 bytes.toString(Charsets.UTF_8)
                             }
                         val card = LegacyCharacterCardImporter.import(raw)
-                        val stored = withContext(Dispatchers.IO) { store.save(null, card) }
-                        if (!png) {
-                            stored.card
-                        } else {
-                            withContext(Dispatchers.IO) {
+                        withContext(Dispatchers.IO) {
+                            if (!png) {
+                                store.save(null, card).card
+                            } else {
                                 val avatar = artStore.save(CharacterArtKind.Avatar, card.name, bytes)
                                 val portrait = artStore.save(CharacterArtKind.Portrait, card.name, bytes)
-                                store
-                                    .save(
-                                        stored.id,
-                                        card.copy(
-                                            avatarFileName = avatar,
-                                            portraitFileName = portrait,
-                                        ),
-                                    ).card
+                                store.save(
+                                    null,
+                                    card.copy(
+                                        avatarFileName = avatar,
+                                        portraitFileName = portrait,
+                                    ),
+                                ).card
                             }
                         }
                     }.onSuccess {
@@ -401,239 +403,347 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
 
     LaunchedEffect(Unit) { refresh() }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(if (showEditor) "编辑角色卡" else "角色管理") },
-                navigationIcon = {
-                    TextButton(onClick = { if (showEditor) showEditor = false else onBack() }) { Text("返回") }
-                },
-            )
+    TavernSubScreenScaffold(
+        title = if (showEditor) "编辑角色卡" else "角色管理",
+        subtitle = if (showEditor) name.ifBlank { "新建角色" } else "共 ${cards.size} 张角色卡",
+        backgroundDrawable = R.drawable.bg_tavern,
+        onBack = { if (showEditor) showEditor = false else onBack() },
+        trailing = {
+            if (!showEditor) {
+                TavernPill(label = "+ 新建角色", filled = true, onClick = { beginEdit(null) })
+            }
         },
-    ) { padding ->
+    ) {
         if (showEditor) {
             LazyColumn(
                 state = rememberTavernListState("card_editor"),
-                modifier = Modifier.fillMaxSize().padding(padding).imePadding(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+                modifier = Modifier.fillMaxSize().imePadding(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 item {
-                    Text("基础信息", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     val editorCard = cards.firstOrNull { it.id == editingId }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CharacterAvatar(
-                            name = name.ifBlank { "?" },
-                            avatarFileName = editorCard?.card?.avatarFileName,
-                            size = 56.dp,
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            val expressionCount = editorCard?.card?.expressionPortraitFileNames?.size ?: 0
+                    TavernGlassCard(Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Text(
-                                text =
-                                    (if (editorCard?.card?.portraitFileName == null) "立绘未设置" else "立绘已设置") +
-                                        " · 表情差分 $expressionCount 张",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "基础信息与形象",
+                                color = TavernPalette.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                            val editorButtonPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                TextButton(
-                                    enabled = editorCard != null,
-                                    onClick = {
-                                        if (editorCard != null) {
-                                            artTarget = editorCard to CharacterArtKind.Avatar
-                                            artLauncher.launch(arrayOf("image/*"))
-                                        }
-                                    },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = editorButtonPadding,
-                                ) { Text("头像") }
-                                TextButton(
-                                    enabled = editorCard != null,
-                                    onClick = {
-                                        if (editorCard != null) {
-                                            artTarget = editorCard to CharacterArtKind.Portrait
-                                            artLauncher.launch(arrayOf("image/*"))
-                                        }
-                                    },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = editorButtonPadding,
-                                ) { Text("立绘") }
-                                TextButton(
-                                    enabled = editorCard != null,
-                                    onClick = {
-                                        if (editorCard != null) {
-                                            expressionTarget = editorCard
-                                            expressionLauncher.launch(arrayOf("image/*"))
-                                        }
-                                    },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = editorButtonPadding,
-                                ) { Text("添加差分") }
-                                if (editorCard != null && expressionCount > 0) {
-                                    TextButton(
-                                        onClick = {
-                                            scope.launch {
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        val previous = editorCard.card.expressionPortraitFileNames
-                                                        store.save(
-                                                            editorCard.id,
-                                                            editorCard.card.copy(expressionPortraitFileNames = emptyList()),
-                                                        )
-                                                        orphanedArtNames(store.list(), previous).forEach { artStore.delete(it) }
-                                                    }
-                                                }.onSuccess {
-                                                    refresh()
-                                                    CharacterLibraryRevision.bump()
-                                                    status = "已清空 ${editorCard.card.name} 的表情差分。"
+                                CharacterAvatar(
+                                    name = name.ifBlank { "?" },
+                                    avatarFileName = editorCard?.card?.avatarFileName,
+                                    size = 56.dp,
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    val expressionCount = editorCard?.card?.expressionPortraitFileNames?.size ?: 0
+                                    Text(
+                                        text =
+                                            (if (editorCard?.card?.portraitFileName == null) "立绘未设置" else "立绘已设置") +
+                                                " · 表情差分 $expressionCount 张",
+                                        color = TavernPalette.TextSecondary,
+                                        fontSize = 12.sp,
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    ) {
+                                        TavernPill(
+                                            label = "头像",
+                                            enabled = editorCard != null,
+                                            onClick = {
+                                                if (editorCard != null) {
+                                                    artTarget = editorCard to CharacterArtKind.Avatar
+                                                    artLauncher.launch(arrayOf("image/*"))
                                                 }
-                                            }
-                                        },
-                                        modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                        contentPadding = editorButtonPadding,
-                                    ) { Text("清差分") }
+                                            },
+                                        )
+                                        TavernPill(
+                                            label = "立绘",
+                                            enabled = editorCard != null,
+                                            onClick = {
+                                                if (editorCard != null) {
+                                                    artTarget = editorCard to CharacterArtKind.Portrait
+                                                    artLauncher.launch(arrayOf("image/*"))
+                                                }
+                                            },
+                                        )
+                                        TavernPill(
+                                            label = "添加差分",
+                                            enabled = editorCard != null,
+                                            onClick = {
+                                                if (editorCard != null) {
+                                                    expressionTarget = editorCard
+                                                    expressionLauncher.launch(arrayOf("image/*"))
+                                                }
+                                            },
+                                        )
+                                        if (editorCard != null && expressionCount > 0) {
+                                            TavernPill(
+                                                label = "清差分",
+                                                danger = true,
+                                                onClick = {
+                                                    scope.launch {
+                                                        runCatching {
+                                                            withContext(Dispatchers.IO) {
+                                                                val previous = editorCard.card.expressionPortraitFileNames
+                                                                store.save(
+                                                                    editorCard.id,
+                                                                    editorCard.card.copy(expressionPortraitFileNames = emptyList()),
+                                                                )
+                                                                orphanedArtNames(store.list(), previous).forEach { artStore.delete(it) }
+                                                            }
+                                                        }.onSuccess {
+                                                            refresh()
+                                                            CharacterLibraryRevision.bump()
+                                                            status = "已清空 ${editorCard.card.name} 的表情差分。"
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                    if (editorCard == null) {
+                                        Text(
+                                            text = "先保存一次，再设置头像与立绘",
+                                            color = TavernPalette.TextTertiary,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
                                 }
                             }
-                            if (editorCard == null) {
+                            OutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = { Text("角色名称 *") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = description,
+                                onValueChange = { description = it },
+                                label = { Text("描述") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = personality,
+                                onValueChange = { personality = it },
+                                label = { Text("性格") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = scenario,
+                                onValueChange = { scenario = it },
+                                label = { Text("场景") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = firstMessage,
+                                onValueChange = { firstMessage = it },
+                                label = { Text("开场白") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = exampleDialogue,
+                                onValueChange = { exampleDialogue = it },
+                                label = { Text("示例对话") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = creatorNotes,
+                                onValueChange = { creatorNotes = it },
+                                label = { Text("创作者备注") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 2,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = systemPrompt,
+                                onValueChange = { systemPrompt = it },
+                                label = { Text("系统提示词") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = postHistoryInstructions,
+                                onValueChange = { postHistoryInstructions = it },
+                                label = { Text("历史后置指令") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = "先保存一次，再设置头像与立绘",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = "备用开场白（${alternateGreetings.size} 条，支持多行段落）",
+                                    color = TavernPalette.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
                                 )
+                                TavernPill(label = "+ 添加一条", onClick = { alternateGreetings.add("") })
                             }
+                            alternateGreetings.forEachIndexed { idx, greetingValue ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = greetingValue,
+                                        onValueChange = { alternateGreetings[idx] = it },
+                                        label = { Text("备用开场白 #${idx + 1}") },
+                                        modifier = Modifier.weight(1f),
+                                        minLines = 2,
+                                        shape = TavernShape.CardSmall,
+                                        colors = tavernTextFieldColors(),
+                                    )
+                                    TavernPill(
+                                        label = "删",
+                                        danger = true,
+                                        onClick = { alternateGreetings.removeAt(idx) },
+                                        modifier = Modifier.padding(top = 8.dp),
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = characterBookJson,
+                                onValueChange = {
+                                    characterBookJson = it
+                                    characterBookError = null
+                                },
+                                label = { Text("角色内嵌世界书 JSON（可选）") },
+                                isError = characterBookError != null,
+                                supportingText = characterBookError?.let { err -> { Text(err) } },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = tagsText,
+                                onValueChange = { tagsText = it },
+                                label = { Text("标签（逗号分隔）") },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            OutlinedTextField(
+                                value = creator,
+                                onValueChange = { creator = it },
+                                label = { Text("创作者") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            TavernPill(
+                                label = "保存角色卡",
+                                filled = true,
+                                enabled = name.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    val trimmedBook = characterBookJson.trim().takeIf(String::isNotEmpty)
+                                    if (trimmedBook != null &&
+                                        runCatching { org.json.JSONObject(trimmedBook.removePrefix("\uFEFF")) }.isFailure
+                                    ) {
+                                        characterBookError = "JSON 格式无效，请检查引号、逗号或括号后再保存。"
+                                        status = "保存失败：内嵌世界书 JSON 格式无效。"
+                                        return@TavernPill
+                                    }
+                                    scope.launch {
+                                        runCatching {
+                                            val existingCard = cards.firstOrNull { it.id == editingId }?.card
+                                            val card =
+                                                CharacterCard(
+                                                    name = name.trim(),
+                                                    description = description,
+                                                    personality = personality,
+                                                    scenario = scenario,
+                                                    firstMessage = firstMessage,
+                                                    exampleDialogue = exampleDialogue,
+                                                    creatorNotes = creatorNotes,
+                                                    systemPrompt = systemPrompt,
+                                                    postHistoryInstructions = postHistoryInstructions,
+                                                    alternateGreetings =
+                                                        alternateGreetings.map { it.trim() }.filter(String::isNotEmpty),
+                                                    tags = tagsText.split(',').map { it.trim() }.filter(String::isNotEmpty),
+                                                    creator = creator,
+                                                    characterBookJson = trimmedBook,
+                                                    avatarFileName = existingCard?.avatarFileName,
+                                                    portraitFileName = existingCard?.portraitFileName,
+                                                    redlines = existingCard?.redlines.orEmpty(),
+                                                    expressionPortraitFileNames = existingCard?.expressionPortraitFileNames.orEmpty(),
+                                                    extensionsJson = existingCard?.extensionsJson,
+                                                    characterVersion = existingCard?.characterVersion.orEmpty(),
+                                                    nickname = existingCard?.nickname.orEmpty(),
+                                                    groupOnlyGreetings = existingCard?.groupOnlyGreetings.orEmpty(),
+                                                )
+                                            require(card.name.isNotBlank()) { "角色名称不能为空。" }
+                                            withContext(Dispatchers.IO) { store.save(editingId, card) }
+                                            card
+                                        }.onSuccess {
+                                            showEditor = false
+                                            refresh()
+                                            CharacterLibraryRevision.bump()
+                                            status = "已保存角色：${it.name}"
+                                        }.onFailure {
+                                            status = "保存失败：${it.message ?: it::class.java.simpleName}"
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
-                    OutlinedTextField(
-                        name,
-                        { name = it },
-                        label = { Text("角色名称 *") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                    )
-                    OutlinedTextField(
-                        description,
-                        { description = it },
-                        label = { Text("描述") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                    OutlinedTextField(
-                        personality,
-                        { personality = it },
-                        label = { Text("性格") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                    OutlinedTextField(scenario, { scenario = it }, label = { Text("场景") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
-                    OutlinedTextField(
-                        firstMessage,
-                        { firstMessage = it },
-                        label = { Text("开场白") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                    OutlinedTextField(
-                        exampleDialogue,
-                        { exampleDialogue = it },
-                        label = { Text("示例对话") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                    OutlinedTextField(
-                        creatorNotes,
-                        { creatorNotes = it },
-                        label = { Text("创作者备注") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                    )
-                    OutlinedTextField(
-                        systemPrompt,
-                        { systemPrompt = it },
-                        label = { Text("系统提示词") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                    OutlinedTextField(postHistoryInstructions, {
-                        postHistoryInstructions = it
-                    }, label = { Text("历史后置指令") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
-                    OutlinedTextField(alternateGreetingsText, {
-                        alternateGreetingsText = it
-                    }, label = { Text("备用开场白（每行一条）") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
-                    OutlinedTextField(characterBookJson, {
-                        characterBookJson = it
-                    }, label = { Text("角色内嵌世界书 JSON（可选）") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
-                    OutlinedTextField(tagsText, { tagsText = it }, label = { Text("标签（逗号分隔）") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(
-                        creator,
-                        { creator = it },
-                        label = { Text("创作者") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                runCatching {
-                                    val existingCard = cards.firstOrNull { it.id == editingId }?.card
-                                    val card =
-                                        CharacterCard(
-                                            name = name.trim(),
-                                            description = description,
-                                            personality = personality,
-                                            scenario = scenario,
-                                            firstMessage = firstMessage,
-                                            exampleDialogue = exampleDialogue,
-                                            creatorNotes = creatorNotes,
-                                            systemPrompt = systemPrompt,
-                                            postHistoryInstructions = postHistoryInstructions,
-                                            alternateGreetings =
-                                                alternateGreetingsText.lines().map { it.trim() }.filter(
-                                                    String::isNotEmpty,
-                                                ),
-                                            tags = tagsText.split(',').map { it.trim() }.filter(String::isNotEmpty),
-                                            creator = creator,
-                                            characterBookJson = characterBookJson.trim().takeIf(String::isNotEmpty),
-                                            avatarFileName = existingCard?.avatarFileName,
-                                            portraitFileName = existingCard?.portraitFileName,
-                                            redlines = existingCard?.redlines.orEmpty(),
-                                            expressionPortraitFileNames = existingCard?.expressionPortraitFileNames.orEmpty(),
-                                        )
-                                    require(card.name.isNotBlank()) { "角色名称不能为空。" }
-                                    withContext(Dispatchers.IO) { store.save(editingId, card) }
-                                    card
-                                }.onSuccess {
-                                    showEditor = false
-                                    refresh()
-                                    CharacterLibraryRevision.bump()
-                                    status = "已保存角色：${it.name}"
-                                }.onFailure {
-                                    status = "保存失败：${it.message ?: it::class.java.simpleName}"
-                                }
-                            }
-                        },
-                        enabled = name.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("保存角色卡") }
                 }
             }
         } else {
             LazyColumn(
                 state = rememberTavernListState("character_library"),
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item {
-                    Text(status, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = status,
+                        color = TavernPalette.TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    )
                     Spacer(Modifier.height(8.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -650,34 +760,49 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                                 visualSearchJob = null
                                 visualSearchBusy = false
                             },
-                            label = { Text("以文搜图 / 搜角色（如：白发红瞳持剑）") },
+                            label = { Text("以文搜图 / 搜角色") },
                             modifier = Modifier.weight(1f),
                             singleLine = true,
+                            shape = TavernShape.CardSmall,
+                            colors = tavernTextFieldColors(),
                         )
-                        Button(
-                            onClick = ::runVisualSearch,
+                        TavernPill(
+                            label = if (visualSearchBusy) "搜图中…" else "视觉搜图",
+                            filled = true,
                             enabled = !visualSearchBusy && visualSearchQuery.isNotBlank() && cards.isNotEmpty(),
-                        ) {
-                            Text(if (visualSearchBusy) "搜图中…" else "视觉搜图")
-                        }
+                            onClick = ::runVisualSearch,
+                        )
                     }
                     if (visualSearchResults != null) {
-                        TextButton(onClick = {
-                            visualSearchSeq.incrementAndGet()
-                            visualSearchJob?.cancel()
-                            visualSearchJob = null
-                            visualSearchBusy = false
-                            visualSearchQuery = ""
-                            visualSearchResults = null
-                            status = "已清除视觉搜索筛选。"
-                        }) { Text("清除搜图筛选") }
+                        TavernPill(
+                            label = "清除搜图筛选",
+                            onClick = {
+                                visualSearchSeq.incrementAndGet()
+                                visualSearchJob?.cancel()
+                                visualSearchJob = null
+                                visualSearchBusy = false
+                                visualSearchQuery = ""
+                                visualSearchResults = null
+                                status = "已清除视觉搜索筛选。"
+                            },
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(onClick = { beginEdit(null) }, modifier = Modifier.weight(1f)) { Text("新建角色") }
-                        Button(onClick = {
-                            importLauncher.launch(arrayOf("application/json", "text/json", "image/png", "*/*"))
-                        }, modifier = Modifier.weight(1f)) { Text("导入 JSON / PNG") }
+                        TavernPill(
+                            label = "+ 新建角色",
+                            filled = true,
+                            onClick = { beginEdit(null) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TavernPill(
+                            label = "导入 JSON / PNG",
+                            onClick = {
+                                importLauncher.launch(arrayOf("application/json", "text/json", "image/png", "*/*"))
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
                 val cardsById = cards.associateBy(StoredCharacterCard::id)
@@ -697,18 +822,23 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                     }
                 if (displayedCards.isEmpty()) {
                     item {
-                        Card(modifier = Modifier.fillMaxWidth()) {
+                        TavernGlassCard(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(16.dp)) {
                                 Text(
-                                    if (cards.isEmpty()) "还没有角色卡" else "没有匹配的角色卡",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    text = if (cards.isEmpty()) "还没有角色卡" else "没有匹配的角色卡",
+                                    color = TavernPalette.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    if (cards.isEmpty()) {
-                                        "可以新建角色，或导入已有的 SillyTavern JSON 角色卡。"
-                                    } else {
-                                        "可尝试更换描述词，或点击“清除搜图筛选”。"
-                                    },
+                                    text =
+                                        if (cards.isEmpty()) {
+                                            "可以新建角色，或导入已有的 SillyTavern JSON / PNG 角色卡。"
+                                        } else {
+                                            "可尝试更换描述词，或点击“清除搜图筛选”。"
+                                        },
+                                    color = TavernPalette.TextSecondary,
+                                    fontSize = 13.sp,
                                     modifier = Modifier.padding(top = 6.dp),
                                 )
                             }
@@ -716,8 +846,8 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                     }
                 }
                 items(displayedCards, key = StoredCharacterCard::id) { item ->
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TavernGlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -728,7 +858,12 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                                     size = 52.dp,
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(item.card.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = item.card.name,
+                                        color = TavernPalette.TextPrimary,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                     val visualMatch = matchByCardId[item.id]
                                     val exprCount = item.card.expressionPortraitFileNames.size
                                     val subtitle =
@@ -745,62 +880,65 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                                         }
                                     Text(
                                         text = subtitle,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = TavernPalette.TextTertiary,
+                                        fontSize = 11.sp,
                                     )
                                 }
                             }
-                            if (item.card.description.isNotBlank()) Text(item.card.description, maxLines = 3)
-                            if (item.card.tags.isNotEmpty()) {
-                                Text(item.card.tags.joinToString(" · "), style = MaterialTheme.typography.labelMedium)
+                            if (item.card.description.isNotBlank()) {
+                                Text(
+                                    text = item.card.description,
+                                    color = TavernPalette.TextSecondary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
+                                    maxLines = 3,
+                                )
                             }
-                            val compactButtonPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            if (item.card.tags.isNotEmpty()) {
+                                Text(
+                                    text = item.card.tags.joinToString(" · "),
+                                    color = TavernPalette.PurpleSoft,
+                                    fontSize = 11.sp,
+                                )
+                            }
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             ) {
-                                TextButton(
+                                TavernPill(
+                                    label = "头像",
                                     onClick = {
                                         artTarget = item to CharacterArtKind.Avatar
                                         artLauncher.launch(arrayOf("image/*"))
                                     },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = compactButtonPadding,
-                                ) { Text("头像") }
-                                TextButton(
+                                )
+                                TavernPill(
+                                    label = "立绘",
                                     onClick = {
                                         artTarget = item to CharacterArtKind.Portrait
                                         artLauncher.launch(arrayOf("image/*"))
                                     },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = compactButtonPadding,
-                                ) { Text("立绘") }
-                                TextButton(
+                                )
+                                TavernPill(
+                                    label = "差分",
                                     onClick = {
                                         expressionTarget = item
                                         expressionLauncher.launch(arrayOf("image/*"))
                                     },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = compactButtonPadding,
-                                ) { Text("差分") }
-                                TextButton(
-                                    onClick = { beginEdit(item) },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = compactButtonPadding,
-                                ) { Text("编辑") }
-                                TextButton(
+                                )
+                                TavernPill(label = "编辑", filled = true, onClick = { beginEdit(item) })
+                                TavernPill(
+                                    label = "导出",
                                     onClick = {
                                         exportTarget = item
                                         exportLauncher.launch("${item.card.name}.json")
                                     },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = compactButtonPadding,
-                                ) { Text("导出") }
-                                TextButton(
+                                )
+                                TavernPill(
+                                    label = "删除",
+                                    danger = true,
                                     onClick = { deleteTarget = item },
-                                    modifier = Modifier.defaultMinSize(minWidth = 1.dp),
-                                    contentPadding = compactButtonPadding,
-                                ) { Text("删除") }
+                                )
                             }
                         }
                     }
@@ -810,12 +948,16 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
     }
 
     deleteTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("删除角色卡？") },
-            text = { Text("将从本机角色库删除“${target.card.name}”。此操作不会删除已导出的文件。") },
-            confirmButton = {
-                TextButton(onClick = {
+        TavernDialog(onDismissRequest = { deleteTarget = null }) {
+            TavernDialogTitle(
+                title = "删除角色卡？",
+                subtitle = "将从本机角色库删除“${target.card.name}”。此操作不会删除已导出的文件。",
+            )
+            TavernDialogActions(
+                confirmLabel = "删除",
+                dangerConfirm = true,
+                onDismiss = { deleteTarget = null },
+                onConfirm = {
                     deleteTarget = null
                     scope.launch {
                         runCatching {
@@ -834,10 +976,9 @@ fun CharacterCardLibraryScreen(onBack: () -> Unit) {
                         }
                             .onFailure { status = "删除失败：${it.message ?: it::class.java.simpleName}" }
                     }
-                }) { Text("删除") }
-            },
-            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
-        )
+                },
+            )
+        }
     }
 }
 

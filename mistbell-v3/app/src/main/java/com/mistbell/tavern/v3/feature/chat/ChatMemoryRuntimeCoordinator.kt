@@ -72,6 +72,8 @@ internal class ChatMemoryRuntimeCoordinator(
         character: CharacterCard? = null,
         worldbookEntries: List<WorldBookEntry> = emptyList(),
         worldbookBudget: Int = 0,
+        worldbookEntriesPreFiltered: Boolean = false,
+        userDisplayName: String = "你",
         attachments: List<ChatMediaAttachment> = emptyList(),
         attachmentCaption: String? = null,
         ingestAttachments: Boolean = true,
@@ -464,6 +466,8 @@ internal class ChatMemoryRuntimeCoordinator(
                             character = character,
                             worldbookEntries = worldbookEntries,
                             worldbookBudget = worldbookBudget,
+                            worldbookEntriesPreFiltered = worldbookEntriesPreFiltered,
+                            userDisplayName = userDisplayName,
                             worldbookCacheNamespace = worldbookCacheNamespace,
                             worldbookDiskCacheDir = worldbookDiskCacheDir,
                             turnRoute = turnRoute,
@@ -644,7 +648,7 @@ internal class ChatMemoryRuntimeCoordinator(
             .map { it.content }
     }
 
-    @Suppress("LongMethod", "LongParameterList")
+    @Suppress("CyclomaticComplexMethod", "LongMethod", "LongParameterList")
     private suspend fun augmentRequestMessages(
         adapter: EmbeddingGemma2RuntimeAdapter,
         messages: List<PromptMessage>,
@@ -652,6 +656,8 @@ internal class ChatMemoryRuntimeCoordinator(
         character: CharacterCard?,
         worldbookEntries: List<WorldBookEntry>,
         worldbookBudget: Int,
+        worldbookEntriesPreFiltered: Boolean = false,
+        userDisplayName: String = "你",
         worldbookCacheNamespace: String,
         worldbookDiskCacheDir: File,
         turnRoute: TurnRouteDecision? = null,
@@ -659,9 +665,10 @@ internal class ChatMemoryRuntimeCoordinator(
         val text = userText?.trim().orEmpty()
         val lastUserIndex = messages.indexOfLast { it.role == PromptRole.USER }
         if (text.isEmpty() || lastUserIndex < 0) return messages
+        val charName = character?.name
         val sections = mutableListOf<String>()
         if (character != null) {
-            val previousReply = messages.lastOrNull { it.role == PromptRole.ASSISTANT }?.content
+            val previousReply = messages.lastOrNull { !it.synthetic && it.role == PromptRole.ASSISTANT }?.content
             CharacterRedlineOocGuard.evaluate(
                 card = character,
                 latestUserMessage = text,
@@ -669,7 +676,9 @@ internal class ChatMemoryRuntimeCoordinator(
                 embed = { texts, task, titles ->
                     adapter.embedByTask(texts, task, titles).vectors
                 },
-            )?.let(sections::add)
+            )?.let { rawReminder ->
+                sections += MacroEngine.resolve(rawReminder, charName, userDisplayName)
+            }
         }
         if (worldbookEntries.isNotEmpty() && worldbookBudget > 0 && turnRoute?.suppressMemoryRetrieval != true) {
             val queryVector =
@@ -678,10 +687,14 @@ internal class ChatMemoryRuntimeCoordinator(
                     .vectors
                     .firstOrNull()
             if (queryVector != null) {
-                val activatedContents = messages.map { it.content }
                 val candidates =
-                    worldbookEntries.filter { entry ->
-                        entry.content.isNotBlank() && activatedContents.none { it.contains(entry.content) }
+                    if (worldbookEntriesPreFiltered) {
+                        worldbookEntries.filter { it.content.isNotBlank() }
+                    } else {
+                        val activatedContents = messages.map { it.content }
+                        worldbookEntries.filter { entry ->
+                            entry.content.isNotBlank() && activatedContents.none { it.contains(entry.content) }
+                        }
                     }
                 val selected =
                     WorldbookSemanticSoftGate.selectWithTitles(
@@ -700,7 +713,11 @@ internal class ChatMemoryRuntimeCoordinator(
                         },
                     )
                 if (selected.isNotEmpty()) {
-                    sections += "[补充世界书设定]\n" + selected.joinToString("\n") { it.content }
+                    sections +=
+                        "[补充世界书设定]\n" +
+                        selected.joinToString("\n") { entry ->
+                            MacroEngine.resolve(entry.content, charName, userDisplayName)
+                        }
                 }
             }
         }
@@ -708,9 +725,19 @@ internal class ChatMemoryRuntimeCoordinator(
         return if (sections.isEmpty()) {
             messages
         } else {
+            val postHistoryMarker = "\n\n${PromptAssembler.POST_HISTORY_HEADER}\n"
             messages.mapIndexed { index, message ->
                 if (index == lastUserIndex) {
-                    message.copy(content = message.content.trimEnd() + "\n\n" + suffix)
+                    val markerIndex = message.content.indexOf(postHistoryMarker)
+                    val updated =
+                        if (markerIndex >= 0) {
+                            message.content.substring(0, markerIndex).trimEnd() +
+                                "\n\n" + suffix +
+                                message.content.substring(markerIndex)
+                        } else {
+                            message.content.trimEnd() + "\n\n" + suffix
+                        }
+                    message.copy(content = updated)
                 } else {
                     message
                 }

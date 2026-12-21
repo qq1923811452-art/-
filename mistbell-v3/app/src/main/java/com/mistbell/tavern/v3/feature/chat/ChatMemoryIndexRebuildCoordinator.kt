@@ -18,6 +18,7 @@ import com.mistbell.tavern.v3.core.storage.VectorSnapshotLoadResult
 import com.mistbell.tavern.v3.feature.memory.MemoryExtractionQueueWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -49,6 +50,27 @@ internal class ChatMemoryIndexRebuildCoordinator(
     ) {
         if (records.isEmpty()) {
             diagnosticStore.info("memory.index.rebuild_not_needed", "reason=empty_source; scope=${memoryScopeId.take(8)}")
+            if (!isInFlight()) {
+                setInFlight(true)
+                coroutineScope.launch(Dispatchers.IO) {
+                    try {
+                        val dirtyAtBefore = readVectorDirtyAtMillis()
+                        val vectorFile = resolveVectorFile()
+                        val deltaFile = vectorFile?.let(IncrementalVectorIndexPolicy::deltaFileFor)
+                        runCatching {
+                            memoryTextStore.commitIndexIfCurrent(emptyList()) {
+                                vectorSnapshotStore.delete()
+                                deltaFile?.delete()
+                            }
+                            clearVectorDirtyIfUnchanged(dirtyAtBefore)
+                        }
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.Main) {
+                            setInFlight(false)
+                        }
+                    }
+                }
+            }
             return
         }
         if (isInFlight()) {
@@ -62,93 +84,98 @@ internal class ChatMemoryIndexRebuildCoordinator(
             "reason=$reason; records=${records.size}; scope=$scopePrefix",
         )
         coroutineScope.launch(Dispatchers.IO) {
-            val dirtyAtBefore = readVectorDirtyAtMillis()
-            val loaded = vectorSnapshotStore.load(runtime.modelId, runtime.dimensions)
-            val previous = (loaded as? VectorSnapshotLoadResult.Loaded)?.snapshot
-            val rebuilder =
-                MemoryIndexRebuilder(
-                    runtime = runtime,
-                    // Source text is already durable; validate it and save vectors under one lock.
-                    saveSourceTexts = { },
-                    saveSnapshot = { snapshot ->
-                        memoryTextStore.commitIndexIfCurrent(records) { vectorSnapshotStore.save(snapshot) }
-                    },
-                    onProgress = { progress ->
-                        diagnosticStore.info(
-                            "memory.index.rebuild_work",
-                            "reused=${progress.reusedRecords}; embedded=${progress.embeddedRecords}; " +
-                                "embeddingRequests=${progress.embeddingRequests}; scope=$scopePrefix",
-                        )
-                    },
-                )
-
-            val vectorFile = resolveVectorFile()
-            val deltaFile = vectorFile?.let(IncrementalVectorIndexPolicy::deltaFileFor)
-            val result =
-                if (vectorFile != null && deltaFile != null) {
-                    val existingDelta =
-                        if (previous != null) {
-                            IncrementalVectorIndexPolicy.loadMatchingDelta(vectorFile, deltaFile)
-                        } else {
-                            null
-                        }
-                    val baseSha256 =
-                        if (previous != null) {
-                            IncrementalVectorIndexPolicy.readSnapshotChecksum(vectorFile)
-                        } else {
-                            null
-                        }
-                    rebuilder.rebuildIncremental(
-                        records = records,
-                        base = previous,
-                        existingDelta = existingDelta,
-                        saveDelta = { delta ->
-                            memoryTextStore.commitIndexIfCurrent(records) {
-                                IncrementalVectorIndexPolicy.writeDeltaAtomically(delta, deltaFile)
-                            }
+            try {
+                val dirtyAtBefore = readVectorDirtyAtMillis()
+                val loaded = vectorSnapshotStore.load(runtime.modelId, runtime.dimensions)
+                val previous = (loaded as? VectorSnapshotLoadResult.Loaded)?.snapshot
+                val rebuilder =
+                    MemoryIndexRebuilder(
+                        runtime = runtime,
+                        // Source text is already durable; validate it and save vectors under one lock.
+                        saveSourceTexts = { },
+                        saveSnapshot = { snapshot ->
+                            memoryTextStore.commitIndexIfCurrent(records) { vectorSnapshotStore.save(snapshot) }
                         },
-                        clearDelta = { runCatching { deltaFile.delete() } },
-                        baseSnapshotSha256 = baseSha256,
+                        onProgress = { progress ->
+                            diagnosticStore.info(
+                                "memory.index.rebuild_work",
+                                "reused=${progress.reusedRecords}; embedded=${progress.embeddedRecords}; " +
+                                    "embeddingRequests=${progress.embeddingRequests}; scope=$scopePrefix",
+                            )
+                        },
                     )
-                } else {
-                    rebuilder.rebuild(records, previous)
-                }
 
-            val hasDelta = deltaFile?.isFile == true
-            if (result is MemoryIndexRebuildResult.Success) {
-                clearVectorDirtyIfUnchanged(dirtyAtBefore)
-            }
-            withContext(Dispatchers.Main) {
-                setInFlight(false)
-                when (result) {
-                    is MemoryIndexRebuildResult.Success -> {
-                        diagnosticStore.info(
-                            "memory.index.background_rebuild_succeeded",
-                            "records=${result.indexedRecords}; dimensions=${result.dimensions}; " +
-                                "hasDelta=$hasDelta; scope=$scopePrefix",
+                val vectorFile = resolveVectorFile()
+                val deltaFile = vectorFile?.let(IncrementalVectorIndexPolicy::deltaFileFor)
+                val result =
+                    if (vectorFile != null && deltaFile != null) {
+                        val existingDelta =
+                            if (previous != null) {
+                                IncrementalVectorIndexPolicy.loadMatchingDelta(vectorFile, deltaFile)
+                            } else {
+                                null
+                            }
+                        val baseSha256 =
+                            if (previous != null) {
+                                IncrementalVectorIndexPolicy.readSnapshotChecksum(vectorFile)
+                            } else {
+                                null
+                            }
+                        rebuilder.rebuildIncremental(
+                            records = records,
+                            base = previous,
+                            existingDelta = existingDelta,
+                            saveDelta = { delta ->
+                                memoryTextStore.commitIndexIfCurrent(records) {
+                                    IncrementalVectorIndexPolicy.writeDeltaAtomically(delta, deltaFile)
+                                }
+                            },
+                            clearDelta = { runCatching { deltaFile.delete() } },
+                            baseSnapshotSha256 = baseSha256,
                         )
-                        if (!isBusy()) {
-                            setStatus(
-                                if (hasDelta) {
-                                    "后台记忆索引增量刷新完成：${result.indexedRecords} 条。"
-                                } else {
-                                    "后台记忆索引重建完成：${result.indexedRecords} 条。"
-                                },
+                    } else {
+                        rebuilder.rebuild(records, previous)
+                    }
+
+                val hasDelta = deltaFile?.isFile == true
+                if (result is MemoryIndexRebuildResult.Success) {
+                    clearVectorDirtyIfUnchanged(dirtyAtBefore)
+                }
+                withContext(Dispatchers.Main) {
+                    when (result) {
+                        is MemoryIndexRebuildResult.Success -> {
+                            diagnosticStore.info(
+                                "memory.index.background_rebuild_succeeded",
+                                "records=${result.indexedRecords}; dimensions=${result.dimensions}; " +
+                                    "hasDelta=$hasDelta; scope=$scopePrefix",
                             )
+                            if (!isBusy()) {
+                                setStatus(
+                                    if (hasDelta) {
+                                        "后台记忆索引增量刷新完成：${result.indexedRecords} 条。"
+                                    } else {
+                                        "后台记忆索引重建完成：${result.indexedRecords} 条。"
+                                    },
+                                )
+                            }
+                        }
+                        is MemoryIndexRebuildResult.Failed -> {
+                            diagnosticStore.warn(
+                                "memory.index.background_rebuild_failed",
+                                "stage=${result.stage}; reason=${result.reason}; scope=$scopePrefix",
+                            )
+                            if (!isBusy()) {
+                                setStatus(
+                                    "本地记忆索引重建失败（${result.stage}）；" +
+                                        "本轮不会注入记忆，聊天仍可继续。",
+                                )
+                            }
                         }
                     }
-                    is MemoryIndexRebuildResult.Failed -> {
-                        diagnosticStore.warn(
-                            "memory.index.background_rebuild_failed",
-                            "stage=${result.stage}; reason=${result.reason}; scope=$scopePrefix",
-                        )
-                        if (!isBusy()) {
-                            setStatus(
-                                "本地记忆索引重建失败（${result.stage}）；" +
-                                    "本轮不会注入记忆，聊天仍可继续。",
-                            )
-                        }
-                    }
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    setInFlight(false)
                 }
             }
         }

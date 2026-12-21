@@ -88,4 +88,42 @@ class CharacterCardJsonCodecTest {
             !card.stableDefinition().contains("Stay in character"),
         )
     }
+
+    @Test fun roundTripsExtensionsDepthPromptAndFailsFastOnInvalidCharacterBook() {
+        val v2 =
+            "\uFEFF" +
+                """
+                {
+                  "spec": "chara_card_v2",
+                  "spec_version": "2.0",
+                  "data": {
+                    "name": "Reimu",
+                    "character_version": "1.2",
+                    "nickname": "红白",
+                    "extensions": {
+                      "depth_prompt": {"prompt": "Stay serene.", "depth": 3, "role": "system"}
+                    }
+                  }
+                }
+                """.trimIndent()
+        val parsed = CharacterCardJsonCodec.parse(v2)
+        assertNotNull(parsed)
+        assertEquals("1.2", parsed!!.characterVersion)
+        assertEquals("红白", parsed.nickname)
+        val dp = parsed.depthPromptEntry("card-1")
+        assertNotNull(dp)
+        assertEquals(3, dp!!.depth)
+        assertEquals("Stay serene.", dp.content)
+
+        val reparsed = CharacterCardJsonCodec.parse(CharacterCardJsonCodec.export(parsed))
+        assertEquals("Stay serene.", reparsed!!.depthPromptEntry("card-1")!!.content)
+
+        var threw = false
+        try {
+            CharacterCardJsonCodec.export(CharacterCard(name = "Bad", characterBookJson = "{not valid"))
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
 }

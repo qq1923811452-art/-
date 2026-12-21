@@ -47,4 +47,12 @@ class MacroEngineTest {
         assertEquals("{{roll::d1001}}", MacroEngine.resolve("{{roll::d1001}}", null))
         assertEquals("{{roll::not-a-die}}", MacroEngine.resolve("{{roll::not-a-die}}", null))
     }
+
+    @Test
+    fun supportsBotAliasSingleColonRandomAndRollVariants() {
+        assertEquals("Reimu bows", MacroEngine.resolve("<bot> bows", "Reimu"))
+        assertTrue(MacroEngine.resolve("{{random:red,blue,green}}", null, random = Random(3)) in setOf("red", "blue", "green"))
+        assertTrue(MacroEngine.resolve("{{roll:1d20}}", null, random = Random(2)).toInt() in 1..20)
+        assertTrue(MacroEngine.resolve("{{roll 2d6}}", null, random = Random(2)).toInt() in 2..12)
+    }
 }

@@ -31,9 +31,15 @@ internal object ChatCompletionParser {
 
     fun reasoningText(root: JSONObject): String? {
         val first = root.optJSONArray("choices")?.optJSONObject(0)
+        val message = first?.optJSONObject("message")
+        val delta = first?.optJSONObject("delta")
         val value =
-            first?.optJSONObject("message")?.opt("reasoning_content")
-                ?: first?.optJSONObject("delta")?.opt("reasoning_content")
+            message?.opt("reasoning_content")
+                ?: message?.opt("reasoning")
+                ?: message?.opt("thinking")
+                ?: delta?.opt("reasoning_content")
+                ?: delta?.opt("reasoning")
+                ?: delta?.opt("thinking")
         return textOf(value)
     }
 

@@ -76,8 +76,9 @@ internal data class EraDrawerMember(
     val isCompanion: Boolean,
 )
 
-private enum class DrawerTab(val label: String) {
+internal enum class EraDrawerTab(val label: String) {
     AI_GROUP("💬 群聊"),
+    KOJO_STORY("📖 口上剧情"),
     ENGINE_LOG("📜 引擎台词"),
     PROMPT_PREVIEW("👁 提示词"),
 }
@@ -107,20 +108,24 @@ internal fun EraChatDrawer(
     onClose: () -> Unit,
     onRequestPromptPreview: () -> Unit = {},
     onCycleReplyLength: () -> Unit = {},
+    initialTab: EraDrawerTab = EraDrawerTab.AI_GROUP,
+    gameDir: String? = null,
+    currentTargetName: String? = null,
+    kojoStoryLines: List<TurnDisplayLine> = spokenEngineLines,
 ) {
-    var activeTab by remember { mutableStateOf(DrawerTab.AI_GROUP) }
+    var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
     val lastMsgContentLen = uiState.messages.lastOrNull()?.content?.length ?: 0
     LaunchedEffect(activeTab) {
-        if (activeTab == DrawerTab.PROMPT_PREVIEW) {
+        if (activeTab == EraDrawerTab.PROMPT_PREVIEW) {
             onRequestPromptPreview()
         }
     }
 
     LaunchedEffect(uiState.messages.size, lastMsgContentLen, activeTab) {
-        if (activeTab == DrawerTab.AI_GROUP && uiState.messages.isNotEmpty()) {
+        if (activeTab == EraDrawerTab.AI_GROUP && uiState.messages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.messages.lastIndex)
         }
     }
@@ -181,7 +186,7 @@ internal fun EraChatDrawer(
                     onClose = onClose,
                 )
 
-                if (activeTab == DrawerTab.AI_GROUP && members.isNotEmpty()) {
+                if (activeTab == EraDrawerTab.AI_GROUP && members.isNotEmpty()) {
                     DrawerMemberStrip(
                         members = members,
                         selectedId = uiState.selectedSpeakerId,
@@ -196,7 +201,7 @@ internal fun EraChatDrawer(
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (activeTab) {
-                        DrawerTab.AI_GROUP -> {
+                        EraDrawerTab.AI_GROUP -> {
                             if (uiState.messages.isEmpty()) {
                                 Box(
                                     modifier = Modifier.fillMaxSize(),
@@ -224,7 +229,15 @@ internal fun EraChatDrawer(
                                 }
                             }
                         }
-                        DrawerTab.ENGINE_LOG -> {
+                        EraDrawerTab.KOJO_STORY -> {
+                            EraKojoStoryPanel(
+                                gameDir = gameDir,
+                                members = members,
+                                currentTargetName = currentTargetName,
+                                kojoStoryLines = kojoStoryLines,
+                            )
+                        }
+                        EraDrawerTab.ENGINE_LOG -> {
                             if (spokenEngineLines.isEmpty()) {
                                 Box(
                                     modifier = Modifier.fillMaxSize(),
@@ -266,7 +279,7 @@ internal fun EraChatDrawer(
                                 }
                             }
                         }
-                        DrawerTab.PROMPT_PREVIEW -> {
+                        EraDrawerTab.PROMPT_PREVIEW -> {
                             val clipContext = LocalContext.current
                             var copiedTip by remember { mutableStateOf(false) }
                             val previewText =
@@ -332,7 +345,7 @@ internal fun EraChatDrawer(
                     }
                 }
 
-                if (activeTab == DrawerTab.AI_GROUP) {
+                if (activeTab == EraDrawerTab.AI_GROUP) {
                     DrawerComposerRow(
                         draft = draft,
                         busy = uiState.busy,
@@ -355,7 +368,7 @@ internal fun EraChatDrawer(
 
 @Composable
 private fun DrawerHeaderBar(
-    activeTab: DrawerTab,
+    activeTab: EraDrawerTab,
     messageCount: Int,
     aiActionsEnabled: Boolean,
     autoReactEnabled: Boolean,
@@ -366,7 +379,7 @@ private fun DrawerHeaderBar(
     allowsAiActions: Boolean,
     branchLabel: String,
     statusHint: String,
-    onTabChange: (DrawerTab) -> Unit,
+    onTabChange: (EraDrawerTab) -> Unit,
     onToggleAiActions: () -> Unit,
     onToggleAutoReact: () -> Unit,
     onToggleKojo: () -> Unit,
@@ -380,11 +393,14 @@ private fun DrawerHeaderBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                DrawerTab.entries.forEach { tab ->
+            Row(
+                modifier = Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                EraDrawerTab.entries.forEach { tab ->
                     val selected = activeTab == tab
                     val title =
-                        if (tab == DrawerTab.AI_GROUP && messageCount > 0) {
+                        if (tab == EraDrawerTab.AI_GROUP && messageCount > 0) {
                             "${tab.label}($messageCount)"
                         } else {
                             tab.label

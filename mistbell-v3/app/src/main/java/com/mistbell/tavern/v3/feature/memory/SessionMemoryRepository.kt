@@ -151,6 +151,7 @@ class SessionMemoryRepository(
                         conversationId = cleanScope,
                         factIds = setOf(cleanFactId),
                         retractedAtEpochMillis = clockMillis().coerceAtLeast(0L),
+                        closedByTurnId = MANUAL_DELETE_TURN_ID,
                     )
                 }
                 val removed = targetFact ?: return@update existingOverrides
@@ -248,7 +249,11 @@ class SessionMemoryRepository(
                         existingFacts.filter {
                             it.conversationId == cleanScope && it.sourceTurnId in cleanTurnIds
                         }
-                    if (removed.isEmpty()) return@update existingFacts
+                    val hasClosedByRollback =
+                        existingFacts.any {
+                            it.conversationId == cleanScope && !it.isCurrent && it.closedByTurnId in cleanTurnIds
+                        }
+                    if (removed.isEmpty() && !hasClosedByRollback) return@update existingFacts
                     removedFactIds = removed.mapTo(HashSet(), TemporalMemoryFact::id)
                     removedFactCount = removed.size
                     val currentBeforeIds =
@@ -405,5 +410,10 @@ class SessionMemoryRepository(
                 SessionMemorySaveResult.Invalid("单个字段最多 ${MemoryOverride.MAX_FIELD_CHARS} 字符。")
             else -> null
         }
+    }
+
+    companion object {
+        /** Sentinel closedByTurnId ensuring user-deleted single-valued facts are never resurrected by turn rollback. */
+        internal const val MANUAL_DELETE_TURN_ID = "manual:delete"
     }
 }

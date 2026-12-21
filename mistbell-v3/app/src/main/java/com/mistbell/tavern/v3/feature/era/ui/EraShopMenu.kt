@@ -114,6 +114,8 @@ internal object EraShopFilterMemory {
 private const val BATCH_TURN_TIMEOUT_MS = 5_000L
 private const val BATCH_ONE_SHOT_BASE = 1_000_000
 private const val BATCH_ONE_SHOT_STRIDE = 1_000
+private const val BATCH_ONE_SHOT_EXT_BASE = 10_000_000
+private const val BATCH_ONE_SHOT_EXT_STRIDE = 10_000
 private const val TOAST_AUTO_DISMISS_MS = 2_400L
 
 private val BATCH_FAIL_KEYWORDS =
@@ -144,13 +146,20 @@ internal suspend fun executeEraShopBatchPurchase(
     val cleanValue = buttonValue.trim()
     val numericBtnId = cleanValue.toIntOrNull()
 
-    // 1. 优先尝试 1 帧一次性批量提交（兼容 GGZ_SHOP.ERB 高位批量编码）
-    if (targetCount > 1 && numericBtnId != null && numericBtnId in 1..999) {
-        val batchCode = (BATCH_ONE_SHOT_BASE + targetCount * BATCH_ONE_SHOT_STRIDE + numericBtnId).toString()
+    // 1. 优先尝试 1 帧一次性批量提交：
+    //    - 1..999：兼容 GGZ_SHOP.ERB 高位批量编码 `1000000 + qty * 1000 + btnId`
+    //    - 1000..9999：兼容隙间商店等扩展按钮编码 `10000000 + qty * 10000 + btnId`
+    if (targetCount > 1 && numericBtnId != null && numericBtnId in 1..9999) {
+        val batchCode =
+            if (numericBtnId <= 999) {
+                (BATCH_ONE_SHOT_BASE + targetCount * BATCH_ONE_SHOT_STRIDE + numericBtnId).toString()
+            } else {
+                (BATCH_ONE_SHOT_EXT_BASE + targetCount * BATCH_ONE_SHOT_EXT_STRIDE + numericBtnId).toString()
+            }
         EraShopFilterMemory.batchStatus =
             EraShopBatchStatus(
                 inProgress = true,
-                message = "兑换【$displayName】×$targetCount…",
+                message = "采购【$displayName】×$targetCount…",
             )
         val before = session.state.value
         val prevRev = before.revision
@@ -167,7 +176,7 @@ internal suspend fun executeEraShopBatchPurchase(
                         .map { extractLineRawText(it) }
                         .lastOrNull { line ->
                             val trimmed = line.trimStart()
-                            trimmed.startsWith("▸") || trimmed.startsWith("⚠")
+                            trimmed.startsWith("▸") || trimmed.startsWith("⚠") || trimmed.startsWith("★")
                         }
                 if (resultLine != null) {
                     val isFail = BATCH_FAIL_KEYWORDS.any { kw -> resultLine.contains(kw) }
@@ -176,9 +185,9 @@ internal suspend fun executeEraShopBatchPurchase(
                             inProgress = false,
                             message =
                                 if (isFail) {
-                                    resultLine.trimStart('▸', '⚠', ' ').take(44)
+                                    resultLine.trimStart('▸', '⚠', '★', ' ').take(44)
                                 } else {
-                                    "已兑换【$displayName】×$targetCount"
+                                    "已购入【$displayName】×$targetCount"
                                 },
                             isError = isFail,
                         )
@@ -301,9 +310,12 @@ private val SHOP_EXCLUDE_KEYWORDS =
 
 private val SHOP_CATEGORY_EXACT =
     setOf(
-        "全部", "所有", "武器", "服装", "衣服", "防具", "护甲", "徽章", "圣痕",
+        "全部", "全部显示", "所有", "武器", "服装", "衣服", "防具", "护甲", "徽章", "圣痕",
         "使魔", "伙伴", "养成", "材料", "道具", "消耗品", "杂货", "补给", "礼装",
         "装备", "星灵", "特殊", "常驻", "限定", "秘宝", "其他",
+        "调教道具", "調教道具", "生活工具", "技能古籍", "丹药甜点", "丹药补给",
+        "名酒秘宝", "日常杂货", "日用品", "食材", "酒", "素质", "素質", "魔法",
+        "素质秘宝", "魔法秘典", "筹码兑换",
     )
 
 private val RAW_GEAR_ID_REGEX = Regex("""\b([a-z]{2,8}_[a-z0-9_]{2,})\b""", RegexOption.IGNORE_CASE)
@@ -323,7 +335,7 @@ private val HOLDING_COUNT_REGEX = Regex("""(?:现有|持有|库存)\s*[:：]?\s*
 
 private val BALANCE_PAIR_REGEX =
     Regex(
-        """(水晶|共鸣之尘|法则碎片|星灵结晶|星石|钻石|金币|金钱|资金|信用点|点数|积分|余额)\s*[:：]?\s*(\d[\d,]*)""",
+        """(所持金|筹码|水晶|共鸣之尘|法则碎片|星灵结晶|星石|钻石|金币|金钱|资金|信用点|点数|积分|余额)\s*[:：]?\s*(\d[\d,]*)""",
     )
 
 private val OWNED_OR_DONE_KEYWORDS = listOf("已拥有", "已持有", "已兑换", "已购", "售罄", "SOLD")
@@ -349,7 +361,7 @@ private val RARITY_SORT_ORDER =
     listOf("7★", "6★", "UR", "SSR", "5★", "SR", "4★", "R", "3★")
 
 private val UNIT_PRICE_PARSE_REGEX =
-    Regex("""(\d[\d,]*)\s*(共鸣之尘|法则碎片|星灵结晶|水晶|星石|钻石|金币|信用点|点数|积分|碎片|尘|币)""")
+    Regex("""(\d[\d,]*)\s*(共鸣之尘|法则碎片|星灵结晶|水晶|星石|钻石|金币|信用点|点数|积分|碎片|尘|筹码|CM|金|币)""")
 
 private data class ShopUnitPrice(
     val amount: Long,
@@ -562,16 +574,16 @@ private fun isUtilityShopAction(clean: String): Boolean =
 
 private fun isShopCategoryTabLabel(clean: String): Boolean {
     val core =
-        clean.removePrefix("★")
-            .removePrefix("✦")
-            .removePrefix("▸")
-            .removePrefix("▶")
+        clean.trimStart('★', '✦', '▸', '▶', '◆', '◇', ' ')
             .substringBefore("(")
             .substringBefore("（")
+            .trimEnd('★', '✦', '▸', '▶', ' ')
             .trim()
     if (core.isEmpty() || core.length > 8) return false
     if (core in SHOP_CATEGORY_EXACT) return true
-    return core.endsWith("区") || core.endsWith("类") || core.endsWith("商店") || core.endsWith("专区")
+    return core.endsWith("区") || core.endsWith("类") || core.endsWith("商店") || core.endsWith("专区") ||
+        core.endsWith("道具") || core.endsWith("工具") || core.endsWith("古籍") ||
+        core.endsWith("杂货") || core.endsWith("秘宝") || core.endsWith("补给")
 }
 
 private fun extractPriceTag(text: String): String? {
@@ -757,7 +769,9 @@ private fun resolveBalanceForCurrency(
             label == currency ||
                 (currency == "共鸣之尘" && label.contains("尘")) ||
                 (currency == "法则碎片" && label.contains("碎片")) ||
-                (currency == "水晶" && label.contains("水晶"))
+                (currency == "水晶" && label.contains("水晶")) ||
+                ((currency == "金" || currency == "金币") && (label.contains("所持金") || label.contains("金"))) ||
+                ((currency == "CM" || currency == "筹码") && label.contains("筹码"))
         } ?: return null
     return hit.second.replace(",", "").toLongOrNull()
 }
@@ -858,7 +872,7 @@ private fun detectShopTitle(
         }
 }
 
-private val BALANCE_LINE_HINTS = listOf("资产", "水晶", "共鸣之尘", "法则碎片")
+private val BALANCE_LINE_HINTS = listOf("资产", "水晶", "共鸣之尘", "法则碎片", "所持金", "筹码", "金币")
 
 private fun detectShopBalances(lines: List<String>): List<Pair<String, String>> {
     val found = LinkedHashMap<String, String>()

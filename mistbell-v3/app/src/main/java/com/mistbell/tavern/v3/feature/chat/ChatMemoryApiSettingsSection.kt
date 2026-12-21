@@ -9,22 +9,21 @@
 package com.mistbell.tavern.v3.feature.chat
 
 import android.content.SharedPreferences
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,8 +32,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mistbell.tavern.v3.core.diagnostics.DiagnosticLogStore
 import com.mistbell.tavern.v3.core.model.ProviderKind
 import com.mistbell.tavern.v3.core.model.ProviderProfile
@@ -44,6 +47,13 @@ import com.mistbell.tavern.v3.feature.memory.MemoryCredentialResolver
 import com.mistbell.tavern.v3.feature.memory.MemoryExtractionClient
 import com.mistbell.tavern.v3.feature.memory.MemoryExtractionConnectionProbe
 import com.mistbell.tavern.v3.feature.memory.MemoryModelCatalogClient
+import com.mistbell.tavern.v3.ui.tavern.TavernDialog
+import com.mistbell.tavern.v3.ui.tavern.TavernDialogTitle
+import com.mistbell.tavern.v3.ui.tavern.TavernGlassCard
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
+import com.mistbell.tavern.v3.ui.tavern.TavernPill
+import com.mistbell.tavern.v3.ui.tavern.TavernShape
+import com.mistbell.tavern.v3.ui.tavern.tavernTextFieldColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -80,26 +90,46 @@ internal fun ChatMemoryApiSettingsSection(
     var fetchingModels by remember { mutableStateOf(false) }
     var availableModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var showModelPicker by remember { mutableStateOf(false) }
-    Card(modifier = Modifier.fillMaxWidth()) {
+    var modelSearch by remember { mutableStateOf("") }
+    TavernGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("独立记忆整理 API（可选）", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "独立记忆整理 API（也可在「API 配置」一键绑定方案）",
+                color = TavernPalette.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("启用记忆整理", style = MaterialTheme.typography.bodyLarge)
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        "关闭后不再自动抽取事实，已有记忆仍会参与检索。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = "启用记忆整理",
+                        color = TavernPalette.TextPrimary,
+                        fontSize = 14.sp,
+                    )
+                    Text(
+                        text = "关闭后不再自动抽取事实，已有记忆仍会参与检索。",
+                        color = TavernPalette.TextTertiary,
+                        fontSize = 12.sp,
                     )
                 }
-                Switch(checked = extractionEnabled, onCheckedChange = onExtractionEnabledChange)
+                Switch(
+                    checked = extractionEnabled,
+                    onCheckedChange = onExtractionEnabledChange,
+                    colors =
+                        SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = TavernPalette.Purple,
+                            uncheckedThumbColor = TavernPalette.TextSecondary,
+                            uncheckedTrackColor = TavernPalette.GlassHover,
+                        ),
+                )
             }
             OutlinedTextField(
                 value = baseUrl,
@@ -110,6 +140,8 @@ internal fun ChatMemoryApiSettingsSection(
                 label = { Text("记忆整理 API Base URL") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                shape = TavernShape.CardSmall,
+                colors = tavernTextFieldColors(),
             )
             OutlinedTextField(
                 value = modelId,
@@ -120,6 +152,8 @@ internal fun ChatMemoryApiSettingsSection(
                 label = { Text("记忆整理模型 ID（留空则关闭）") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                shape = TavernShape.CardSmall,
+                colors = tavernTextFieldColors(),
             )
             OutlinedTextField(
                 value = apiKey,
@@ -127,39 +161,53 @@ internal fun ChatMemoryApiSettingsSection(
                 label = { Text("独立记忆 API Key") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                shape = TavernShape.CardSmall,
+                colors = tavernTextFieldColors(),
                 visualTransformation = PasswordVisualTransformation(),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = {
-                    val result = credentialCoordinator.save(apiKey)
-                    onStatusChange(result.statusMessage)
-                    if (result.success) {
-                        onApiKeyChange("")
-                        onSavedCredentialChange(true)
-                    }
-                }) {
-                    Text("安全保存密钥")
-                }
-                Button(
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TavernPill(
+                    label = "安全保存密钥",
+                    filled = true,
+                    onClick = {
+                        val result = credentialCoordinator.save(apiKey)
+                        onStatusChange(result.statusMessage)
+                        if (result.success) {
+                            onApiKeyChange("")
+                            onSavedCredentialChange(true)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TavernPill(
+                    label = "删除已保存密钥",
+                    danger = true,
+                    enabled = hasSavedCredential,
                     onClick = {
                         val result = credentialCoordinator.deleteSaved()
                         onStatusChange(result.statusMessage)
                         if (result.success) onSavedCredentialChange(false)
                     },
-                    enabled = hasSavedCredential,
-                ) {
-                    Text("删除已保存密钥")
-                }
+                    modifier = Modifier.weight(1f),
+                )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TavernPill(
+                    label = if (testingConnection) "测试中…" else "测试连接",
+                    enabled = !testingConnection && !fetchingModels,
                     onClick = {
-                        if (testingConnection) return@Button
+                        if (testingConnection) return@TavernPill
                         val endpoint = baseUrl.trim()
                         val model = modelId.trim()
                         if (endpoint.isBlank() || model.isBlank()) {
                             onStatusChange("测试连接前请先填写 Base URL 和记忆整理模型 ID。")
-                            return@Button
+                            return@TavernPill
                         }
                         val savedHandle = settings.getString("memory_api_credential_handle", null)
                         val probeHandle =
@@ -225,18 +273,17 @@ internal fun ChatMemoryApiSettingsSection(
                             onStatusChange(result.detail)
                         }
                     },
-                    enabled = !testingConnection && !fetchingModels,
                     modifier = Modifier.weight(1f),
-                ) {
-                    Text(if (testingConnection) "测试中…" else "测试连接")
-                }
-                Button(
+                )
+                TavernPill(
+                    label = if (fetchingModels) "获取中…" else "获取模型",
+                    enabled = !fetchingModels && !testingConnection,
                     onClick = {
-                        if (fetchingModels) return@Button
+                        if (fetchingModels) return@TavernPill
                         val endpoint = baseUrl.trim()
                         if (endpoint.isBlank()) {
                             onStatusChange("获取模型前请先填写 Base URL。")
-                            return@Button
+                            return@TavernPill
                         }
                         fetchingModels = true
                         onStatusChange("正在获取记忆整理模型列表……")
@@ -275,54 +322,79 @@ internal fun ChatMemoryApiSettingsSection(
                                 }
                             if (models.isNotEmpty()) {
                                 availableModels = models
+                                modelSearch = ""
                                 showModelPicker = true
                                 onStatusChange("获取到 ${models.size} 个模型，请在列表中选择。")
                             }
                         }
                     },
-                    enabled = !fetchingModels && !testingConnection,
                     modifier = Modifier.weight(1f),
-                ) {
-                    Text(if (fetchingModels) "获取中…" else "获取模型")
-                }
+                )
             }
             Text(
-                "与聊天 API 分开配置。Base URL 和模型 ID 保存在本机；密钥不会写入 SharedPreferences 或诊断日志。每累计 3 轮已完成对话后异步整理，失败不会撤销聊天回复。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text =
+                    "与聊天 API 分开配置。Base URL 和模型 ID 保存在本机；密钥不会写入 SharedPreferences 或诊断日志。" +
+                        "每累计 3 轮已完成对话后异步整理，失败不会撤销聊天回复。",
+                color = TavernPalette.TextTertiary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
             )
             Text(
-                if (hasSavedCredential) "已保存加密密钥；不会显示或回填明文。" else "尚未保存记忆 API 密钥。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = if (hasSavedCredential) "已保存加密密钥；不会显示或回填明文。" else "尚未保存记忆 API 密钥。",
+                color = if (hasSavedCredential) TavernPalette.Success else TavernPalette.TextTertiary,
+                fontSize = 12.sp,
             )
         }
     }
     if (showModelPicker) {
-        AlertDialog(
-            onDismissRequest = { showModelPicker = false },
-            title = { Text("选择记忆整理模型") },
-            text = {
-                LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                    items(availableModels, key = { it }) { model ->
-                        TextButton(
-                            onClick = {
-                                settings.edit().putString("memory_model_id", model).apply()
-                                onModelIdChange(model)
-                                showModelPicker = false
-                                onStatusChange("已选择记忆整理模型：$model")
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(model)
-                        }
-                    }
+        val filtered =
+            remember(availableModels, modelSearch) {
+                val q = modelSearch.trim()
+                if (q.isEmpty()) availableModels else availableModels.filter { it.contains(q, ignoreCase = true) }
+            }
+        TavernDialog(onDismissRequest = { showModelPicker = false }) {
+            TavernDialogTitle(
+                title = "选择记忆整理模型",
+                subtitle = "共 ${filtered.size} / ${availableModels.size} 个可用模型",
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = modelSearch,
+                onValueChange = { modelSearch = it },
+                placeholder = { Text("搜索模型 ID…") },
+                singleLine = true,
+                shape = TavernShape.CardSmall,
+                colors = tavernTextFieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                items(filtered, key = { it }) { model ->
+                    Text(
+                        text = model,
+                        color = if (model == modelId) TavernPalette.PurpleSoft else TavernPalette.TextPrimary,
+                        fontSize = 13.sp,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(TavernShape.CardSmall)
+                                .clickable {
+                                    settings.edit().putString("memory_model_id", model).apply()
+                                    onModelIdChange(model)
+                                    showModelPicker = false
+                                    onStatusChange("已选择记忆整理模型：$model")
+                                }
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                    )
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showModelPicker = false }) { Text("取消") }
-            },
-        )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TavernPill(label = "取消", onClick = { showModelPicker = false })
+            }
+        }
     }
 }
 

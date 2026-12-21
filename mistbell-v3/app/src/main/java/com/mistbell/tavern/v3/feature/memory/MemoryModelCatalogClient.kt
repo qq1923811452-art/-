@@ -1,6 +1,7 @@
 package com.mistbell.tavern.v3.feature.memory
 
 import com.mistbell.tavern.v3.core.network.EndpointPolicy
+import com.mistbell.tavern.v3.core.settings.ApiProfileRepository
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -37,19 +38,24 @@ class MemoryModelCatalogClient(
     suspend fun fetch(
         baseUrl: String,
         apiKey: String?,
+        customHeaders: Map<String, String> = emptyMap(),
         onDiagnostic: (String, String) -> Unit = { _, _ -> },
     ): List<String> =
         suspendCancellableCoroutine { continuation ->
             val validation = EndpointPolicy.validateBaseUrl(baseUrl)
             require(validation.isAllowed) { validation.reason ?: "Base URL is invalid." }
-            val normalized = requireNotNull(validation.normalizedBaseUrl)
+            val normalized = EndpointPolicy.stripEndpointSuffix(requireNotNull(validation.normalizedBaseUrl))
             val uri = URI(normalized)
             val requestBuilder =
                 Request.Builder()
                     .url("$normalized/models")
+                    .header("Accept", "application/json")
                     .get()
             apiKey?.trim()?.takeIf(String::isNotEmpty)?.let {
                 requestBuilder.header("Authorization", "Bearer $it")
+            }
+            ApiProfileRepository.sanitizeHeaders(customHeaders).forEach { (k, v) ->
+                requestBuilder.header(k, v)
             }
             val call = client.newCall(requestBuilder.build())
             continuation.invokeOnCancellation { call.cancel() }
@@ -104,7 +110,7 @@ class MemoryModelCatalogClient(
     }
 
     private fun parseModels(text: String): List<String> {
-        val json = JSONObject(text)
+        val json = JSONObject(text.removePrefix("\uFEFF"))
         val array =
             json.optJSONArray("data") ?: json.optJSONArray("models")
                 ?: error("响应缺少 data 或 models 数组。")
@@ -112,8 +118,13 @@ class MemoryModelCatalogClient(
         val models =
             buildList {
                 for (index in 0 until array.length()) {
-                    val id = array.optJSONObject(index)?.optString("id")?.trim().orEmpty()
-                    if (id.isNotEmpty() && id.length <= MAX_MODEL_ID_CHARS && seen.add(id)) add(id)
+                    val item = array.optJSONObject(index) ?: continue
+                    val rawId =
+                        item.optString("id", "").trim()
+                            .ifEmpty { item.optString("name", "").trim().removePrefix("models/") }
+                    if (rawId.isNotEmpty() && rawId.length <= MAX_MODEL_ID_CHARS && seen.add(rawId)) {
+                        add(rawId)
+                    }
                 }
             }
         require(models.isNotEmpty()) { "接口没有返回可用模型。" }
@@ -123,8 +134,8 @@ class MemoryModelCatalogClient(
     companion object {
         private const val MODEL_LIST_TIMEOUT_SECONDS = 20L
         private const val READ_CHUNK_BYTES = 8_192L
-        private const val MAX_RESPONSE_BYTES = 256 * 1024
+        private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
         private const val MAX_MODEL_ID_CHARS = 200
-        private const val MAX_MODELS = 200
+        private const val MAX_MODELS = 1_000
     }
 }

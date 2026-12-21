@@ -75,15 +75,19 @@ internal val INLINE_BRACKET_NUM = Regex("""^\s*[\[［]\s*(-?\d+)\s*[\]］]""")
 @Composable
 internal fun EraIsolatedDialogueBox(
     spokenLines: List<TurnDisplayLine>,
+    kojoStoryLines: List<TurnDisplayLine>,
     bridgeMessages: List<EraDialogueMessage>,
     latestBridgeMsg: EraDialogueMessage?,
+    preferEngineStory: Boolean,
     onQuickCommand: (TurnButtonItem) -> Unit,
+    onOpenKojo: () -> Unit,
     onOpenHistory: () -> Unit,
 ) {
     val lineShadow =
         remember {
             Shadow(color = Color(0xDD0B0618), offset = Offset(0f, 1.3f), blurRadius = 3.5f)
         }
+    val storySource = if (kojoStoryLines.isNotEmpty()) kojoStoryLines else spokenLines
     Row(
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -121,28 +125,30 @@ internal fun EraIsolatedDialogueBox(
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = "✦ 对话",
+                        text = if (preferEngineStory && storySource.isNotEmpty()) "✦ 口上剧情" else "✦ 对话",
                         color = StigmaPalette.StigmaGoldBright,
                         fontFamily = FontFamily.Serif,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.5.sp,
                     )
-                    latestBridgeMsg?.metaTag?.let { meta ->
-                        Text(
-                            text = meta,
-                            color = StigmaPalette.StarlightHighlight,
-                            fontSize = 9.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    if (!preferEngineStory) {
+                        latestBridgeMsg?.metaTag?.let { meta ->
+                            Text(
+                                text = meta,
+                                color = StigmaPalette.StarlightHighlight,
+                                fontSize = 9.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    latestBridgeMsg?.quickCommand?.let { cmd ->
+                    latestBridgeMsg?.quickCommand?.takeIf { !preferEngineStory }?.let { cmd ->
                         val cmdInteraction = remember { MutableInteractionSource() }
                         Box(
                             modifier =
@@ -166,6 +172,23 @@ internal fun EraIsolatedDialogueBox(
                             )
                         }
                     }
+                    Box(
+                        modifier =
+                            Modifier
+                                .clip(StigmaShape.Pill)
+                                .background(StigmaPalette.StigmaGoldSoft)
+                                .border(0.6.dp, StigmaPalette.StigmaGoldBorder, StigmaShape.Pill)
+                                .clickable(onClick = onOpenKojo)
+                                .padding(horizontal = 7.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "📖 口上",
+                            color = StigmaPalette.StigmaGoldBright,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                     Text(
                         text = "历史 ▸",
                         color = StigmaPalette.StarlightHighlight.copy(alpha = 0.9f),
@@ -180,45 +203,73 @@ internal fun EraIsolatedDialogueBox(
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 verticalArrangement = Arrangement.Bottom,
             ) {
-                val recentBridge = bridgeMessages.takeLast(2)
-                val engineTake = (3 - recentBridge.size).coerceAtLeast(1)
-                spokenLines.takeLast(engineTake).forEach { line ->
-                    val txt =
-                        line.entries.joinToString("") { e ->
-                            e.segments.joinToString("") { it.text }
-                        }.trim()
-                    Text(
-                        text = txt,
-                        style =
-                            TextStyle(
-                                color = StigmaPalette.TextPrimary,
-                                fontSize = ERA_TEXT_SIZE,
-                                lineHeight = ERA_LINE_HEIGHT,
-                                shadow = lineShadow,
-                            ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                recentBridge.forEach { msg ->
-                    val prefix = if (!msg.speaker.isNullOrBlank()) "${msg.speaker}：" else ""
-                    Text(
-                        text = "$prefix${msg.text}",
-                        style =
-                            TextStyle(
-                                color =
-                                    if (msg.speaker == "你") {
-                                        StigmaPalette.CyanGlow
-                                    } else {
-                                        StigmaPalette.StigmaGoldBright
-                                    },
-                                fontSize = ERA_TEXT_SIZE,
-                                lineHeight = ERA_LINE_HEIGHT,
-                                shadow = lineShadow,
-                            ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (preferEngineStory && storySource.isNotEmpty()) {
+                    storySource.takeLast(3).forEach { line ->
+                        val txt =
+                            line.entries.joinToString("") { e ->
+                                e.segments.joinToString("") { it.text }
+                            }.trim()
+                        val isSpeech =
+                            txt.contains("「") || txt.contains("『") || txt.contains("“")
+                        Text(
+                            text = txt,
+                            style =
+                                TextStyle(
+                                    color =
+                                        if (isSpeech) {
+                                            StigmaPalette.StigmaGoldBright
+                                        } else {
+                                            StigmaPalette.TextPrimary
+                                        },
+                                    fontSize = ERA_TEXT_SIZE,
+                                    lineHeight = ERA_LINE_HEIGHT,
+                                    shadow = lineShadow,
+                                ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    val recentBridge = bridgeMessages.takeLast(2)
+                    val engineTake = (3 - recentBridge.size).coerceAtLeast(1)
+                    storySource.takeLast(engineTake).forEach { line ->
+                        val txt =
+                            line.entries.joinToString("") { e ->
+                                e.segments.joinToString("") { it.text }
+                            }.trim()
+                        Text(
+                            text = txt,
+                            style =
+                                TextStyle(
+                                    color = StigmaPalette.TextPrimary,
+                                    fontSize = ERA_TEXT_SIZE,
+                                    lineHeight = ERA_LINE_HEIGHT,
+                                    shadow = lineShadow,
+                                ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    recentBridge.forEach { msg ->
+                        val prefix = if (!msg.speaker.isNullOrBlank()) "${msg.speaker}：" else ""
+                        Text(
+                            text = "$prefix${msg.text}",
+                            style =
+                                TextStyle(
+                                    color =
+                                        if (msg.speaker == "你") {
+                                            StigmaPalette.CyanGlow
+                                        } else {
+                                            StigmaPalette.StigmaGoldBright
+                                        },
+                                    fontSize = ERA_TEXT_SIZE,
+                                    lineHeight = ERA_LINE_HEIGHT,
+                                    shadow = lineShadow,
+                                ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

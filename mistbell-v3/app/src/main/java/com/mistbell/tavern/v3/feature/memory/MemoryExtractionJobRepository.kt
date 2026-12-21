@@ -19,6 +19,13 @@ class MemoryExtractionJobRepository(
                 require(existing == job) { "Extraction job ID collision." }
                 return false
             }
+            val incomingTurns = job.turnIds.toSet()
+            val overlapsExisting =
+                jobs.any { other ->
+                    other.historyScopeId == job.historyScopeId &&
+                        other.turnIds.any { it in incomingTurns }
+                }
+            if (overlapsExisting) return false
             val compacted =
                 if (jobs.size >= MemoryExtractionJobCodec.MAX_JOBS) {
                     pruneOldestTerminalJobs(jobs, targetSize = MemoryExtractionJobCodec.MAX_JOBS - 1)
@@ -127,6 +134,17 @@ class MemoryExtractionJobRepository(
                 jobs.filterNot { job ->
                     job.historyScopeId == historyScopeId && job.turnIds.any { it in cleanTurns }
                 }
+            val removed = jobs.size - remaining.size
+            if (removed > 0) store.save(remaining)
+            return removed
+        }
+
+    /** Removes all jobs associated with [historyScopeId] (used when clearing, deleting, or replacing history). */
+    fun invalidateHistoryScope(historyScopeId: String): Int =
+        synchronized(QUEUE_LOCK) {
+            require(historyScopeId.isNotBlank()) { "History scope ID must not be blank." }
+            val jobs = read()
+            val remaining = jobs.filterNot { it.historyScopeId == historyScopeId }
             val removed = jobs.size - remaining.size
             if (removed > 0) store.save(remaining)
             return removed
@@ -328,10 +346,10 @@ class MemoryExtractionJobRepository(
     fun retryPermanentFailures(
         conversationId: String,
         now: Long,
-        credentialHandle: String,
+        credentialHandle: String?,
     ): Int =
         synchronized(QUEUE_LOCK) {
-            require(credentialHandle.isNotBlank() && credentialHandle.length <= MAX_CREDENTIAL_HANDLE_CHARS)
+            require(credentialHandle == null || (credentialHandle.isNotBlank() && credentialHandle.length <= MAX_CREDENTIAL_HANDLE_CHARS))
             require(conversationId.isNotBlank())
             require(now >= 0L)
             val jobs = read()

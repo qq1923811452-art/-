@@ -1,42 +1,44 @@
+@file:Suppress("CyclomaticComplexMethod", "MagicNumber")
+
 package com.mistbell.tavern.v3.feature.settings
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
+import com.mistbell.tavern.v3.ui.tavern.TavernPill
+import com.mistbell.tavern.v3.ui.tavern.TavernShape
+import java.net.URI
 
-private const val CARD_CORNER_RADIUS_DP = 16
-private const val CARD_CONTENT_PADDING_DP = 12
-private const val CARD_ITEM_SPACING_DP = 8
-private const val CARD_VERTICAL_MARGIN_DP = 4
-private const val CARD_BORDER_WIDTH_DP = 1
-private const val CARD_LABEL_MAX_LINES = 1
+private val ACTIVE_CARD_BRUSH =
+    Brush.verticalGradient(listOf(Color(0xE62E2048), Color(0xD91A112D)))
+private val IDLE_CARD_BRUSH =
+    Brush.verticalGradient(listOf(Color(0x991C142B), Color(0x88130D1F)))
 
 /**
- * 多 API 配置列表中的单张卡片。
- *
- * 卡片只展示配置摘要并通过回调上报交互，不读取设置、不发起网络请求。
- *
- * @param profile 要展示的配置。
- * @param selected 是否为当前选中的配置；选中时高亮边框。
- * @param onTest 点击“测试连接”时触发；具体测试逻辑由上层实现。
- * @param onClick 点击卡片主体时触发，通常用于切换当前配置。
- * @param onSetDefault 点击星标时触发，用于把该配置设为默认。
+ * 多 API 配置列表中的单张夜酒馆玻璃卡片。
  */
-@Suppress("FunctionNaming")
+@Suppress("FunctionNaming", "LongParameterList", "LongMethod")
 @Composable
 fun ApiProfileCard(
     profile: ApiProfile,
@@ -44,95 +46,150 @@ fun ApiProfileCard(
     onTest: () -> Unit,
     onClick: () -> Unit,
     onSetDefault: () -> Unit,
+    onClone: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    canDelete: Boolean = false,
+    boundToMemory: Boolean = false,
+    boundToImage: Boolean = false,
 ) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
+    val hostSummary = extractHostSummary(profile.baseUrl)
+    Box(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .padding(vertical = CARD_VERTICAL_MARGIN_DP.dp)
-                .clickable(onClick = onClick),
-        shape = RoundedCornerShape(CARD_CORNER_RADIUS_DP.dp),
-        color = if (selected) colors.secondaryContainer else colors.surface,
-        border =
-            if (selected) {
-                BorderStroke(CARD_BORDER_WIDTH_DP.dp, colors.primary)
-            } else {
-                null
-            },
+                .clip(TavernShape.CardSmall)
+                .background(if (selected) ACTIVE_CARD_BRUSH else IDLE_CARD_BRUSH, TavernShape.CardSmall)
+                .border(
+                    width = if (selected) 1.25.dp else 1.dp,
+                    color = if (selected) TavernPalette.Purple.copy(alpha = 0.72f) else TavernPalette.Border,
+                    shape = TavernShape.CardSmall,
+                )
+                .clickable(onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(CARD_CONTENT_PADDING_DP.dp),
-            verticalArrangement = Arrangement.spacedBy(CARD_ITEM_SPACING_DP.dp),
-        ) {
-            ApiProfileCardHeader(profile = profile, onSetDefault = onSetDefault)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = profile.name.ifBlank { "未命名配置" },
+                    modifier = Modifier.weight(1f),
+                    color = TavernPalette.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                ProfileBadge(
+                    label = profile.preset.label,
+                    tint = TavernPalette.TextSecondary,
+                    bg = TavernPalette.GlassStrong,
+                )
+                if (selected) {
+                    ProfileBadge(
+                        label = "当前主力",
+                        tint = TavernPalette.Gold,
+                        bg = Color(0x2EFFCE8A),
+                    )
+                }
+            }
             Text(
                 text = "模型：${profile.modelId.ifBlank { "未选择" }}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.onSurfaceVariant,
-                maxLines = CARD_LABEL_MAX_LINES,
+                color = TavernPalette.TextSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "接口：${profile.baseUrl.ifBlank { "未填写" }}",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-                maxLines = CARD_LABEL_MAX_LINES,
+                text =
+                    buildString {
+                        append("接口：")
+                        append(hostSummary)
+                        append(if (profile.handle.isNullOrBlank()) " · 无已存密钥" else " · 已存密钥")
+                        if (profile.stream) append(" · SSE")
+                        if (profile.thinkingEnabled) append(" · 思考")
+                        if (profile.longContext) append(" · 1M")
+                    },
+                color = TavernPalette.TextTertiary,
+                fontSize = 11.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            ApiProfileCardFooter(selected = selected, isDefault = profile.isDefault, onTest = onTest)
+            if (boundToMemory || boundToImage || profile.customHeaders.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    if (boundToMemory) {
+                        ProfileBadge("记忆抽取", TavernPalette.PurpleSoft, Color(0x339B6BFF))
+                    }
+                    if (boundToImage) {
+                        ProfileBadge("生图接口", TavernPalette.Gold, Color(0x28FFCE8A))
+                    }
+                    if (profile.customHeaders.isNotEmpty()) {
+                        ProfileBadge(
+                            "自定义头 ${profile.customHeaders.size}",
+                            TavernPalette.TextSecondary,
+                            TavernPalette.Glass,
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!selected) {
+                    TavernPill(label = "启用", onClick = onSetDefault, filled = true)
+                }
+                TavernPill(label = "编辑", onClick = onClick)
+                TavernPill(label = "测试", onClick = onTest)
+                if (onClone != null) {
+                    TavernPill(label = "复制", onClick = onClone)
+                }
+                if (onDelete != null && canDelete) {
+                    TavernPill(label = "删除", onClick = onDelete, danger = true)
+                }
+            }
         }
     }
 }
 
 @Suppress("FunctionNaming")
 @Composable
-private fun ApiProfileCardHeader(
-    profile: ApiProfile,
-    onSetDefault: () -> Unit,
+private fun ProfileBadge(
+    label: String,
+    tint: Color,
+    bg: Color,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(CARD_ITEM_SPACING_DP.dp),
-    ) {
-        Text(
-            text = profile.name.ifBlank { "未命名配置" },
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = CARD_LABEL_MAX_LINES,
-            overflow = TextOverflow.Ellipsis,
-        )
-        TextButton(onClick = onSetDefault, enabled = !profile.isDefault) {
-            Text(if (profile.isDefault) "★ 默认" else "☆ 设为默认")
-        }
-    }
+    Text(
+        text = label,
+        color = tint,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        modifier =
+            Modifier
+                .clip(CircleShape)
+                .background(bg)
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
 }
 
-@Suppress("FunctionNaming")
-@Composable
-private fun ApiProfileCardFooter(
-    selected: Boolean,
-    isDefault: Boolean,
-    onTest: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text =
-                when {
-                    selected -> "当前使用"
-                    isDefault -> "默认配置"
-                    else -> "未选中"
-                },
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        TextButton(onClick = onTest) {
-            Text("测试连接")
-        }
-    }
+private fun extractHostSummary(baseUrl: String): String {
+    val trimmed = baseUrl.trim()
+    if (trimmed.isEmpty()) return "未填写"
+    return runCatching {
+        val uri = URI(trimmed)
+        val host = uri.host.orEmpty()
+        val path = uri.path.orEmpty().trimEnd('/')
+        if (host.isEmpty()) trimmed else "$host$path"
+    }.getOrDefault(trimmed)
 }

@@ -392,40 +392,59 @@ internal class PortraitInteractionState {
         hud: EraHud?,
         intimate: Boolean,
     ) {
+        val target = hud?.target
+        val top = target?.clothesTop?.trim().orEmpty()
+        val bottom = target?.clothesBottom?.trim().orEmpty()
+        val hasHudClothing = top.isNotEmpty() || bottom.isNotEmpty()
+        val combined = "$top$bottom"
+        val nudeMarkers = listOf("全裸", "没穿", "一丝不挂", "赤裸")
+        val underwearMarkers = listOf("内衣", "下着", "内裤", "胸罩", "浴巾", "泳")
+        val halfNudeMarkers = listOf("半裸", "衣衫不整", "微敞")
+        val emptyMarkers = setOf("無", "なし", "无")
+        val topEmpty = top.isEmpty() || top in emptyMarkers
+        val bottomEmpty = bottom.isEmpty() || bottom in emptyMarkers
+        val explicitNude =
+            hasHudClothing &&
+                (
+                    nudeMarkers.any { combined.contains(it) } ||
+                        (topEmpty && bottomEmpty)
+                )
+        val hasOuterTop =
+            !topEmpty &&
+                (nudeMarkers + underwearMarkers + halfNudeMarkers).none { top.contains(it) }
+        val explicitUnderwear =
+            hasHudClothing && !explicitNude && !hasOuterTop &&
+                underwearMarkers.any { combined.contains(it) }
+        val explicitHalfNude =
+            hasHudClothing && !explicitNude && !explicitUnderwear &&
+                halfNudeMarkers.any { combined.contains(it) }
+
+        if (hasHudClothing) {
+            val resolved =
+                when {
+                    explicitNude -> EraClothingState.NUDE
+                    explicitUnderwear -> EraClothingState.DISHEVELED
+                    explicitHalfNude -> EraClothingState.LOOSENED
+                    else -> EraClothingState.CLOTHED
+                }
+            dishevelScore = resolved.ordinal
+            if (resolved != clothingState) {
+                clothingState = resolved
+                wardrobeWaveSeq++
+                statusBadge = "👘 ${resolved.label}"
+            }
+            expression = if (intimate) EraExpression.AROUSED else EraExpression.NORMAL
+            return
+        }
+
         if (!intimate) {
-            if (clothingState != EraClothingState.CLOTHED && dishevelScore == 0) {
+            if (dishevelScore == 0 && clothingState != EraClothingState.CLOTHED) {
                 clothingState = EraClothingState.CLOTHED
+                wardrobeWaveSeq++
+                statusBadge = "👘 ${EraClothingState.CLOTHED.label}"
             }
             expression = EraExpression.NORMAL
             return
-        }
-        val target = hud?.target ?: return
-        val top = target.clothesTop?.trim().orEmpty()
-        val bottom = target.clothesBottom?.trim().orEmpty()
-        val combined = "$top$bottom"
-        val hasOuterTop =
-            top.isNotEmpty() &&
-                top != "無" && top != "なし" &&
-                !top.contains("全裸") && !top.contains("没穿") &&
-                !top.contains("内衣") && !top.contains("下着")
-        val resolved =
-            when {
-                combined.contains("全裸") || combined.contains("没穿") ||
-                    combined.trim() == "無" || combined.trim() == "なし" ->
-                    EraClothingState.NUDE
-                !hasOuterTop && (
-                    combined.contains("内衣") || combined.contains("下着") ||
-                        combined.contains("浴巾") || combined.contains("泳")
-                ) ->
-                    EraClothingState.DISHEVELED
-                dishevelScore >= 3 -> EraClothingState.NUDE
-                dishevelScore >= 2 -> EraClothingState.DISHEVELED
-                else -> EraClothingState.LOOSENED
-            }
-        if (resolved != clothingState) {
-            clothingState = resolved
-            wardrobeWaveSeq++
-            statusBadge = "👘 ${resolved.label}"
         }
         expression = EraExpression.AROUSED
     }
@@ -466,21 +485,34 @@ internal class PortraitInteractionState {
                 label.contains("同行") || id in listOf(309, 351, 992) -> {
                 triggerAction(PortraitActionType.HAPPY_HOP)
             }
-            label.contains("换装") || label.contains("脱") || id == 429 -> {
-                val isStripOnly = label.contains("脱") && !label.contains("换装")
-                clothingState =
-                    when (clothingState) {
-                        EraClothingState.CLOTHED -> EraClothingState.LOOSENED
-                        EraClothingState.LOOSENED -> EraClothingState.DISHEVELED
-                        EraClothingState.DISHEVELED ->
-                            if (intimate || isStripOnly) EraClothingState.NUDE else EraClothingState.CLOTHED
-                        EraClothingState.NUDE ->
-                            if (isStripOnly) EraClothingState.NUDE else EraClothingState.CLOTHED
-                    }
+            label.contains("全裸") -> {
+                clothingState = EraClothingState.NUDE
                 dishevelScore = clothingState.ordinal
                 wardrobeWaveSeq++
                 statusBadge = "👘 ${clothingState.label}"
                 triggerAction(PortraitActionType.SHY_FIDGET)
+            }
+            label.contains("褪去外衣") || label.contains("内衣") || label.contains("脱衣") -> {
+                val next =
+                    if (label.contains("内衣") || label.contains("褪去外衣")) {
+                        EraClothingState.DISHEVELED
+                    } else if (clothingState == EraClothingState.DISHEVELED) {
+                        EraClothingState.NUDE
+                    } else {
+                        EraClothingState.DISHEVELED
+                    }
+                clothingState = next
+                dishevelScore = next.ordinal
+                wardrobeWaveSeq++
+                statusBadge = "👘 ${next.label}"
+                triggerAction(PortraitActionType.SHY_FIDGET)
+            }
+            label.contains("整理常服") || label.contains("穿回") -> {
+                clothingState = EraClothingState.CLOTHED
+                dishevelScore = 0
+                wardrobeWaveSeq++
+                statusBadge = "👘 ${EraClothingState.CLOTHED.label}"
+                triggerAction(PortraitActionType.NOD_BOW)
             }
             label.contains("演奏") || label.contains("符卡") || label.contains("魔法") ||
                 id in listOf(416, 641, 950) -> {
@@ -529,12 +561,13 @@ internal class PortraitInteractionState {
         intimate: Boolean,
         step: Int = 1,
     ) {
-        val maxScore = if (intimate) 3 else 1
+        // 仅作轻微衣衫凌乱反馈，不绕过角色实际服装状态直接跳至全裸
+        val maxScore = if (intimate) 2 else 1
         dishevelScore = (dishevelScore + step.coerceAtLeast(1)).coerceAtMost(maxScore)
         val nextState =
             when {
-                dishevelScore >= 3 -> EraClothingState.NUDE
-                dishevelScore == 2 -> EraClothingState.DISHEVELED
+                clothingState == EraClothingState.NUDE -> EraClothingState.NUDE
+                dishevelScore >= 2 -> EraClothingState.DISHEVELED
                 dishevelScore == 1 -> EraClothingState.LOOSENED
                 else -> clothingState
             }

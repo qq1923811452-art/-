@@ -142,6 +142,31 @@ class MemoryIndexRebuilderIncrementalTest {
             assertTrue(outcome.snapshot.records.single().values.any { it != 0f })
         }
 
+    @Test
+    fun shouldCompactTriggersWhenAllSmallBaseRecordsAreTombstoned() {
+        val delta =
+            VectorDeltaSegment(
+                modelId = "model-a",
+                dimensions = 8,
+                upserts = emptyList(),
+                tombstoneIds = setOf("r1", "r2", "r3"),
+            )
+        assertTrue(IncrementalVectorIndexPolicy.shouldCompact(baseRecordCount = 3, delta = delta))
+        assertTrue(!IncrementalVectorIndexPolicy.shouldCompact(baseRecordCount = 10, delta = delta))
+    }
+
+    @Test
+    fun loadMatchingDeltaIgnoresEmptyDeltaFile() {
+        val dir = java.nio.file.Files.createTempDirectory("delta-empty-guard").toFile()
+        try {
+            val baseFile = java.io.File(dir, "vectors.bin").apply { writeBytes(ByteArray(64)) }
+            val deltaFile = IncrementalVectorIndexPolicy.deltaFileFor(baseFile).apply { writeBytes(ByteArray(0)) }
+            assertEquals(null, IncrementalVectorIndexPolicy.loadMatchingDelta(baseFile, deltaFile))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private class RebuildOutcome(
         val snapshot: VectorSnapshot,
         val progress: MemoryIndexRebuildProgress,

@@ -17,12 +17,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,65 +72,63 @@ fun SessionListScreen(
     var deleteTarget by remember { mutableStateOf<ChatSession?>(null) }
     var showGroupDialog by remember { mutableStateOf(false) }
 
-    MaterialTheme(colorScheme = TAVERN_DARK_COLOR_SCHEME) {
-        // The painted backdrop replaces the flat gradient: the scrim is lighter here than on the
-        // chat screen because the list is mostly cards, which already carry their own contrast.
-        TavernBackground(
-            drawable = R.drawable.bg_sessions,
-            topAlpha = 0.30f,
-            middleAlpha = 0.26f,
-            bottomAlpha = 0.72f,
-        ) {
-            Scaffold(
-                containerColor = Color.Transparent,
-                // The tab bar is drawn by the host below this surface and already reserves the
-                // system navigation inset. Reserving it again leaves a dead band under the list.
-                contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                topBar = {
-                    SessionListHeader(
-                        showGroupAction = characters.isNotEmpty(),
-                        onCreateSession = onCreateSession,
-                        onOpenGroupDialog = { showGroupDialog = true },
-                        onImportEraGame = onImportEraGame,
-                        onOpenEraGame = onOpenEraGame,
-                    )
-                },
-            ) { innerPadding ->
-                SessionListContent(
-                    sessions = sessions,
-                    selectedSessionId = selectedSessionId,
-                    characters = characters,
-                    contentPadding = innerPadding,
-                    onSessionClick = onSessionClick,
+    // The painted backdrop replaces the flat gradient: the scrim is lighter here than on the
+    // chat screen because the list is mostly cards, which already carry their own contrast.
+    TavernBackground(
+        drawable = R.drawable.bg_sessions,
+        topAlpha = 0.30f,
+        middleAlpha = 0.26f,
+        bottomAlpha = 0.72f,
+    ) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            // The tab bar is drawn by the host below this surface and already reserves the
+            // system navigation inset. Reserving it again leaves a dead band under the list.
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                SessionListHeader(
+                    showGroupAction = characters.isNotEmpty(),
                     onCreateSession = onCreateSession,
-                    onRename = { renameTarget = it },
-                    onDelete = { deleteTarget = it },
-                    onTogglePin = onTogglePin,
+                    onOpenGroupDialog = { showGroupDialog = true },
+                    onImportEraGame = onImportEraGame,
+                    onOpenEraGame = onOpenEraGame,
                 )
-            }
+            },
+        ) { innerPadding ->
+            SessionListContent(
+                sessions = sessions,
+                selectedSessionId = selectedSessionId,
+                characters = characters,
+                contentPadding = innerPadding,
+                onSessionClick = onSessionClick,
+                onCreateSession = onCreateSession,
+                onRename = { renameTarget = it },
+                onDelete = { deleteTarget = it },
+                onTogglePin = onTogglePin,
+            )
         }
-        SessionMutationDialogs(
-            renameTarget = renameTarget,
-            deleteTarget = deleteTarget,
-            showGroupDialog = showGroupDialog,
-            characters = characters,
-            onDismissRename = { renameTarget = null },
-            onConfirmRename = { session, title ->
-                onRenameSession(session.id, title)
-                renameTarget = null
-            },
-            onDismissDelete = { deleteTarget = null },
-            onConfirmDelete = { session ->
-                onDeleteSession(session.id)
-                deleteTarget = null
-            },
-            onDismissGroup = { showGroupDialog = false },
-            onConfirmGroup = { participantIds ->
-                showGroupDialog = false
-                onCreateGroup(participantIds)
-            },
-        )
     }
+    SessionMutationDialogs(
+        renameTarget = renameTarget,
+        deleteTarget = deleteTarget,
+        showGroupDialog = showGroupDialog,
+        characters = characters,
+        onDismissRename = { renameTarget = null },
+        onConfirmRename = { session, title ->
+            onRenameSession(session.id, title)
+            renameTarget = null
+        },
+        onDismissDelete = { deleteTarget = null },
+        onConfirmDelete = { session ->
+            onDeleteSession(session.id)
+            deleteTarget = null
+        },
+        onDismissGroup = { showGroupDialog = false },
+        onConfirmGroup = { participantIds ->
+            showGroupDialog = false
+            onCreateGroup(participantIds)
+        },
+    )
 }
 
 @Suppress("LongParameterList")
@@ -239,19 +233,18 @@ private fun DeleteSessionDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("删除对话？") },
-        text = { Text("删除“${session.title}”后将无法从会话列表恢复。") },
-        confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
+    TavernDialog(onDismissRequest = onDismiss) {
+        TavernDialogTitle(
+            title = "删除对话？",
+            subtitle = "删除“${session.title}”后将无法从会话列表恢复。",
+        )
+        TavernDialogActions(
+            confirmLabel = "删除",
+            onConfirm = onConfirm,
+            onDismiss = onDismiss,
+            dangerConfirm = true,
+        )
+    }
 }
 
 @Suppress("LongParameterList")

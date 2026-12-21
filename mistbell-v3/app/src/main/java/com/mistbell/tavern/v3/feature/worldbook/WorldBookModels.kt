@@ -1,5 +1,7 @@
 package com.mistbell.tavern.v3.feature.worldbook
 
+import com.mistbell.tavern.v3.feature.worldbook.core.SelectiveLogic
+
 /**
  * Worldbook document as stored by Mistbell 3.0.
  *
@@ -37,10 +39,20 @@ data class WorldBookEntry(
     val probability: Double = 1.0,
     val depthRole: String = WorldBookPlacement.DEPTH_ROLE_SYSTEM,
     val sticky: Boolean = false,
+    val stickyTurns: Int = if (sticky) 1 else 0,
     val cooldown: Int = 0,
     val delay: Int = 0,
     val groupName: String = "",
-)
+    val selectiveLogic: SelectiveLogic = SelectiveLogic.AND_ANY,
+    val preventRecursion: Boolean = false,
+    val excludeRecursion: Boolean = false,
+    val delayUntilRecursion: Boolean = false,
+    val caseSensitive: Boolean = false,
+    val matchWholeWords: Boolean = false,
+) {
+    val effectiveStickyTurns: Int
+        get() = stickyTurns.coerceAtLeast(if (sticky) 1 else 0)
+}
 
 /** An activated entry together with the keyword hits that selected it. */
 data class ActivatedWorldBookEntry(

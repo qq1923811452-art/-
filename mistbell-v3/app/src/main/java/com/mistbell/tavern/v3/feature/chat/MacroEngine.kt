@@ -15,10 +15,10 @@ object MacroEngine {
     private const val MIN_DICE_SIDES = 2
     private const val MAX_DICE_SIDES = 1_000
     private val IDENTITY_MACRO =
-        Regex("\\{\\{user\\}\\}|<user>|\\{\\{char\\}\\}|<char>", RegexOption.IGNORE_CASE)
+        Regex("\\{\\{user\\}\\}|<user>|\\{\\{char\\}\\}|<char>|<bot>", RegexOption.IGNORE_CASE)
     private val RANDOM_MACRO =
-        Regex("\\{\\{random::(.*?)\\}\\}", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val ROLL_MACRO = Regex("\\{\\{roll::([^}]*)\\}\\}", RegexOption.IGNORE_CASE)
+        Regex("\\{\\{random(?:::|:)(.*?)\\}\\}", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val ROLL_MACRO = Regex("\\{\\{roll(?:::|:|\\s+)([^}]*)\\}\\}", RegexOption.IGNORE_CASE)
     private val ROLL_PATTERN = Regex("^(?:(\\d{1,2})?d)?(\\d{1,4})$", RegexOption.IGNORE_CASE)
 
     /** Resolves only deterministic identity macros so cached SYSTEM sections stay byte-stable. */
@@ -32,7 +32,7 @@ object MacroEngine {
         return IDENTITY_MACRO.replace(text) { match ->
             when (match.value.lowercase(Locale.ROOT)) {
                 "{{user}}", "<user>" -> userName
-                "{{char}}", "<char>" -> name ?: match.value
+                "{{char}}", "<char>", "<bot>" -> name ?: match.value
                 else -> match.value
             }
         }
@@ -54,9 +54,11 @@ object MacroEngine {
         random: Random,
     ): String =
         RANDOM_MACRO.replace(text) { match ->
+            val rawPayload = match.groupValues[1]
+            val separator = if ("::" in match.value) "::" else ","
             val candidates =
-                match.groupValues[1]
-                    .split("::")
+                rawPayload
+                    .split(separator)
                     .map(String::trim)
                     .filter(String::isNotEmpty)
             if (candidates.isEmpty()) match.value else candidates[random.nextInt(candidates.size)]

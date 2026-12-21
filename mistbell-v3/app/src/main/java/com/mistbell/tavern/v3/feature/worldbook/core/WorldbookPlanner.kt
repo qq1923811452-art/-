@@ -9,6 +9,7 @@ import kotlin.random.Random
  * character/conversation scope so sticky, cooldown and delay are measured in conversation turns.
  * Recursion is bounded by [maxRecursiveDepth] and cycle-safe because an entry can activate once.
  */
+@Suppress("MagicNumber", "ReturnCount", "TooManyFunctions")
 class WorldbookPlanner(
     private val randomDouble: () -> Double = { Random.nextDouble() },
 ) {
@@ -33,6 +34,14 @@ class WorldbookPlanner(
             turn += 1
             return turn
         }
+
+        fun snapshot(): WorldbookActivationState =
+            WorldbookActivationState().also { copy ->
+                copy.turn = turn
+                copy.lastActivatedTurn.putAll(lastActivatedTurn)
+                copy.stickyUntilTurn.putAll(stickyUntilTurn)
+                copy.delayedUntilTurn.putAll(delayedUntilTurn)
+            }
     }
 
     @Suppress(
@@ -83,7 +92,8 @@ class WorldbookPlanner(
             if (state != null && (!carried || matchedThisTurn)) {
                 state.lastActivatedTurn[entry.id] = turn
                 state.delayedUntilTurn.remove(entry.id)
-                if (entry.sticky) state.stickyUntilTurn[entry.id] = turn + 1
+                val stickySpan = entry.effectiveStickyTurns
+                if (stickySpan > 0) state.stickyUntilTurn[entry.id] = turn + stickySpan
             }
             return true
         }
@@ -96,10 +106,10 @@ class WorldbookPlanner(
         if (limits.maxRecursiveDepth > 0) {
             val constantRecursive =
                 ordered
-                    .filter { it.constant && it.recursive && it.id in activated }
+                    .filter { it.constant && it.recursive && !it.preventRecursion && it.id in activated }
                     .joinToString(separator = "\n") { it.content }
             if (constantRecursive.isNotBlank()) {
-                corpus += constantRecursive
+                corpus += "\n" + constantRecursive
                 loweredCorpus = corpus.lowercase()
             }
         }
@@ -107,10 +117,11 @@ class WorldbookPlanner(
         var recursionDepth = 0
         while (true) {
             val passLoweredCorpus = loweredCorpus
+            val currentDepth = recursionDepth
             val candidates =
                 ordered.filter { entry ->
                     entry.id !in attemptedThisTurn &&
-                        isCandidate(entry, corpus, passLoweredCorpus, turn, state, activated.keys)
+                        isCandidate(entry, corpus, passLoweredCorpus, turn, currentDepth, state, activated.keys)
                 }
             if (candidates.isEmpty()) break
             val newlyActivated = mutableListOf<WorldbookEntry>()
@@ -122,14 +133,10 @@ class WorldbookPlanner(
                     continue
                 }
                 val carried = isCarriedBySticky(entry, turn, state)
-                val matched = matchingKeys(entry.keys, corpus, loweredCorpus)
+                val matched = matchingKeys(entry.keys, corpus, loweredCorpus, entry.caseSensitive, entry.matchWholeWords)
                 val matchedThisTurn =
                     matched.isNotEmpty() &&
-                        (
-                            !entry.requireSecondaryMatch ||
-                                entry.secondaryKeys.isEmpty() ||
-                                matchingKeys(entry.secondaryKeys, corpus, loweredCorpus).isNotEmpty()
-                        )
+                        matchesSecondaryLogic(entry, corpus, loweredCorpus)
                 attemptedThisTurn += entry.id
                 if (!carried && !delayedDue && !entry.constant && entry.delay > 0 &&
                     state != null && entry.id !in state.delayedUntilTurn
@@ -147,7 +154,7 @@ class WorldbookPlanner(
             if (newlyActivated.isEmpty() || recursionDepth >= limits.maxRecursiveDepth) break
             val recursiveContent =
                 newlyActivated
-                    .filter(WorldbookEntry::recursive)
+                    .filter { it.recursive && !it.preventRecursion }
                     .joinToString(separator = "\n") { it.content }
             if (recursiveContent.isBlank()) break
             corpus += "\n" + recursiveContent
@@ -171,39 +178,128 @@ class WorldbookPlanner(
     fun matchingKeys(
         keys: List<String>,
         text: String,
-    ): List<String> = matchingKeys(keys, text, text.lowercase())
+    ): List<String> = matchingKeys(keys, text, text.lowercase(), caseSensitive = false, matchWholeWords = false)
 
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
     private fun matchingKeys(
         keys: List<String>,
         text: String,
         loweredText: String,
+        caseSensitive: Boolean,
+        matchWholeWords: Boolean,
     ): List<String> {
-        val haystack = loweredText
+        val haystack = if (caseSensitive) text else loweredText
         return keys.filter { key ->
-            val lowered = key.lowercase()
-            when {
-                key.length > 2 && key.startsWith("/") && key.endsWith("/") -> {
-                    val expression = key.substring(1, key.length - 1)
-                    val regex =
-                        cachedRegex("raw:$expression") {
-                            runCatching { Regex(expression, RegexOption.IGNORE_CASE) }.getOrNull()
-                        }
-                    regex?.containsMatchIn(text) ?: haystack.contains(lowered)
-                }
-
-                lowered.contains('*') -> {
-                    val expression = lowered.split('*').joinToString(".*") { Regex.escape(it) }
-                    val regex =
-                        cachedRegex("wild:$expression") {
-                            runCatching {
-                                Regex(expression, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                            }.getOrNull()
-                        }
-                    regex?.containsMatchIn(haystack) ?: haystack.contains(lowered.replace("*", ""))
-                }
-
-                else -> haystack.contains(lowered)
+            val parsedRegex = parseJsRegexLiteral(key)
+            if (parsedRegex != null) {
+                val (expression, flags) = parsedRegex
+                val cacheKey = if (flags.isEmpty()) "raw:$expression" else "raw:$expression/$flags"
+                val regex =
+                    cachedRegex(cacheKey) {
+                        val options =
+                            buildSet {
+                                if (flags.isEmpty()) {
+                                    // Preserve Mistbell default for bare /pattern/ without explicit flags.
+                                    if (!caseSensitive) add(RegexOption.IGNORE_CASE)
+                                } else {
+                                    if ('i' in flags) add(RegexOption.IGNORE_CASE)
+                                    if ('m' in flags) add(RegexOption.MULTILINE)
+                                    if ('s' in flags) add(RegexOption.DOT_MATCHES_ALL)
+                                }
+                            }
+                        runCatching { Regex(expression, options) }.getOrNull()
+                    }
+                val literalTarget = if (caseSensitive) key else key.lowercase()
+                return@filter regex?.containsMatchIn(text) ?: haystack.contains(literalTarget)
             }
+            val needle = if (caseSensitive) key else key.lowercase()
+            when {
+                needle.contains('*') -> {
+                    val parts = needle.split('*')
+                    if (parts.all(String::isEmpty)) return@filter false
+                    val expression = parts.joinToString(".*") { Regex.escape(it) }
+                    val cacheKey = if (caseSensitive) "wild-cs:$expression" else "wild:$expression"
+                    val regex =
+                        cachedRegex(cacheKey) {
+                            val opts =
+                                buildSet {
+                                    if (!caseSensitive) add(RegexOption.IGNORE_CASE)
+                                    add(RegexOption.DOT_MATCHES_ALL)
+                                }
+                            runCatching { Regex(expression, opts) }.getOrNull()
+                        }
+                    regex?.containsMatchIn(haystack) ?: haystack.contains(needle.replace("*", ""))
+                }
+
+                matchWholeWords -> containsWholeWordCjkSafe(haystack, needle)
+                else -> haystack.contains(needle)
+            }
+        }
+    }
+
+    private fun parseJsRegexLiteral(key: String): Pair<String, String>? {
+        if (key.length < 3 || !key.startsWith("/")) return null
+        var closingSlash = -1
+        var index = key.length - 1
+        while (index > 0) {
+            val ch = key[index]
+            if (ch == '/') {
+                // Ensure the closing slash itself is not escaped by an odd number of backslashes.
+                var backslashes = 0
+                var probe = index - 1
+                while (probe >= 0 && key[probe] == '\\') {
+                    backslashes++
+                    probe--
+                }
+                if (backslashes % 2 == 0) {
+                    closingSlash = index
+                    break
+                }
+            } else if (ch !in JS_REGEX_FLAGS) {
+                return null
+            }
+            index--
+        }
+        if (closingSlash <= 1) return null
+        val expression = key.substring(1, closingSlash)
+        val flags = key.substring(closingSlash + 1)
+        return expression to flags
+    }
+
+    private fun containsWholeWordCjkSafe(
+        haystack: String,
+        needle: String,
+    ): Boolean {
+        if (needle.isEmpty()) return false
+        val checkStart = isAsciiWordChar(needle.first())
+        val checkEnd = isAsciiWordChar(needle.last())
+        if (!checkStart && !checkEnd) return haystack.contains(needle)
+        var from = 0
+        while (true) {
+            val idx = haystack.indexOf(needle, from)
+            if (idx < 0) return false
+            val startOk = !checkStart || idx == 0 || !isAsciiWordChar(haystack[idx - 1])
+            val after = idx + needle.length
+            val endOk = !checkEnd || after >= haystack.length || !isAsciiWordChar(haystack[after])
+            if (startOk && endOk) return true
+            from = idx + 1
+        }
+    }
+
+    private fun isAsciiWordChar(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_'
+
+    private fun matchesSecondaryLogic(
+        entry: WorldbookEntry,
+        corpus: String,
+        loweredCorpus: String,
+    ): Boolean {
+        if (!entry.requireSecondaryMatch || entry.secondaryKeys.isEmpty()) return true
+        val matched = matchingKeys(entry.secondaryKeys, corpus, loweredCorpus, entry.caseSensitive, entry.matchWholeWords)
+        return when (entry.selectiveLogic) {
+            SelectiveLogic.AND_ANY -> matched.isNotEmpty()
+            SelectiveLogic.AND_ALL -> matched.size == entry.secondaryKeys.size
+            SelectiveLogic.NOT_ANY -> matched.isEmpty()
+            SelectiveLogic.NOT_ALL -> matched.size < entry.secondaryKeys.size
         }
     }
 
@@ -223,6 +319,7 @@ class WorldbookPlanner(
         corpus: String,
         loweredCorpus: String,
         turn: Int,
+        recursionDepth: Int,
         state: WorldbookActivationState?,
         activatedIds: Set<String>,
     ): Boolean {
@@ -231,17 +328,21 @@ class WorldbookPlanner(
         val delayedUntil = state?.delayedUntilTurn?.get(entry.id) ?: Int.MAX_VALUE
         val delayedDue = delayedUntil <= turn
         val delayPending = (state?.delayedUntilTurn?.get(entry.id) ?: Int.MIN_VALUE) > turn
+        if (!carried && !delayedDue) {
+            if (recursionDepth > 0 && entry.excludeRecursion) return false
+            if (recursionDepth == 0 && entry.delayUntilRecursion) return false
+        }
         val primaryMatch =
             entry.keys.isNotEmpty() &&
-                matchingKeys(entry.keys, corpus, loweredCorpus).isNotEmpty()
-        val secondaryMatch =
-            !entry.requireSecondaryMatch || entry.secondaryKeys.isEmpty() ||
-                matchingKeys(entry.secondaryKeys, corpus, loweredCorpus).isNotEmpty()
+                matchingKeys(entry.keys, corpus, loweredCorpus, entry.caseSensitive, entry.matchWholeWords).isNotEmpty()
+        val secondaryMatch = matchesSecondaryLogic(entry, corpus, loweredCorpus)
         val matchesNow = primaryMatch && secondaryMatch
         val lastActivated = state?.lastActivatedTurn?.get(entry.id) ?: Int.MIN_VALUE
+        val stickyEnd = state?.stickyUntilTurn?.get(entry.id) ?: Int.MIN_VALUE
+        val cooldownAnchor = maxOf(lastActivated, stickyEnd)
         val cooldownOk =
             carried || delayedDue || entry.constant ||
-                lastActivated == Int.MIN_VALUE || turn - lastActivated > entry.cooldown
+                cooldownAnchor == Int.MIN_VALUE || turn - cooldownAnchor > entry.cooldown
         return (carried || delayedDue || (matchesNow && !delayPending)) && cooldownOk
     }
 
@@ -250,7 +351,7 @@ class WorldbookPlanner(
         turn: Int,
         state: WorldbookActivationState?,
     ): Boolean {
-        if (!entry.sticky || state == null) return false
+        if (entry.effectiveStickyTurns <= 0 || state == null) return false
         val last = state.lastActivatedTurn[entry.id] ?: Int.MIN_VALUE
         val until = state.stickyUntilTurn[entry.id] ?: Int.MIN_VALUE
         return turn > last && turn <= until
@@ -282,6 +383,7 @@ class WorldbookPlanner(
         internal const val MAX_REGEX_CACHE_ENTRIES_FOR_TEST = MAX_REGEX_CACHE_ENTRIES
         private const val CACHE_INITIAL_CAPACITY = 16
         private const val CACHE_LOAD_FACTOR = 0.75f
+        private val JS_REGEX_FLAGS = setOf('g', 'i', 'm', 's', 'u', 'y')
 
         internal fun regexCacheSizeForTest(): Int = synchronized(regexCacheLock) { regexCache.size }
 

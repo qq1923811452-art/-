@@ -87,6 +87,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.mistbell.tavern.v3.feature.character.CharacterArtMemory
+import com.mistbell.tavern.v3.feature.character.applyExifOrientation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -137,7 +138,7 @@ internal enum class ChatPortraitZone {
     SKIRT,
 }
 
-private data class DecodedStagePortrait(
+internal data class DecodedStagePortrait(
     val cacheKey: String,
     val bitmap: Bitmap,
     val hasAlphaBackdrop: Boolean,
@@ -153,7 +154,7 @@ private data class StageTapParticle(
     val phaseOffset: Float,
 )
 
-private object ChatStagePortraitCache {
+internal object ChatStagePortraitCache {
     private val cache =
         object : LruCache<String, DecodedStagePortrait>(STAGE_CACHE_MAX_BYTES) {
             override fun sizeOf(
@@ -169,6 +170,10 @@ private object ChatStagePortraitCache {
         value: DecodedStagePortrait,
     ) {
         cache.put(key, value)
+    }
+
+    fun clear() {
+        cache.evictAll()
     }
 }
 
@@ -725,12 +730,16 @@ private suspend fun loadStagePortrait(
             val faceBytes = CharacterArtMemory.getOrLoad(filesDir, faceName)
             val faceBmp = faceBytes?.let { decodeArgbBitmap(it, maxDimPx) }
             if (faceBmp != null) {
-                decoded = composeOverlayBitmap(decoded, faceBmp, state.faceOverlayOffsetX, state.faceOverlayOffsetY)
+                val composed = composeOverlayBitmap(decoded, faceBmp, state.faceOverlayOffsetX, state.faceOverlayOffsetY)
+                if (composed !== decoded) decoded.recycle()
+                faceBmp.recycle()
+                decoded = composed
             }
         }
 
         val hasAlpha = hasTransparentBackdrop(decoded)
         val processed = if (hasAlpha) trimPortraitMargins(decoded) else decoded
+        if (processed !== decoded) decoded.recycle()
         DecodedStagePortrait(
             cacheKey = key,
             bitmap = processed,
@@ -758,7 +767,8 @@ private fun decodeArgbBitmap(
                 inScaled = false
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        applyExifOrientation(bytes, decoded)
     }.getOrNull()
 
 private fun composeOverlayBitmap(
@@ -810,18 +820,17 @@ private fun trimPortraitMargins(src: Bitmap): Bitmap {
     val w = src.width
     val h = src.height
     if (w <= 8 || h <= 8) return src
-    val pixels = IntArray(w * h)
-    src.getPixels(pixels, 0, w, 0, 0, w, h)
+    val rowPixels = IntArray(w)
     var top = h
     var bottom = -1
     var left = w
     var right = -1
 
     for (y in 0 until h) {
-        val rowOffset = y * w
+        src.getPixels(rowPixels, 0, w, 0, y, w, 1)
         var rowHasOpaque = false
         for (x in 0 until w) {
-            if ((pixels[rowOffset + x] ushr 24) > 8) {
+            if ((rowPixels[x] ushr 24) > 8) {
                 rowHasOpaque = true
                 if (x < left) left = x
                 if (x > right) right = x

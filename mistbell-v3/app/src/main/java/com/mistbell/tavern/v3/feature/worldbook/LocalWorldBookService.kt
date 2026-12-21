@@ -28,6 +28,21 @@ class WorldBookActivationState internal constructor() {
         get() = plannerState.delayedUntilTurn
 
     internal fun advanceTurn(): Int = plannerState.advanceTurn()
+
+    internal fun reset() {
+        plannerState.turn = 0
+        plannerState.lastActivatedTurn.clear()
+        plannerState.stickyUntilTurn.clear()
+        plannerState.delayedUntilTurn.clear()
+    }
+
+    internal fun snapshot(): WorldBookActivationState =
+        WorldBookActivationState().also { copy ->
+            copy.turn = turn
+            copy.lastActivatedTurn.putAll(lastActivatedTurn)
+            copy.stickyUntilTurn.putAll(stickyUntilTurn)
+            copy.delayedUntilTurn.putAll(delayedUntilTurn)
+        }
 }
 
 data class WorldBookActivationReport(
@@ -154,10 +169,17 @@ class LocalWorldBookService(
             depth = entry.depth.coerceAtLeast(0),
             probability = entry.probability.takeIf(Double::isFinite)?.coerceIn(0.0, 1.0) ?: 1.0,
             depthRole = depthRole,
-            sticky = entry.sticky,
+            sticky = entry.effectiveStickyTurns > 0,
+            stickyTurns = entry.effectiveStickyTurns,
             cooldown = entry.cooldown.coerceAtLeast(0),
             delay = entry.delay.coerceAtLeast(0),
             groupName = entry.groupName,
+            selectiveLogic = entry.selectiveLogic,
+            preventRecursion = entry.preventRecursion,
+            excludeRecursion = entry.excludeRecursion,
+            delayUntilRecursion = entry.delayUntilRecursion,
+            caseSensitive = entry.caseSensitive,
+            matchWholeWords = entry.matchWholeWords,
         )
     }
 
@@ -181,10 +203,17 @@ class LocalWorldBookService(
             depth = entry.depth,
             probability = entry.probability,
             depthRole = entry.depthRole,
-            sticky = entry.sticky,
+            sticky = entry.effectiveStickyTurns > 0,
+            stickyTurns = entry.effectiveStickyTurns,
             cooldown = entry.cooldown,
             delay = entry.delay,
             groupName = entry.groupName,
+            selectiveLogic = entry.selectiveLogic,
+            preventRecursion = entry.preventRecursion,
+            excludeRecursion = entry.excludeRecursion,
+            delayUntilRecursion = entry.delayUntilRecursion,
+            caseSensitive = entry.caseSensitive,
+            matchWholeWords = entry.matchWholeWords,
         )
 
     companion object {

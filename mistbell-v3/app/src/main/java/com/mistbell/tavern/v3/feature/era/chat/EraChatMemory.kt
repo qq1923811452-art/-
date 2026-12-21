@@ -212,13 +212,44 @@ internal class EraChatMemory(
                 runCatching {
                     textStore.update { existing ->
                         val filtered = existing.filterNot { it.id in newIds }
-                        (filtered + newRecords).takeLast(MAX_CONSOLIDATED_RECORDS)
+                        val nonScene = filtered.filterNot { it.id.startsWith(ERA_SCENE_ID_PREFIX) }
+                        val scenes =
+                            (filtered.filter { it.id.startsWith(ERA_SCENE_ID_PREFIX) } + newRecords)
+                                .sortedBy(MemoryTextRecord::id)
+                                .takeLast(MAX_CONSOLIDATED_RECORDS)
+                        nonScene + scenes
                     }
                 }.isSuccess
             }
         if (persisted) {
             MemoryExtractionQueueWorker.markVectorIndexDirty(appContext, scopeId)
             scheduleIndexSync("episodes_saved")
+        }
+    }
+
+    /** Persists a final flushed episode off the caller's scope before closing this branch's index worker. */
+    fun flushAndClose(episode: EraConsolidatedEpisode?) {
+        closed = true
+        synchronized(scheduleLock) {
+            resyncRequested.set(false)
+            activeIndexJob?.cancel()
+            activeIndexJob = null
+        }
+        indexSupervisor.cancel()
+        val text = episode?.summaryText?.trim().orEmpty()
+        if (episode == null || text.isEmpty()) return
+        val record = MemoryTextRecord(id = episode.id, text = text)
+        runCatching {
+            textStore.update { existing ->
+                val filtered = existing.filterNot { it.id == record.id }
+                val nonScene = filtered.filterNot { it.id.startsWith(ERA_SCENE_ID_PREFIX) }
+                val scenes =
+                    (filtered.filter { it.id.startsWith(ERA_SCENE_ID_PREFIX) } + record)
+                        .sortedBy(MemoryTextRecord::id)
+                        .takeLast(MAX_CONSOLIDATED_RECORDS)
+                nonScene + scenes
+            }
+            MemoryExtractionQueueWorker.markVectorIndexDirty(appContext, scopeId)
         }
     }
 
@@ -529,5 +560,6 @@ internal class EraChatMemory(
         const val RETRIEVAL_LIMIT = 6
         const val DEFAULT_RETRIEVAL_MAX_CHARS = 850
         const val MAX_CONSOLIDATED_RECORDS = 240
+        const val ERA_SCENE_ID_PREFIX = "era-scene:"
     }
 }

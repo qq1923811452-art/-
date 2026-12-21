@@ -10,9 +10,16 @@ object CharacterCardJsonCodec {
 
     fun parse(rawJson: String): CharacterCard? =
         try {
-            val root = JSONObject(rawJson)
+            val root = JSONObject(rawJson.removePrefix("\uFEFF"))
             val data = root.optJSONObject("data") ?: root
             val book = (data.optJSONObject("character_book") ?: root.optJSONObject("character_book"))?.toString()
+            val extensions =
+                (data.optJSONObject("extensions") ?: root.optJSONObject("extensions"))
+                    ?.takeIf { it.length() > 0 }
+                    ?.toString()
+            val creatorNotes =
+                data.optNonNullString("creator_notes", "creatorcomment")
+                    .ifBlank { root.optNonNullString("creator_notes", "creatorcomment") }
             CharacterCard(
                 name = data.optNonNullString("name").trim(),
                 description = data.optNonNullString("description"),
@@ -20,7 +27,7 @@ object CharacterCardJsonCodec {
                 scenario = data.optNonNullString("scenario"),
                 firstMessage = data.optNonNullString("first_mes", "first_message"),
                 exampleDialogue = data.optNonNullString("mes_example", "example_dialogue"),
-                creatorNotes = data.optNonNullString("creator_notes", "creatorcomment"),
+                creatorNotes = creatorNotes,
                 systemPrompt = data.optNonNullString("system_prompt"),
                 postHistoryInstructions = data.optNonNullString("post_history_instructions"),
                 alternateGreetings = data.optStringList("alternate_greetings"),
@@ -36,6 +43,10 @@ object CharacterCardJsonCodec {
                         .filter(String::isNotEmpty)
                         .distinct()
                         .take(MAX_EXPRESSION_PORTRAITS),
+                extensionsJson = extensions,
+                characterVersion = data.optNonNullString("character_version"),
+                nickname = data.optNonNullString("nickname"),
+                groupOnlyGreetings = data.optStringList("group_only_greetings"),
             ).takeIf { it.name.isNotBlank() }
         } catch (_: JSONException) {
             null
@@ -59,14 +70,30 @@ object CharacterCardJsonCodec {
                 .put("alternate_greetings", JSONArray(card.alternateGreetings))
                 .put("tags", JSONArray(card.tags))
                 .put("creator", card.creator)
+                .put("character_version", card.characterVersion)
+        if (card.nickname.isNotBlank()) data.put("nickname", card.nickname)
+        if (card.groupOnlyGreetings.isNotEmpty()) {
+            data.put("group_only_greetings", JSONArray(card.groupOnlyGreetings))
+        }
+        val extensionsObj =
+            card.extensionsJson?.takeIf(String::isNotBlank)?.let { raw ->
+                runCatching { JSONObject(raw.removePrefix("\uFEFF")) }.getOrNull()
+            } ?: JSONObject()
+        data.put("extensions", extensionsObj)
         card.avatarFileName?.takeIf(String::isNotBlank)?.let { data.put("avatar_file", it) }
         card.portraitFileName?.takeIf(String::isNotBlank)?.let { data.put("portrait_file", it) }
         if (card.redlines.isNotEmpty()) data.put("redlines", JSONArray(card.redlines))
         if (card.expressionPortraitFileNames.isNotEmpty()) {
             data.put("expression_portrait_files", JSONArray(card.expressionPortraitFileNames))
         }
-        card.characterBookJson?.let { raw ->
-            runCatching { JSONObject(raw) }.getOrNull()?.let { data.put("character_book", it) }
+        card.characterBookJson?.trim()?.takeIf(String::isNotEmpty)?.let { raw ->
+            val parsedBook =
+                try {
+                    JSONObject(raw.removePrefix("\uFEFF"))
+                } catch (error: JSONException) {
+                    throw IllegalArgumentException("嵌入世界书 JSON 格式无效，请修正后再保存。", error)
+                }
+            data.put("character_book", parsedBook)
         }
         return JSONObject().put("spec", "chara_card_v2").put("spec_version", "2.0")
             .put("data", data).toString()

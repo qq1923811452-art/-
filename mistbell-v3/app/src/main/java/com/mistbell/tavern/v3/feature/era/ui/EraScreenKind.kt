@@ -171,9 +171,17 @@ internal fun isIntimateStageButtons(buttons: List<TurnButtonItem>): Boolean =
     buttons.any {
         val v = it.button.value.trim()
         val l = it.label.trim()
-        l.contains("幽会") || l.contains("解除推倒") ||
-            l.contains("离开被窝") || l.contains("停止猥亵") ||
-            (v == "850" && l == "挣脱") || (v == "360" && l.contains("任凭摆布"))
+        val isSettingOrToggle =
+            INLINE_ON_OFF_REGEX.containsMatchIn(l) ||
+                l.contains("设置") || l.contains("设定") || l.contains("設定") ||
+                l.contains("开关") || l.contains("门槛") || l.contains("避孕") || l.contains("倍率")
+        !isSettingOrToggle &&
+            (
+                l.contains("结束幽会") || l.contains("退出幽会") || l.contains("停止幽会") ||
+                    l == "幽会" || l.contains("解除推倒") ||
+                    l.contains("离开被窝") || l.contains("停止猥亵") ||
+                    (v == "850" && l == "挣脱") || (v == "360" && l.contains("任凭摆布"))
+            )
     }
 
 /**

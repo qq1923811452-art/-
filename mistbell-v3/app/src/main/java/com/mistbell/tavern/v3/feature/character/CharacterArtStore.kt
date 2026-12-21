@@ -15,6 +15,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 /** Which picture of a character is being stored. */
 enum class CharacterArtKind(val suffix: String) {
@@ -44,10 +45,16 @@ class CharacterArtStore(private val directory: File) {
         check(directory.isDirectory || directory.mkdirs()) { "Character art directory could not be created." }
         val fileName = characterArtFileName(kind, bytes)
         val target = File(directory, fileName)
-        val temporary = File(directory, "$fileName.tmp")
-        temporary.writeBytes(bytes)
-        check(temporary.renameTo(target)) { "Character art could not be stored." }
-        CharacterArtMemory.remember(fileName, bytes)
+        val temporary = File(directory, "$fileName.${UUID.randomUUID()}.tmp")
+        var moved = false
+        try {
+            temporary.writeBytes(bytes)
+            check(temporary.renameTo(target)) { "Character art could not be stored." }
+            moved = true
+        } finally {
+            if (!moved) runCatching { temporary.delete() }
+        }
+        CharacterArtMemory.remember(directory, fileName, bytes)
         return fileName
     }
 
@@ -62,7 +69,7 @@ class CharacterArtStore(private val directory: File) {
 
     fun delete(fileName: String?): Boolean {
         if (fileName.isNullOrBlank()) return false
-        CharacterArtMemory.forget(fileName)
+        CharacterArtMemory.forget(directory, fileName)
         return runCatching { safeFile(fileName)?.delete() == true }.getOrDefault(false)
     }
 
@@ -101,6 +108,14 @@ object CharacterArtMemory {
             ): Int = value.size.coerceAtLeast(1)
         }
 
+    private fun scopedKey(
+        directory: File,
+        fileName: String,
+    ): String {
+        val dirPath = runCatching { directory.canonicalPath }.getOrDefault(directory.absolutePath)
+        return "$dirPath/$fileName"
+    }
+
     fun peek(fileName: String?): ByteArray? = fileName?.let { cache.get(it)?.takeIf(ByteArray::isNotEmpty) }
 
     fun getOrLoad(
@@ -108,17 +123,35 @@ object CharacterArtMemory {
         fileName: String?,
     ): ByteArray? =
         fileName?.let { name ->
+            val dir = CharacterArtStore.directoryOf(filesDir)
+            val key = scopedKey(dir, name)
             (
-                cache.get(name) ?: CharacterArtStore(CharacterArtStore.directoryOf(filesDir)).load(name)
-                    .also { cache.put(name, it ?: MISS) }
+                cache.get(key) ?: CharacterArtStore(dir).load(name)
+                    .also { cache.put(key, it ?: MISS) }
             )?.takeIf(ByteArray::isNotEmpty)
         }
+
+    fun remember(
+        directory: File,
+        fileName: String,
+        bytes: ByteArray,
+    ) {
+        cache.put(scopedKey(directory, fileName), bytes)
+    }
 
     fun remember(
         fileName: String,
         bytes: ByteArray,
     ) {
         cache.put(fileName, bytes)
+    }
+
+    fun forget(
+        directory: File,
+        fileName: String,
+    ) {
+        cache.remove(scopedKey(directory, fileName))
+        cache.remove(fileName)
     }
 
     fun forget(fileName: String) {
@@ -162,7 +195,7 @@ internal fun decodeCharacterArt(
     }.getOrNull()
 
 @Suppress("CyclomaticComplexMethod")
-private fun applyExifOrientation(
+internal fun applyExifOrientation(
     bytes: ByteArray,
     bitmap: Bitmap,
 ): Bitmap {

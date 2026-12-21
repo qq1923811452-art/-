@@ -63,6 +63,9 @@ class LiteRtLmEmbeddingGemma2Engine(
     private val lock = ReentrantLock(true)
     private val priorityWaiters = AtomicInteger(0)
     private val activeInferences = AtomicInteger(0)
+
+    @Volatile
+    private var closePending = false
     private var npuEvidenceVerified = false
     internal var lastNpuEvidenceResult: NpuEvidenceStore.WriteResult? = null
     private var backendAvailability: LiteRtBackendAvailability? = null
@@ -136,7 +139,7 @@ class LiteRtLmEmbeddingGemma2Engine(
             }
         }
 
-    fun isUsable(): Boolean = lock.withLock { engine != null && selectedBackend != InferenceBackend.UNKNOWN }
+    fun isUsable(): Boolean = !closePending && lock.withLock { engine != null && selectedBackend != InferenceBackend.UNKNOWN }
 
     /** True while at least one infer() call is actively in flight or waiting on this engine. */
     fun isBusy(): Boolean = activeInferences.get() > 0
@@ -272,6 +275,7 @@ class LiteRtLmEmbeddingGemma2Engine(
         withContext(Dispatchers.IO) {
             lock.withLock {
                 check(engine == null) { "EmbeddingGemma 2 engine is already initialized." }
+                closePending = false
                 // Evidence validation hashes the installed APK and potentially a large model bundle.
                 // Keep it on Dispatchers.IO and defer it until initialization, never construction.
                 val evidenceVerified = npuModelCompatible && appContext.hasVerifiedNpuRuntimeManifest()
@@ -423,7 +427,9 @@ class LiteRtLmEmbeddingGemma2Engine(
                 )
                 EmbeddingBatch(vectors = collectedVectors, status = status)
             } finally {
-                activeInferences.decrementAndGet()
+                if (activeInferences.decrementAndGet() == 0 && closePending) {
+                    closeInternal()
+                }
             }
         }
 
@@ -436,6 +442,12 @@ class LiteRtLmEmbeddingGemma2Engine(
             require(items.isNotEmpty()) { "Multimodal embedding batch must not be empty." }
             val needsVision = items.any(MultimodalEmbeddingItem::containsImage)
             val needsAudio = items.any(MultimodalEmbeddingItem::containsAudio)
+            if (needsVision && !requestedModalities.enableVision) {
+                throw UnsupportedOperationException("Vision encoder is not enabled on this embedding engine.")
+            }
+            if (needsAudio && !requestedModalities.enableAudio) {
+                throw UnsupportedOperationException("Audio encoder is not enabled on this embedding engine.")
+            }
             activeInferences.incrementAndGet()
             EmbeddingEngineProcessHolder.noteActivity()
             try {
@@ -446,69 +458,24 @@ class LiteRtLmEmbeddingGemma2Engine(
                         normalize = true,
                         outputSize = EmbeddingGemma2TextPolicy.NATIVE_DIMENSIONS,
                     )
-                if (highPriority) priorityWaiters.incrementAndGet()
-                val outcome =
-                    try {
-                        lock.withLock {
-                            val active = checkNotNull(engine) { "LiteRT-LM embedding engine is not initialized." }
-                            if (needsVision && !activeCapabilities.visionReady) {
-                                throw UnsupportedOperationException("Vision encoder is not active on this embedding engine.")
+                val litertInputs =
+                    items.map { item ->
+                        item.parts.map { part ->
+                            when (part) {
+                                is EmbeddingInputPart.Text -> InputData.Text(part.text)
+                                is EmbeddingInputPart.Image -> InputData.Image(part.bytes)
+                                is EmbeddingInputPart.Audio -> InputData.Audio(part.wavBytes)
                             }
-                            if (needsAudio && !activeCapabilities.audioReady) {
-                                throw UnsupportedOperationException("Audio encoder is not active on this embedding engine.")
-                            }
-                            val litertInputs =
-                                items.map { item ->
-                                    item.parts.map { part ->
-                                        when (part) {
-                                            is EmbeddingInputPart.Text -> InputData.Text(part.text)
-                                            is EmbeddingInputPart.Image -> InputData.Image(part.bytes)
-                                            is EmbeddingInputPart.Audio -> InputData.Audio(part.wavBytes)
-                                        }
-                                    }
-                                }
-                            val responses =
-                                try {
-                                    active.computeEmbeddingBatch(litertInputs, options)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (error: Exception) {
-                                    logError(
-                                        "embedding.multimodal.failed",
-                                        failureDetail(selectedBackend, error, fallbackMessage = "multimodal inference failed"),
-                                    )
-                                    throw error
-                                }
-                            hasSuccessfulInference = true
-                            lastError = null
-                            val reported =
-                                EmbeddingRuntimeStatusPolicy.report(
-                                    selected = selectedBackend,
-                                    runtimeEvidenceVerified = npuEvidenceVerified,
-                                    activeInProcess = true,
-                                )
-                            val status =
-                                InferenceRuntimeStatus(
-                                    phase = if (fallbackReason == null) InferencePhase.READY else InferencePhase.FALLBACK,
-                                    modelId = EmbeddingGemma2TextPolicy.MODEL_ID,
-                                    backend = reported.backend,
-                                    runtimeId = runtimeId,
-                                    backendEvidence = reported.evidence,
-                                    acceleratorName = selectedBackend.name,
-                                    fallbackReason = fallbackReason,
-                                    lastExecutionMillis = null,
-                                )
-                            SubBatchOutcome(
-                                backend = selectedBackend,
-                                vectors = responses.map { response -> response.embedding.asList() },
-                                status = status,
-                                visionBackend = activeVisionBackend,
-                                audioBackend = activeAudioBackend,
-                            )
                         }
-                    } finally {
-                        if (highPriority) priorityWaiters.decrementAndGet()
                     }
+                val outcome =
+                    runMultimodalLocked(
+                        litertInputs = litertInputs,
+                        needsVision = needsVision,
+                        needsAudio = needsAudio,
+                        options = options,
+                        highPriority = highPriority,
+                    )
                 EmbeddingEngineProcessHolder.noteActivity()
                 val elapsedMillis = ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(0L)
                 val status = outcome.status.copy(lastExecutionMillis = elapsedMillis)
@@ -524,9 +491,138 @@ class LiteRtLmEmbeddingGemma2Engine(
                 )
                 EmbeddingBatch(vectors = outcome.vectors, status = status)
             } finally {
-                activeInferences.decrementAndGet()
+                if (activeInferences.decrementAndGet() == 0 && closePending) {
+                    closeInternal()
+                }
             }
         }
+
+    @Suppress(
+        "CyclomaticComplexMethod",
+        "LongMethod",
+        "LongParameterList",
+        "LoopWithTooManyJumpStatements",
+        "NestedBlockDepth",
+        "ReturnCount",
+        "ThrowsCount",
+        "TooGenericExceptionCaught",
+    )
+    private fun runMultimodalLocked(
+        litertInputs: List<List<InputData>>,
+        needsVision: Boolean,
+        needsAudio: Boolean,
+        options: EmbeddingOptions,
+        highPriority: Boolean,
+    ): SubBatchOutcome {
+        if (highPriority) priorityWaiters.incrementAndGet()
+        try {
+            return lock.withLock {
+                check(engine != null) { "LiteRT-LM embedding engine is not initialized." }
+                val startIndex = backendOrder.indexOf(selectedBackend).coerceAtLeast(0)
+                val failures = mutableListOf<String>()
+                fallbackReason?.let(failures::add)
+                var unsupportedOnly = true
+                for (index in startIndex until backendOrder.size) {
+                    val backend = backendOrder[index]
+                    var candidate = engine.takeIf { selectedBackend == backend }
+                    if (candidate == null) {
+                        clearActiveEngineLocked()
+                        candidate = initializeEngineForBackendLocked(backend, failures, isFallback = true)
+                        if (candidate == null) {
+                            unsupportedOnly = false
+                            continue
+                        }
+                    }
+                    val missingModality =
+                        when {
+                            needsVision && !activeCapabilities.visionReady ->
+                                "${backend.name}: Vision encoder is not active on this embedding engine."
+                            needsAudio && !activeCapabilities.audioReady ->
+                                "${backend.name}: Audio encoder is not active on this embedding engine."
+                            else -> null
+                        }
+                    if (missingModality != null) {
+                        failures += missingModality
+                        logWarn("embedding.multimodal.modality_unavailable", missingModality)
+                        if (index < backendOrder.lastIndex) {
+                            clearActiveEngineLocked()
+                        }
+                        continue
+                    }
+                    try {
+                        val responses = candidate.computeEmbeddingBatch(litertInputs, options)
+                        selectedBackend = backend
+                        engine = candidate
+                        hasSuccessfulInference = true
+                        fallbackReason =
+                            failures.takeIf { it.isNotEmpty() }?.joinToString("; ")
+                                ?.take(InferenceRuntimeStatus.MAX_DETAIL_LENGTH)
+                        lastError = null
+                        val reported =
+                            EmbeddingRuntimeStatusPolicy.report(
+                                selected = selectedBackend,
+                                runtimeEvidenceVerified = npuEvidenceVerified,
+                                activeInProcess = true,
+                            )
+                        val status =
+                            InferenceRuntimeStatus(
+                                phase = if (fallbackReason == null) InferencePhase.READY else InferencePhase.FALLBACK,
+                                modelId = EmbeddingGemma2TextPolicy.MODEL_ID,
+                                backend = reported.backend,
+                                runtimeId = runtimeId,
+                                backendEvidence = reported.evidence,
+                                acceleratorName = selectedBackend.name,
+                                fallbackReason = fallbackReason,
+                                lastExecutionMillis = null,
+                            )
+                        return@withLock SubBatchOutcome(
+                            backend = backend,
+                            vectors = responses.map { response -> response.embedding.asList() },
+                            status = status,
+                            visionBackend = activeVisionBackend,
+                            audioBackend = activeAudioBackend,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        logWarn("embedding.multimodal.cancelled", "backend=${backend.name}")
+                        throw cancelled
+                    } catch (error: Exception) {
+                        unsupportedOnly = false
+                        val reason = failureDetail(backend, error, fallbackMessage = "multimodal inference failed")
+                        failures += reason
+                        logError("embedding.multimodal.failed", reason)
+                        clearActiveEngineLocked()
+                    } catch (error: LinkageError) {
+                        unsupportedOnly = false
+                        val reason = "${backend.name}: native runtime unavailable (${error::class.java.simpleName})"
+                        failures += reason
+                        logError("embedding.multimodal.failed", reason)
+                        clearActiveEngineLocked()
+                    }
+                }
+                val message =
+                    "EmbeddingGemma 2 multimodal inference failed on all configured backends: ${failures.joinToString("; ")}"
+                        .take(InferenceRuntimeStatus.MAX_DETAIL_LENGTH)
+                if (unsupportedOnly) {
+                    throw UnsupportedOperationException(message)
+                }
+                lastError = message
+                logError("embedding.multimodal.all_backends_failed", message)
+                throw IllegalStateException(message)
+            }
+        } finally {
+            if (highPriority) priorityWaiters.decrementAndGet()
+        }
+    }
+
+    private fun clearActiveEngineLocked() {
+        runCatching { engine?.close() }
+            .onFailure { logWarn("embedding.engine.close.failed", it::class.java.simpleName) }
+        engine = null
+        selectedBackend = InferenceBackend.UNKNOWN
+        activeCapabilities = EmbeddingModalityCapabilities()
+        activeVisionBackend = null
+        activeAudioBackend = null
+    }
 
     private data class SubBatchOutcome(
         val backend: InferenceBackend,
@@ -860,7 +956,18 @@ class LiteRtLmEmbeddingGemma2Engine(
         }
 
     override fun close() {
+        closePending = true
+        if (activeInferences.get() > 0) {
+            logInfo("embedding.engine.close.deferred", "activeInferences=${activeInferences.get()}")
+            return
+        }
+        closeInternal()
+    }
+
+    private fun closeInternal() {
         lock.withLock {
+            if (activeInferences.get() > 0) return
+            val hadEngine = engine != null || selectedBackend != InferenceBackend.UNKNOWN
             runCatching { engine?.close() }.onFailure { logWarn("embedding.engine.close.failed", it::class.java.simpleName) }
             engine = null
             selectedBackend = InferenceBackend.UNKNOWN
@@ -870,7 +977,10 @@ class LiteRtLmEmbeddingGemma2Engine(
             activeCapabilities = EmbeddingModalityCapabilities()
             activeVisionBackend = null
             activeAudioBackend = null
-            logInfo("embedding.engine.closed")
+            closePending = false
+            if (hadEngine) {
+                logInfo("embedding.engine.closed")
+            }
         }
     }
 

@@ -1,16 +1,12 @@
 package com.mistbell.tavern.v3.feature.settings
 
 import android.content.Context
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,14 +15,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mistbell.tavern.v3.R
 import com.mistbell.tavern.v3.core.diagnostics.DiagnosticLogStore
 import com.mistbell.tavern.v3.core.security.AndroidKeystoreMemoryCredentialStore
 import com.mistbell.tavern.v3.feature.chat.ChatMemoryApiSettingsSection
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
+import com.mistbell.tavern.v3.ui.tavern.TavernSubScreenScaffold
 import com.mistbell.tavern.v3.ui.tavern.rememberTavernScrollState
 
 /** Memory extraction endpoint and credential, independent from the chat API. */
 @Suppress("FunctionNaming", "LongMethod")
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MemorySettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -52,21 +51,20 @@ fun MemorySettingsScreen(onBack: () -> Unit) {
     }
     var status by remember { mutableStateOf("") }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("记忆整理 API") },
-                navigationIcon = { TextButton(onClick = onBack) { Text("‹ 返回") } },
-            )
-        },
-    ) { padding ->
+    TavernSubScreenScaffold(
+        title = "记忆整理 API",
+        subtitle = "独立抽取模型与凭据",
+        backgroundDrawable = R.drawable.bg_memory,
+        onBack = onBack,
+    ) {
         Column(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .padding(padding)
                     .verticalScroll(rememberTavernScrollState("memory_settings"))
-                    .padding(16.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ChatMemoryApiSettingsSection(
                 settings = settings,
@@ -87,7 +85,15 @@ fun MemorySettingsScreen(onBack: () -> Unit) {
                     settings.edit().putBoolean("memory_extraction_enabled", enabled).apply()
                 },
             )
-            Text(status, style = MaterialTheme.typography.bodySmall)
+            if (status.isNotBlank()) {
+                Text(
+                    text = status,
+                    color = TavernPalette.PurpleSoft,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
         }
     }
 }

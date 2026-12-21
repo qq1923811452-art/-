@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,6 +27,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.mistbell.tavern.v3.ui.tavern.TavernPill
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -66,12 +65,16 @@ internal fun ColumnScope.chatConversationPane(
                 )
             }
             if (pane.historyReady && scroll.showReturnToBottom) {
-                TextButton(
+                TavernPill(
+                    label = "回到底部 ↓",
+                    filled = true,
                     onClick = scroll.onReturnToBottom,
                     modifier =
-                        Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
                             .testTag("conversation-bottom"),
-                ) { Text("回到底部 ↓") }
+                )
             }
         }
     }

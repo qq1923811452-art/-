@@ -12,17 +12,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -31,6 +37,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mistbell.tavern.v3.R
+import com.mistbell.tavern.v3.ui.TavernBackground
 
 /** Corner radii used everywhere, so cards stop disagreeing with each other. */
 object TavernShape {
@@ -167,8 +175,8 @@ fun TavernNavRow(
     }
 }
 
-/** Filled (primary) or glass (secondary) pill; the only two button looks in the app. */
-@Suppress("FunctionNaming", "LongParameterList")
+/** Filled (primary), danger (destructive), or glass (secondary) pill. */
+@Suppress("CyclomaticComplexMethod", "FunctionNaming", "LongMethod", "LongParameterList")
 @Composable
 fun TavernPill(
     label: String,
@@ -176,22 +184,42 @@ fun TavernPill(
     modifier: Modifier = Modifier,
     glyph: TavernGlyphName? = null,
     filled: Boolean = false,
+    danger: Boolean = false,
     enabled: Boolean = true,
     contentDescription: String? = null,
 ) {
     val shape = TavernShape.Pill
     val background =
-        if (filled) {
-            Brush.horizontalGradient(listOf(TavernPalette.Fab, TavernPalette.PurpleDeep))
-        } else {
-            Brush.horizontalGradient(listOf(TavernPalette.GlassStrong, TavernPalette.Glass))
+        when {
+            danger && filled ->
+                Brush.horizontalGradient(listOf(TavernPalette.Danger, Color(0xFFB3384C)))
+            danger ->
+                Brush.horizontalGradient(listOf(Color(0x38FF6B7F), Color(0x22FF6B7F)))
+            filled ->
+                Brush.horizontalGradient(listOf(TavernPalette.Fab, TavernPalette.PurpleDeep))
+            else ->
+                Brush.horizontalGradient(listOf(TavernPalette.GlassStrong, TavernPalette.Glass))
+        }
+    val borderColor =
+        when {
+            danger && filled -> Color.Transparent
+            danger -> TavernPalette.Danger.copy(alpha = 0.55f)
+            filled -> Color.Transparent
+            else -> TavernPalette.Border
+        }
+    val contentColor =
+        when {
+            filled -> Color.White
+            danger -> TavernPalette.Danger
+            else -> TavernPalette.TextSecondary
         }
     Row(
         modifier =
             modifier
+                .alpha(if (enabled) 1f else 0.42f)
                 .clip(shape)
                 .background(brush = background, shape = shape)
-                .border(1.dp, if (filled) Color.Transparent else TavernPalette.Border, shape)
+                .border(1.dp, borderColor, shape)
                 .clickable(
                     enabled = enabled,
                     onClickLabel = contentDescription ?: label,
@@ -206,15 +234,15 @@ fun TavernPill(
             TavernGlyph(
                 name = glyph,
                 modifier = Modifier.size(if (filled) 16.dp else 15.dp),
-                tint = if (filled) Color.White else TavernPalette.TextSecondary,
+                tint = contentColor,
                 strokeWidth = 2.dp,
             )
         }
         Text(
             text = label,
-            color = if (filled) Color.White else TavernPalette.TextSecondary,
+            color = contentColor,
             fontSize = 13.sp,
-            fontWeight = if (filled) FontWeight.SemiBold else FontWeight.Medium,
+            fontWeight = if (filled || danger) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
         )
     }
@@ -334,6 +362,7 @@ fun TavernDialogActions(
     dismissLabel: String = "取消",
     onDismiss: () -> Unit,
     confirmEnabled: Boolean = true,
+    dangerConfirm: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
@@ -341,7 +370,97 @@ fun TavernDialogActions(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TavernPill(label = dismissLabel, onClick = onDismiss)
-        TavernPill(label = confirmLabel, onClick = onConfirm, filled = true, enabled = confirmEnabled)
+        TavernPill(
+            label = confirmLabel,
+            onClick = onConfirm,
+            filled = true,
+            danger = dangerConfirm,
+            enabled = confirmEnabled,
+        )
+    }
+}
+
+/** Shared dark-glass colors for OutlinedTextField across settings, editors, and dialogs. */
+@Composable
+fun tavernTextFieldColors(): TextFieldColors =
+    OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = TavernPalette.Purple,
+        unfocusedBorderColor = TavernPalette.BorderStrong,
+        errorBorderColor = TavernPalette.Danger,
+        focusedLabelColor = TavernPalette.PurpleSoft,
+        unfocusedLabelColor = TavernPalette.TextSecondary,
+        focusedTextColor = TavernPalette.TextPrimary,
+        unfocusedTextColor = TavernPalette.TextPrimary,
+        disabledTextColor = TavernPalette.TextSecondary,
+        cursorColor = TavernPalette.Purple,
+        focusedContainerColor = Color(0x40120A1B),
+        unfocusedContainerColor = Color(0x30120A1B),
+        focusedPlaceholderColor = TavernPalette.TextTertiary,
+        unfocusedPlaceholderColor = TavernPalette.TextTertiary,
+    )
+
+/**
+ * Unified Night-Tavern sub-screen frame: full-bleed artwork backdrop, edge-to-edge status/nav
+ * insets, circular back button, serif title header, and optional trailing actions.
+ */
+@Suppress("FunctionNaming", "LongParameterList")
+@Composable
+fun TavernSubScreenScaffold(
+    title: String,
+    subtitle: String? = null,
+    onBack: () -> Unit,
+    backgroundDrawable: Int = R.drawable.bg_settings,
+    trailing: @Composable () -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    TavernBackground(
+        drawable = backgroundDrawable,
+        topAlpha = 0.56f,
+        middleAlpha = 0.68f,
+        bottomAlpha = 0.88f,
+    ) {
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+        ) {
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TavernIconButton(
+                    glyph = TavernGlyphName.Back,
+                    onClick = onBack,
+                    contentDescription = "返回",
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        color = TavernPalette.TextPrimary,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Serif,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 22.sp,
+                        maxLines = 1,
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            color = TavernPalette.TextTertiary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                trailing()
+            }
+            content()
+        }
     }
 }
 

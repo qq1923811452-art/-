@@ -51,6 +51,7 @@ import com.mistbell.tavern.v3.ui.tavern.TavernPill
 import com.mistbell.tavern.v3.ui.tavern.TavernSectionLabel
 import com.mistbell.tavern.v3.ui.tavern.TavernShape
 import com.mistbell.tavern.v3.ui.tavern.TavernSheetHeader
+import com.mistbell.tavern.v3.ui.tavern.tavernTextFieldColors
 
 private const val SELECTED_ALPHA = 0.12f
 private const val DANGER_BORDER_ALPHA = 0.35f
@@ -203,6 +204,8 @@ internal fun ChatSessionSettingsSheet(
                                 modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
                                 minLines = 3,
                                 maxLines = 8,
+                                shape = TavernShape.CardSmall,
+                                colors = tavernTextFieldColors(),
                                 placeholder = { Text("例如：保持克制，多描写动作与场景。") },
                             )
                             TavernPill(

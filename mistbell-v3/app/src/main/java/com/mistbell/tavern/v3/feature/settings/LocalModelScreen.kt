@@ -7,27 +7,29 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mistbell.tavern.v3.core.inference.BackendEvidence
 import com.mistbell.tavern.v3.core.inference.InferenceBackend
 import com.mistbell.tavern.v3.core.inference.InferencePhase
 import com.mistbell.tavern.v3.core.inference.InferenceRuntimeStatus
+import com.mistbell.tavern.v3.ui.tavern.TavernGlassCard
+import com.mistbell.tavern.v3.ui.tavern.TavernPalette
+import com.mistbell.tavern.v3.ui.tavern.TavernPill
+import com.mistbell.tavern.v3.ui.tavern.TavernSectionLabel
+import com.mistbell.tavern.v3.ui.tavern.TavernSubScreenScaffold
 import com.mistbell.tavern.v3.ui.tavern.rememberTavernScrollState
 
 /** Compact page for the on-device embedding model and NPU diagnostics. */
 @Suppress("FunctionNaming", "LongParameterList", "LongMethod")
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LocalModelScreen(
     inferenceStatus: InferenceRuntimeStatus,
@@ -48,87 +50,185 @@ fun LocalModelScreen(
     onExportLogs: () -> Unit,
     onBack: () -> Unit,
 ) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("模型与 NPU") },
-                navigationIcon = { TextButton(onClick = onBack) { Text("‹ 返回") } },
-            )
-        },
-    ) { padding ->
+    TavernSubScreenScaffold(
+        title = "模型与 NPU",
+        subtitle = "本地 EmbeddingGemma 2 与硬件加速诊断",
+        onBack = onBack,
+    ) {
         Column(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .padding(padding)
                     .verticalScroll(rememberTavernScrollState("local_model"))
-                    .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ModelStatusBlock(inferenceStatus)
-            if (operationMessage.isNotBlank()) {
-                Text(operationMessage, style = MaterialTheme.typography.bodySmall)
-            }
-            Button(
-                onClick = { onSelectModelProfile(false) },
-                enabled = !operationBusy,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (qualcommModelSelected) "使用通用版" else "✓ 通用版")
-            }
-            Button(
-                onClick = { onSelectModelProfile(true) },
-                enabled = !operationBusy,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (qualcommModelSelected) "✓ Qualcomm SM8650 专用版" else "使用 Qualcomm SM8650 专用版")
-            }
-            Text("向量维度：$selectedEmbeddingDimensions", style = MaterialTheme.typography.bodyMedium)
-            Button(
-                onClick = onCycleEmbeddingDimensions,
-                enabled = !operationBusy,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("切换向量维度")
-            }
-            Button(onClick = onDownloadModel, enabled = !operationBusy, modifier = Modifier.fillMaxWidth()) {
-                Text("下载 / 重新下载 EmbeddingGemma 2")
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("允许自定义模型", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "默认只接受官方 SHA-256；打开后可导入自制或量化模型",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+            TavernSectionLabel("运行状态")
+            TavernGlassCard(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ModelStatusBlock(inferenceStatus)
+                    if (operationMessage.isNotBlank()) {
+                        Text(
+                            text = operationMessage,
+                            color = TavernPalette.PurpleSoft,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
                 }
-                Switch(checked = allowCustomModel, onCheckedChange = onAllowCustomModelChange)
             }
-            Button(onClick = onImportModel, enabled = !operationBusy, modifier = Modifier.fillMaxWidth()) {
-                Text("从文件导入 .litertlm")
+
+            TavernSectionLabel("模型包与向量维度")
+            TavernGlassCard(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TavernPill(
+                            label = if (qualcommModelSelected) "通用版" else "✓ 通用版",
+                            onClick = { onSelectModelProfile(false) },
+                            filled = !qualcommModelSelected,
+                            enabled = !operationBusy,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TavernPill(
+                            label = if (qualcommModelSelected) "✓ SM8650 专用" else "SM8650 专用",
+                            onClick = { onSelectModelProfile(true) },
+                            filled = qualcommModelSelected,
+                            enabled = !operationBusy,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "输出向量维度：$selectedEmbeddingDimensions",
+                                color = TavernPalette.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "支持 MRL 维度切换（变更后会自动重建索引）",
+                                color = TavernPalette.TextTertiary,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        TavernPill(
+                            label = "切换维度",
+                            onClick = onCycleEmbeddingDimensions,
+                            enabled = !operationBusy,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "允许自定义模型",
+                                color = TavernPalette.TextPrimary,
+                                fontSize = 14.sp,
+                            )
+                            Text(
+                                text = "默认只接受官方 SHA-256；打开后可导入自制或量化模型",
+                                color = TavernPalette.TextTertiary,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                        Switch(
+                            checked = allowCustomModel,
+                            onCheckedChange = onAllowCustomModelChange,
+                            colors =
+                                SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = TavernPalette.Purple,
+                                    uncheckedThumbColor = TavernPalette.TextSecondary,
+                                    uncheckedTrackColor = TavernPalette.GlassHover,
+                                ),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TavernPill(
+                            label = "下载 / 重下模型",
+                            onClick = onDownloadModel,
+                            filled = true,
+                            enabled = !operationBusy,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TavernPill(
+                            label = "导入 .litertlm",
+                            onClick = onImportModel,
+                            enabled = !operationBusy,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
-            Button(onClick = onRunEmbeddingTest, enabled = !operationBusy, modifier = Modifier.fillMaxWidth()) {
-                Text("初始化后执行真实向量测试")
-            }
-            Button(onClick = onRunNpuDiagnosticProbe, enabled = !operationBusy, modifier = Modifier.fillMaxWidth()) {
-                Text("运行 NPU 输入长度矩阵")
-            }
-            Button(
-                onClick = onRunAlternateBackendBenchmark,
-                enabled = !operationBusy,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("实验：GPU / CPU 基准")
-            }
-            Button(onClick = onExportNpuEvidence, modifier = Modifier.fillMaxWidth()) {
-                Text("导出 NPU 证据")
-            }
-            Button(onClick = onExportLogs, modifier = Modifier.fillMaxWidth()) {
-                Text("导出诊断日志")
+
+            TavernSectionLabel("诊断与基准")
+            TavernGlassCard(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TavernPill(
+                        label = "初始化后执行真实向量测试",
+                        onClick = onRunEmbeddingTest,
+                        filled = true,
+                        enabled = !operationBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TavernPill(
+                            label = "NPU 长度矩阵",
+                            onClick = onRunNpuDiagnosticProbe,
+                            enabled = !operationBusy,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TavernPill(
+                            label = "GPU / CPU 基准",
+                            onClick = onRunAlternateBackendBenchmark,
+                            enabled = !operationBusy,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TavernPill(
+                            label = "导出 NPU 证据",
+                            onClick = onExportNpuEvidence,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TavernPill(
+                            label = "导出诊断日志",
+                            onClick = onExportLogs,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
         }
     }
@@ -137,7 +237,6 @@ fun LocalModelScreen(
 @Suppress("FunctionNaming", "CyclomaticComplexMethod", "LongMethod")
 @Composable
 private fun ModelStatusBlock(status: InferenceRuntimeStatus) {
-    // A verified runtime that has not run in this process is not the same as an unverified one.
     val evidenceVerified =
         status.backendEvidence == BackendEvidence.RUNTIME_REPORTED ||
             status.backendEvidence == BackendEvidence.DEVICE_VERIFIED
@@ -160,34 +259,38 @@ private fun ModelStatusBlock(status: InferenceRuntimeStatus) {
             InferencePhase.FALLBACK -> "已回退"
             InferencePhase.FAILED -> "初始化/推理失败"
         }
+    val evidence =
+        when (status.backendEvidence) {
+            BackendEvidence.NOT_AVAILABLE -> "未验证"
+            BackendEvidence.CONFIGURED_ONLY -> "仅配置成功，未独立确认硬件调用"
+            BackendEvidence.RUNTIME_REPORTED ->
+                when {
+                    status.backend == InferenceBackend.NPU -> "运行时证据已验证（本次启动已执行）"
+                    status.phase == InferencePhase.FAILED -> "运行时证据已验证；上次执行失败"
+                    else -> "运行时证据已验证，本次启动尚未执行"
+                }
+            BackendEvidence.DEVICE_VERIFIED -> "设备侧证据确认"
+        }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("本地 Embedding / NPU 状态", style = MaterialTheme.typography.titleMedium)
-        Text("$phase · 实际后端：$backend", style = MaterialTheme.typography.bodyMedium)
-        val evidence =
-            when (status.backendEvidence) {
-                BackendEvidence.NOT_AVAILABLE -> "未验证"
-                BackendEvidence.CONFIGURED_ONLY -> "仅配置成功，未独立确认硬件调用"
-                BackendEvidence.RUNTIME_REPORTED ->
-                    when {
-                        status.backend == InferenceBackend.NPU -> "运行时证据已验证（本次启动已执行）"
-                        status.phase == InferencePhase.FAILED -> "运行时证据已验证；上次执行失败"
-                        else -> "运行时证据已验证，本次启动尚未执行"
-                    }
-                BackendEvidence.DEVICE_VERIFIED -> "设备侧证据确认"
-            }
-        Text("实际验证：$evidence", style = MaterialTheme.typography.bodySmall)
-        status.modelId?.let { Text("模型：$it", style = MaterialTheme.typography.bodySmall) }
+        Text(
+            text = "$phase · 实际后端：$backend",
+            color = TavernPalette.TextPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text("实际验证：$evidence", color = TavernPalette.TextSecondary, fontSize = 12.sp)
+        status.modelId?.let { Text("模型：$it", color = TavernPalette.TextTertiary, fontSize = 12.sp) }
         status.acceleratorName?.let {
-            Text("配置后端：$it", style = MaterialTheme.typography.bodySmall)
+            Text("配置后端：$it", color = TavernPalette.TextTertiary, fontSize = 12.sp)
         }
         status.lastExecutionMillis?.let {
-            Text("最近耗时：$it ms", style = MaterialTheme.typography.bodySmall)
+            Text("最近耗时：$it ms", color = TavernPalette.TextTertiary, fontSize = 12.sp)
         }
         status.fallbackReason?.let {
-            Text("回退原因：$it", style = MaterialTheme.typography.bodySmall)
+            Text("回退原因：$it", color = TavernPalette.Warm, fontSize = 12.sp)
         }
         status.lastError?.let {
-            Text("错误：$it", style = MaterialTheme.typography.bodySmall)
+            Text("错误：$it", color = TavernPalette.Danger, fontSize = 12.sp)
         }
     }
 }

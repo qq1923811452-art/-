@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.util.Base64
+import java.util.zip.Deflater
 
 class PngCharacterCardCodecTest {
     private val json = """{"name":"Luna","description":"moon"}"""
@@ -33,6 +34,29 @@ class PngCharacterCardCodecTest {
         assertFalse(PngCharacterCardCodec.isPng("not a png".toByteArray()))
         assertNull(PngCharacterCardCodec.extractCardJson("not a png".toByteArray()))
         assertNull(PngCharacterCardCodec.extractCardJson(png()))
+    }
+
+    @Test
+    fun readsCompressedZtxtAndFallsBackFromCorruptCcv3ToValidChara() {
+        val ztxt = compressedZtxtChunk("chara", "\uFEFF$json")
+        assertEquals(json, PngCharacterCardCodec.extractCardJson(png(ztxt)))
+
+        val mixed = png(textChunk("ccv3", "not-json"), textChunk("chara", json))
+        assertEquals(json, PngCharacterCardCodec.extractCardJson(mixed))
+    }
+
+    private fun compressedZtxtChunk(
+        keyword: String,
+        text: String,
+    ): ByteArray {
+        val raw = base64(text)
+        val deflater = Deflater()
+        deflater.setInput(raw)
+        deflater.finish()
+        val out = ByteArray(raw.size + 64)
+        val len = deflater.deflate(out)
+        deflater.end()
+        return chunk("zTXt", keyword.toByteArray(Charsets.ISO_8859_1) + byteArrayOf(0, 0) + out.copyOf(len))
     }
 
     private fun png(vararg chunks: ByteArray): ByteArray {

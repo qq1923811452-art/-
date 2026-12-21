@@ -48,4 +48,17 @@ object MemoryScopeId {
         val identity = "role:${roleId.length}:$roleId"
         return UUID.nameUUIDFromBytes(identity.toByteArray(Charsets.UTF_8)).toString()
     }
+
+    /**
+     * Conversation-scoped identity for group chats.
+     *
+     * Distinct from [forRoleAndConversation] so importing a group archive into an existing 1-on-1
+     * session never collides with a legacy 1-on-1 migration tombstone, and changing active role
+     * never orphans a group chat's memory.
+     */
+    fun forGroupConversation(conversationId: String): String {
+        require(conversationId.isNotBlank()) { "Conversation ID must not be blank." }
+        val identity = "group:${conversationId.length}:$conversationId"
+        return UUID.nameUUIDFromBytes(identity.toByteArray(Charsets.UTF_8)).toString()
+    }
 }

@@ -1254,6 +1254,7 @@ object VectorSnapshotCodec {
  */
 object VectorSnapshotCache {
     private const val CAPACITY = 4
+    private const val VERIFIED_CAPACITY = 32
 
     private data class CacheKey(
         val canonicalPath: String,
@@ -1271,7 +1272,10 @@ object VectorSnapshotCache {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, VectorSnapshot>?): Boolean = size > CAPACITY
         }
 
-    private val verifiedFiles = HashSet<CacheKey>()
+    private val verifiedFiles =
+        object : LinkedHashMap<CacheKey, Boolean>(VERIFIED_CAPACITY, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, Boolean>?): Boolean = size > VERIFIED_CAPACITY
+        }
 
     @Suppress("ReturnCount")
     fun loadOrMap(file: File): VectorSnapshot {
@@ -1313,8 +1317,11 @@ object VectorSnapshotCache {
                         .filter { it.canonicalPath == afterKey.canonicalPath && it != afterKey }
                         .toList()
                         .forEach(entries::remove)
-                    verifiedFiles.removeAll { it.canonicalPath == afterKey.canonicalPath && it != afterKey }
-                    verifiedFiles.add(afterKey)
+                    verifiedFiles.keys
+                        .filter { it.canonicalPath == afterKey.canonicalPath && it != afterKey }
+                        .toList()
+                        .forEach(verifiedFiles::remove)
+                    verifiedFiles[afterKey] = true
                     entries[afterKey] = snapshot
                 }
             }
@@ -1327,7 +1334,7 @@ object VectorSnapshotCache {
         val path = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
         generations.computeIfAbsent(path) { AtomicLong(0L) }.incrementAndGet()
         entries.keys.filter { it.canonicalPath == path }.toList().forEach(entries::remove)
-        verifiedFiles.removeAll { it.canonicalPath == path }
+        verifiedFiles.keys.filter { it.canonicalPath == path }.toList().forEach(verifiedFiles::remove)
     }
 
     @Synchronized

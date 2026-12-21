@@ -11,6 +11,13 @@ import com.mistbell.tavern.v3.feature.worldbook.WorldBookEntry
 import com.mistbell.tavern.v3.feature.worldbook.WorldBookParser
 import java.security.MessageDigest
 
+internal data class ChatWorldBookActivationOutcome(
+    val report: WorldBookActivationReport,
+    val allEntries: List<WorldBookEntry>,
+    val effectiveBudget: Int,
+    val usedChars: Int,
+)
+
 /**
  * Owns the existing per-turn worldbook activation and activation-state persistence.
  */
@@ -18,32 +25,37 @@ internal class ChatWorldBookActivationCoordinator(
     private val settings: SharedPreferences,
     private val diagnosticStore: DiagnosticLogStore,
 ) {
+    @Suppress("LongParameterList")
     fun activate(
         localEntries: List<WorldBookEntry>,
         selectedCard: CharacterCard?,
+        selectedCardId: String = "",
         scanText: String,
         recentTexts: List<String>,
         state: WorldBookActivationState,
         stateKey: String,
+        persistState: Boolean = true,
         onBudgetExceeded: (Int) -> Unit,
-    ): WorldBookActivationReport {
+    ): ChatWorldBookActivationOutcome {
         val effectiveBudget =
             settings
                 .getIntCompat("worldbook_max_chars", LocalWorldBookService.DEFAULT_MAX_BUDGET)
                 .coerceIn(LocalWorldBookService.MIN_MAX_BUDGET, LocalWorldBookService.MAX_MAX_BUDGET)
+        val allEntries = localEntries + embeddedEntries(selectedCard, selectedCardId)
         val report =
             LocalWorldBookService().activateEntriesWithReport(
-                entries = localEntries + embeddedEntries(selectedCard),
+                entries = allEntries,
                 scanText = scanText,
                 recentTexts = recentTexts,
                 maxDepth = recentTexts.size.coerceAtLeast(LocalWorldBookService.DEFAULT_SCAN_DEPTH),
                 maxBudget = effectiveBudget,
                 state = state,
             )
+        val usedChars = report.activatedEntries.sumOf { it.entry.content.length }
         diagnosticStore.info(
             "worldbook.activated",
             "count=${report.activatedEntries.size}; " +
-                "chars=${report.activatedEntries.sumOf { it.entry.content.length }}; " +
+                "chars=$usedChars; " +
                 "effectiveBudget=$effectiveBudget; dropped=${report.droppedByBudget}; source=${localEntries.size}",
         )
         if (report.droppedByBudget > 0) {
@@ -53,28 +65,37 @@ internal class ChatWorldBookActivationCoordinator(
             )
             onBudgetExceeded(report.droppedByBudget)
         }
-        runCatching {
-            val stateJson =
-                org.json.JSONObject()
-                    .put("turn", state.turn)
-                    .put("lastActivatedTurn", org.json.JSONObject(state.lastActivatedTurn.mapValues { it.value as Any }))
-                    .put("stickyUntilTurn", org.json.JSONObject(state.stickyUntilTurn.mapValues { it.value as Any }))
-                    .put("delayedUntilTurn", org.json.JSONObject(state.delayedUntilTurn.mapValues { it.value as Any }))
-            settings.edit().putString(stateKey, stateJson.toString()).apply()
-        }.onFailure { error ->
-            diagnosticStore.warn(
-                "worldbook.state_persist_failed",
-                "reason=${error::class.java.simpleName}",
-            )
+        if (persistState) {
+            runCatching {
+                val stateJson =
+                    org.json.JSONObject()
+                        .put("turn", state.turn)
+                        .put("lastActivatedTurn", org.json.JSONObject(state.lastActivatedTurn.mapValues { it.value as Any }))
+                        .put("stickyUntilTurn", org.json.JSONObject(state.stickyUntilTurn.mapValues { it.value as Any }))
+                        .put("delayedUntilTurn", org.json.JSONObject(state.delayedUntilTurn.mapValues { it.value as Any }))
+                settings.edit().putString(stateKey, stateJson.toString()).apply()
+            }.onFailure { error ->
+                diagnosticStore.warn(
+                    "worldbook.state_persist_failed",
+                    "reason=${error::class.java.simpleName}",
+                )
+            }
         }
-        return report
+        return ChatWorldBookActivationOutcome(
+            report = report,
+            allEntries = allEntries,
+            effectiveBudget = effectiveBudget,
+            usedChars = usedChars,
+        )
     }
 
-    private fun embeddedEntries(selectedCard: CharacterCard?): List<WorldBookEntry> =
-        selectedCard?.let(CharacterBookEntryCache::entries).orEmpty()
+    internal fun embeddedEntries(
+        selectedCard: CharacterCard?,
+        selectedCardId: String = "",
+    ): List<WorldBookEntry> = selectedCard?.let { card -> CharacterBookEntryCache.entries(card, selectedCardId) }.orEmpty()
 }
 
-/** Parses a character's embedded worldbook once per (cardName, rawJson) with deterministic bookId. */
+/** Parses a character's embedded worldbook once per (cardKey, rawJson) with deterministic bookId. */
 private object CharacterBookEntryCache {
     private const val MAX_ENTRIES = 8
     private const val CACHE_LOAD_FACTOR = 0.75f
@@ -87,20 +108,24 @@ private object CharacterBookEntryCache {
         }
 
     @Synchronized
-    fun entries(card: CharacterCard): List<WorldBookEntry> {
+    fun entries(
+        card: CharacterCard,
+        cardId: String,
+    ): List<WorldBookEntry> {
         val raw = card.characterBookJson?.takeIf(String::isNotBlank) ?: return emptyList()
-        val key = card.name to raw
+        val scopeKey = cardId.trim().ifEmpty { card.name }
+        val key = scopeKey to raw
         return cache[key] ?: run {
             val bookHash =
                 MessageDigest.getInstance("SHA-256")
                     .digest(raw.toByteArray(Charsets.UTF_8))
                     .joinToString("") { "%02x".format(it) }
                     .take(BOOK_HASH_CHARS)
-            val stableBookId = "character-book:${card.name}:$bookHash"
+            val stableBookId = "character-book:$scopeKey:$bookHash"
             runCatching {
                 WorldBookParser.parse(raw, "角色卡：${card.name}")?.entries.orEmpty().map { entry ->
                     entry.copy(
-                        id = "character-book:${card.name}:${entry.id}",
+                        id = "character-book:$scopeKey:${entry.id}",
                         bookId = stableBookId,
                     )
                 }

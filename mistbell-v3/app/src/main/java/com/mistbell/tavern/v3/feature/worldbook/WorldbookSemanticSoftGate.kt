@@ -165,7 +165,9 @@ object WorldbookSemanticSoftGate {
     }
 
     private fun eligible(candidates: List<WorldBookEntry>): List<WorldBookEntry> =
-        candidates.filter { entry -> !entry.disable && !entry.constant && entry.content.isNotBlank() }
+        candidates.filter { entry ->
+            !entry.disable && !entry.constant && entry.probability > 0.0 && entry.content.isNotBlank()
+        }
 
     private fun prepareEntries(
         eligible: List<WorldBookEntry>,

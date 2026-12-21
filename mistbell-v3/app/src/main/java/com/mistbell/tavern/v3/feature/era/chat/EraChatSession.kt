@@ -147,7 +147,12 @@ internal class EraChatSession(
     }
 
     fun switchBranch(branch: EraSaveBranch) {
-        flushPendingMemoryAsync()
+        val pendingEpisode = consolidator.flushIfWorthSaving()
+        val previousMem = memory
+        memory = null
+        if (previousMem != null) {
+            scope.launch(Dispatchers.IO) { previousMem.flushAndClose(pendingEpisode) }
+        }
         cancel()
         attachBranch(branch)
     }
@@ -190,7 +195,8 @@ internal class EraChatSession(
         observedDate: String? = null,
         observedClock: String? = null,
     ) {
-        flushPendingMemoryAsync()
+        // Reloading an earlier save discards the current timeline buffer; never flush discarded turns into the reloaded branch.
+        consolidator.clear()
         cancel()
         val targetBranch = branchStore.resolveBranchForLoad(gameKey, saveSlot, observedDate, observedClock)
         if (saveSlot == null) {
@@ -317,12 +323,19 @@ internal class EraChatSession(
     }
 
     fun close() {
-        flushPendingMemoryAsync()
+        val pendingEpisode = consolidator.flushIfWorthSaving()
+        val previousMem = memory
+        memory = null
         cancel()
         runCatching { repo?.close() }
-        runCatching { memory?.close() }
         repo = null
-        memory = null
+        if (previousMem != null) {
+            // Run on an independent daemon thread so cancelling the UI CoroutineScope cannot drop the flush.
+            Thread({ previousMem.flushAndClose(pendingEpisode) }, "era-memory-flush").apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 
     fun sendUserMessage(
@@ -910,14 +923,6 @@ internal class EraChatSession(
                 appendLine("--- #${idx + 1} [${msg.role.name}] (${msg.content.length} 字) ---")
                 appendLine(msg.content)
             }
-        }
-    }
-
-    private fun flushPendingMemoryAsync() {
-        val pendingEpisode = consolidator.flushIfWorthSaving() ?: return
-        val targetMem = memory ?: return
-        scope.launch(Dispatchers.IO) {
-            targetMem.saveConsolidatedEpisodes(listOf(pendingEpisode))
         }
     }
 

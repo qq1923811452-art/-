@@ -106,7 +106,7 @@ class MemoryExtractionQueueRunner(
                 finish(ExecutionResult.Failure(safeCategory = "source_unavailable", permanent = false))
                 return synchronousResult.get() ?: Result.Started(job.id)
             } catch (_: Exception) {
-                finish(ExecutionResult.Failure(permanent = true))
+                finish(ExecutionResult.Failure(permanent = true, bisectMultiTurn = true))
                 return synchronousResult.get() ?: Result.Started(job.id)
             }
 

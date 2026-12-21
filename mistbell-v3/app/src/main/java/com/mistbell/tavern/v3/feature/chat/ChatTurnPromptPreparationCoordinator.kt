@@ -14,6 +14,13 @@ internal data class GroupChatPromptContext(
     val speakerName: String,
 )
 
+internal data class ChatTurnPromptPreparation(
+    val messages: List<PromptMessage>,
+    val softGateCandidates: List<WorldBookEntry> = emptyList(),
+    val remainingWorldbookBudget: Int = 0,
+    val userDisplayName: String = "你",
+)
+
 /** Resolves the selected character and assembles prompt messages for one outgoing turn. */
 internal class ChatTurnPromptPreparationCoordinator(
     private val settings: SharedPreferences,
@@ -36,14 +43,15 @@ internal class ChatTurnPromptPreparationCoordinator(
         historyIsComplete: Boolean = false,
         groupContext: GroupChatPromptContext? = null,
         invalidateHistoryWindow: Boolean = false,
-    ): List<PromptMessage> {
+        persistWorldbookState: Boolean = true,
+    ): ChatTurnPromptPreparation {
         val startedNanos = System.nanoTime()
         val selectedCard = characterCards.firstOrNull { it.id == selectedCharacterId }?.card
         val formatStarted = System.nanoTime()
         val characterDefinition = selectedCard?.let(CharacterDefinitionCache::format)
         val formatMs = (System.nanoTime() - formatStarted) / NANOS_PER_MILLI
         val prepareStarted = System.nanoTime()
-        val messages =
+        val prepared =
             ChatSendMessageCoordinator(
                 settings = settings,
                 diagnosticStore = diagnosticStore,
@@ -53,10 +61,12 @@ internal class ChatTurnPromptPreparationCoordinator(
                 history = history,
                 userText = userText,
                 selectedCard = selectedCard,
+                selectedCardId = selectedCharacterId,
                 characterDefinition = characterDefinition,
                 localEntries = localWorldbookEntries,
                 worldbookState = worldbookState,
                 worldbookStateKey = worldbookStateKey,
+                persistWorldbookState = persistWorldbookState,
                 historyIsComplete = historyIsComplete,
                 historyScopeId = historyScopeId,
                 invalidateHistoryWindow = invalidateHistoryWindow,
@@ -66,12 +76,12 @@ internal class ChatTurnPromptPreparationCoordinator(
                         setStatus("世界书预算超限：本轮有 " + droppedCount + " 个条目未注入")
                     }
                 },
-            ).messages
+            )
         val finalMessages =
             if (groupContext == null) {
-                messages
+                prepared.messages
             } else {
-                labelGroupMessages(messages, history, historyIsComplete, groupContext)
+                labelGroupMessages(prepared.messages, history, historyIsComplete, groupContext)
             }
         val prepareMs = (System.nanoTime() - prepareStarted) / NANOS_PER_MILLI
         val elapsedMillis = (System.nanoTime() - startedNanos) / NANOS_PER_MILLI
@@ -82,7 +92,12 @@ internal class ChatTurnPromptPreparationCoordinator(
                 "formatMs=$formatMs; prepareMs=$prepareMs; " +
                 PromptCacheDiagnostics.describe(finalMessages, historyPlanner.exportState()?.pinnedMessageCount ?: 0),
         )
-        return finalMessages
+        return ChatTurnPromptPreparation(
+            messages = finalMessages,
+            softGateCandidates = prepared.softGateCandidates,
+            remainingWorldbookBudget = prepared.remainingWorldbookBudget,
+            userDisplayName = prepared.userDisplayName,
+        )
     }
 
     private fun labelGroupMessages(

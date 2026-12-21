@@ -175,4 +175,48 @@ class WorldbookPlannerTest {
             )
         assertEquals(listOf("b"), plan.activated.map { it.entry.id })
     }
+
+    @Test
+    fun selectiveLogicSupportsNotAnyNotAllAndAll() {
+        val notAny =
+            entry("na", keys = listOf("剑"), secondaryKeys = listOf("冰", "毒"), requireSecondary = true)
+                .copy(selectiveLogic = SelectiveLogic.NOT_ANY)
+        assertEquals(1, planner.activate(listOf(notAny), "火焰剑").activated.size)
+        assertEquals(0, planner.activate(listOf(notAny), "寒冰剑").activated.size)
+
+        val andAll =
+            entry("aa", keys = listOf("剑"), secondaryKeys = listOf("冰", "火"), requireSecondary = true)
+                .copy(selectiveLogic = SelectiveLogic.AND_ALL)
+        assertEquals(0, planner.activate(listOf(andAll), "冰剑").activated.size)
+        assertEquals(1, planner.activate(listOf(andAll), "冰火剑").activated.size)
+
+        val notAll =
+            entry("nal", keys = listOf("剑"), secondaryKeys = listOf("冰", "火"), requireSecondary = true)
+                .copy(selectiveLogic = SelectiveLogic.NOT_ALL)
+        assertEquals(1, planner.activate(listOf(notAll), "冰剑").activated.size)
+        assertEquals(0, planner.activate(listOf(notAll), "冰火剑").activated.size)
+    }
+
+    @Test
+    fun jsRegexFlagsWholeWordsCjkAndMultiTurnStickyWork() {
+        val flagRegex = entry("re", keys = listOf("/Dragon\\d+/i"))
+        assertEquals(1, planner.activate(listOf(flagRegex), "dragon99").activated.size)
+
+        val bareWild = entry("bw", keys = listOf("*"))
+        assertEquals(0, planner.activate(listOf(bareWild), "anything").activated.size)
+
+        val wholeWordEn = entry("ww", keys = listOf("cat")).copy(matchWholeWords = true)
+        assertEquals(0, planner.activate(listOf(wholeWordEn), "concatenate").activated.size)
+        assertEquals(1, planner.activate(listOf(wholeWordEn), "black cat sits").activated.size)
+
+        val wholeWordCjk = entry("cjk", keys = listOf("红茶")).copy(matchWholeWords = true)
+        assertEquals(1, planner.activate(listOf(wholeWordCjk), "我喜欢喝红茶。").activated.size)
+
+        val multiSticky = entry("ms", keys = listOf("trigger"), sticky = true).copy(stickyTurns = 2)
+        val state = WorldbookPlanner.WorldbookActivationState()
+        assertEquals(1, planner.activate(listOf(multiSticky), "trigger", state = state).activated.size)
+        assertEquals(1, planner.activate(listOf(multiSticky), "none", state = state).activated.size)
+        assertEquals(1, planner.activate(listOf(multiSticky), "none", state = state).activated.size)
+        assertEquals(0, planner.activate(listOf(multiSticky), "none", state = state).activated.size)
+    }
 }

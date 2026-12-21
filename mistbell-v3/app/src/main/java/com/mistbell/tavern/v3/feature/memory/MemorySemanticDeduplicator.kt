@@ -270,6 +270,7 @@ object MemorySemanticDeduplicator {
             "trait" to "trait",
             "特征" to "trait",
             "note" to "note",
+            "told_user" to "note",
             "备注" to "note",
         )
 }

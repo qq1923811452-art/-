@@ -214,6 +214,16 @@ object TemporalFactLedger {
     /** Shared single source of truth so overrides and deduplication agree with ledger cardinality. */
     fun isAdditivePredicate(predicate: String): Boolean = normalize(predicate) in ADDITIVE_PREDICATES
 
+    /** Canonicalizes single-valued predicate synonyms (e.g. `lives_in`/`居住` -> `location`). */
+    fun canonicalSingleValuedPredicate(predicate: String): String {
+        val norm = normalize(predicate)
+        return if (norm in ADDITIVE_PREDICATES) {
+            norm
+        } else {
+            SINGLE_VALUED_SYNONYM_GROUPS[norm] ?: norm
+        }
+    }
+
     fun apply(
         existing: List<TemporalMemoryFact>,
         observations: List<TemporalFactObservation>,
@@ -517,8 +527,13 @@ object TemporalFactLedger {
                 }
             if (matchingIndices.isEmpty()) continue
             if (matchingIndices.any { surviving[it].isCurrent }) continue
+            val restorableIndices =
+                matchingIndices.filter { index ->
+                    val closedBy = surviving[index].closedByTurnId
+                    closedBy == null || closedBy in turnIds
+                }
             val restoreIndex =
-                matchingIndices.maxWithOrNull(
+                restorableIndices.maxWithOrNull(
                     compareBy<Int> { surviving[it].validFromEpochMillis }.thenBy { surviving[it].id },
                 ) ?: continue
             surviving[restoreIndex] = surviving[restoreIndex].copy(validUntilEpochMillis = null, closedByTurnId = null)

@@ -226,6 +226,7 @@ object IncrementalVectorIndexPolicy {
     ): Boolean {
         if (baseRecordCount <= 0) return true
         if (delta.entryCount >= minEntriesThreshold) return true
+        if (delta.tombstoneIds.size >= baseRecordCount) return true
         if (delta.entryCount >= COMPACT_MIN_RATIO_ENTRIES &&
             delta.entryCount * COMPACT_RATIO_DENOMINATOR >= baseRecordCount
         ) {
@@ -266,6 +267,7 @@ object IncrementalVectorIndexPolicy {
         deltaFile: File = deltaFileFor(baseSnapshotFile),
     ): VectorDeltaSegment? {
         if (!deltaFile.isFile) return null
+        if (deltaFile.length() !in 1L..VectorSnapshotCodec.MAX_SNAPSHOT_BYTES.toLong()) return null
         val delta = runCatching { VectorDeltaCodec.decode(deltaFile.readBytes()) }.getOrNull() ?: return null
         val boundBaseHash = delta.baseSnapshotSha256 ?: return delta
         val actualBaseHash = readSnapshotChecksum(baseSnapshotFile)

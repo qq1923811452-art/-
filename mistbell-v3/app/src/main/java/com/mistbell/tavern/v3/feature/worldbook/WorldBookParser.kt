@@ -1,5 +1,6 @@
 package com.mistbell.tavern.v3.feature.worldbook
 
+import com.mistbell.tavern.v3.feature.worldbook.core.SelectiveLogic
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -7,7 +8,7 @@ import java.util.Locale
 import java.util.UUID
 
 /** Parses standalone SillyTavern World Info JSON without Android or Room dependencies. */
-@Suppress("TooManyFunctions")
+@Suppress("CyclomaticComplexMethod", "LongMethod", "NestedBlockDepth", "ReturnCount", "TooManyFunctions")
 object WorldBookParser {
     private data class Placement(val position: String, val depth: Int)
 
@@ -16,47 +17,87 @@ object WorldBookParser {
         fallbackName: String,
     ): WorldBook? =
         runCatching {
-            val root = JSONObject(jsonString)
+            val cleaned = jsonString.removePrefix("\uFEFF")
+            val root = JSONObject(cleaned)
             val rawEntries = root.opt("entries") ?: return null
             val name = optNonNullString(root, "name").takeIf(String::isNotBlank) ?: fallbackName
             val bookId =
                 optNonNullString(root, "id").takeIf { UUID_PATTERN.matches(it) } ?: UUID.randomUUID().toString()
-            WorldBook(bookId, name, collectEntries(rawEntries, bookId))
+            val rootRecursiveScanning = root.optBoolean("recursive_scanning", false)
+            WorldBook(bookId, name, collectEntries(rawEntries, bookId, rootRecursiveScanning))
         }.getOrNull()
 
     private fun collectEntries(
         raw: Any,
         bookId: String,
-    ): List<WorldBookEntry> =
-        when (raw) {
-            is JSONObject ->
-                raw.keys().asSequence()
-                    .mapNotNull { key -> runCatching { key to raw.getJSONObject(key) }.getOrNull() }
-                    .mapIndexedNotNull { index, (key, node) -> parseEntry(node, bookId, key, index) }
-                    .toList()
+        rootRecursiveScanning: Boolean,
+    ): List<WorldBookEntry> {
+        val rawList =
+            when (raw) {
+                is JSONObject ->
+                    raw.keys().asSequence()
+                        .mapNotNull { key -> runCatching { key to raw.getJSONObject(key) }.getOrNull() }
+                        .mapIndexedNotNull { index, (key, node) ->
+                            parseEntry(node, bookId, key, index, rootRecursiveScanning)
+                        }
+                        .toList()
 
-            is JSONArray ->
-                (0 until raw.length())
-                    .mapNotNull { index -> runCatching { index to raw.getJSONObject(index) }.getOrNull() }
-                    .mapNotNull { (index, node) -> parseEntry(node, bookId, null, index) }
-                    .toList()
+                is JSONArray ->
+                    (0 until raw.length())
+                        .mapNotNull { index -> runCatching { index to raw.getJSONObject(index) }.getOrNull() }
+                        .mapNotNull { (index, node) ->
+                            parseEntry(node, bookId, null, index, rootRecursiveScanning)
+                        }
+                        .toList()
 
-            else -> emptyList()
+                else -> emptyList()
+            }
+        val seenIds = mutableMapOf<String, Int>()
+        return rawList.map { entry ->
+            val count = (seenIds[entry.id] ?: 0) + 1
+            seenIds[entry.id] = count
+            if (count == 1) entry else entry.copy(id = "${entry.id}#$count")
         }
+    }
 
     private fun parseEntry(
         node: JSONObject,
         bookId: String,
         mapKey: String?,
         index: Int,
+        rootRecursiveScanning: Boolean,
     ): WorldBookEntry? =
         runCatching {
             val extensions = node.optJSONObject("extensions")
             val placement = placementOf(node, extensions)
+            val preventRecursion =
+                booleanField(node, extensions, "preventRecursion")
+                    ?: booleanField(node, extensions, "prevent_recursion")
+                    ?: false
+            val excludeRecursion =
+                booleanField(node, extensions, "excludeRecursion")
+                    ?: booleanField(node, extensions, "exclude_recursion")
+                    ?: false
+            val delayUntilRecursion =
+                booleanField(node, extensions, "delayUntilRecursion")
+                    ?: booleanField(node, extensions, "delay_until_recursion")
+                    ?: false
+            val recursive =
+                booleanField(node, extensions, "recursive")
+                    ?: (rootRecursiveScanning && !preventRecursion)
+            val stickyTurns = WorldBookStickyValue.turns(field(node, extensions, "sticky"))
+            val selectiveLogic =
+                SelectiveLogic.fromRaw(
+                    field(node, extensions, "selectiveLogic")
+                        ?: field(node, extensions, "selective_logic"),
+                )
             WorldBookEntry(
                 id = entryId(node, mapKey, index),
                 bookId = bookId,
-                comment = optNonNullString(node, "comment"),
+                comment =
+                    optNonNullString(node, "comment").takeIf(String::isNotBlank)
+                        ?: optNonNullString(node, "name").takeIf(String::isNotBlank)
+                        ?: optNonNullString(node, "title"),
                 keys = keywordList(node.opt("key")).ifEmpty { keywordList(node.opt("keys")) },
                 secondaryKeys =
                     keywordList(node.opt("keysecondary"))
@@ -66,7 +107,7 @@ object WorldBookParser {
                     booleanField(node, extensions, "selective")
                         ?: booleanField(node, extensions, "require_secondary_match")
                         ?: false,
-                recursive = booleanField(node, extensions, "recursive") ?: false,
+                recursive = recursive,
                 content = optNonNullString(node, "content"),
                 constant =
                     booleanField(node, extensions, "constant")
@@ -81,10 +122,23 @@ object WorldBookParser {
                 depth = placement.depth,
                 probability = probabilityOf(node, extensions),
                 depthRole = roleOf(field(node, extensions, "role")),
-                sticky = WorldBookStickyValue.isPositive(field(node, extensions, "sticky")),
+                sticky = stickyTurns > 0,
+                stickyTurns = stickyTurns,
                 cooldown = (nullableInt(node, extensions, "cooldown") ?: 0).coerceAtLeast(0),
                 delay = (nullableInt(node, extensions, "delay") ?: 0).coerceAtLeast(0),
                 groupName = stringField(node, extensions, "group"),
+                selectiveLogic = selectiveLogic,
+                preventRecursion = preventRecursion,
+                excludeRecursion = excludeRecursion,
+                delayUntilRecursion = delayUntilRecursion,
+                caseSensitive =
+                    booleanField(node, extensions, "case_sensitive")
+                        ?: booleanField(node, extensions, "caseSensitive")
+                        ?: false,
+                matchWholeWords =
+                    booleanField(node, extensions, "match_whole_words")
+                        ?: booleanField(node, extensions, "matchWholeWords")
+                        ?: false,
             )
         }.getOrNull()
 
@@ -143,17 +197,30 @@ object WorldBookParser {
         extensions: JSONObject?,
     ): Double {
         val enabled = booleanField(node, extensions, "useProbability")
-        val value =
-            when (val raw = field(node, extensions, "probability")) {
-                is Number -> raw.toDouble()
-                is String -> raw.trim().toDoubleOrNull()
-                else -> null
+        if (enabled == false) return 1.0
+        val raw = field(node, extensions, "probability") ?: return 1.0
+        return when (raw) {
+            is Int -> (raw.toDouble() / 100.0).coerceIn(0.0, 1.0)
+            is Long -> (raw.toDouble() / 100.0).coerceIn(0.0, 1.0)
+            is Number -> {
+                val value = raw.toDouble()
+                when {
+                    !value.isFinite() -> 1.0
+                    value <= 1.0 -> value.coerceIn(0.0, 1.0)
+                    else -> (value / 100.0).coerceIn(0.0, 1.0)
+                }
             }
-        return when {
-            enabled == false -> 1.0
-            value == null || !value.isFinite() -> 1.0
-            value <= 1.0 -> value.coerceIn(0.0, 1.0)
-            else -> (value / 100.0).coerceIn(0.0, 1.0)
+            is String -> {
+                val trimmed = raw.trim()
+                val value = trimmed.toDoubleOrNull()
+                when {
+                    value == null || !value.isFinite() -> 1.0
+                    '.' !in trimmed -> (value / 100.0).coerceIn(0.0, 1.0)
+                    value <= 1.0 -> value.coerceIn(0.0, 1.0)
+                    else -> (value / 100.0).coerceIn(0.0, 1.0)
+                }
+            }
+            else -> 1.0
         }
     }
 
@@ -248,9 +315,57 @@ object WorldBookParser {
                 (0 until raw.length()).mapNotNull { index ->
                     (raw.opt(index) as? String)?.trim()?.takeIf(String::isNotEmpty)
                 }
-            is String -> raw.split(',').map(String::trim).filter(String::isNotEmpty)
+            is String -> splitKeywordString(raw)
             else -> emptyList()
         }
+
+    @Suppress("CyclomaticComplexMethod")
+    internal fun splitKeywordString(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        val result = mutableListOf<String>()
+        val current = StringBuilder()
+        var inRegex = false
+        var braceDepth = 0
+        var escaped = false
+        for (ch in raw) {
+            when {
+                escaped -> {
+                    current.append(ch)
+                    escaped = false
+                }
+                ch == '\\' && inRegex -> {
+                    current.append(ch)
+                    escaped = true
+                }
+                ch == '/' && !inRegex && current.isBlank() -> {
+                    inRegex = true
+                    current.append(ch)
+                }
+                ch == '/' && inRegex && braceDepth == 0 -> {
+                    inRegex = false
+                    current.append(ch)
+                }
+                ch == ',' && !inRegex -> {
+                    val token = current.toString().trim()
+                    if (token.isNotEmpty()) result += token
+                    current.setLength(0)
+                }
+                else -> {
+                    if (inRegex) {
+                        if (ch == '{') {
+                            braceDepth++
+                        } else if (ch == '}' && braceDepth > 0) {
+                            braceDepth--
+                        }
+                    }
+                    current.append(ch)
+                }
+            }
+        }
+        val tail = current.toString().trim()
+        if (tail.isNotEmpty()) result += tail
+        return result
+    }
 
     private const val MAX_DEPTH = 10
     private const val FALLBACK_ENTRY_HASH_CHARS = 16
@@ -258,11 +373,15 @@ object WorldBookParser {
 }
 
 private object WorldBookStickyValue {
-    fun isPositive(raw: Any?): Boolean =
+    fun turns(raw: Any?): Int =
         when (raw) {
-            is Boolean -> raw
-            is Number -> raw.toDouble() > 0.0
-            is String -> raw.equals("true", ignoreCase = true) || raw.toDoubleOrNull()?.let { it > 0.0 } == true
-            else -> false
+            is Boolean -> if (raw) 1 else 0
+            is Number -> raw.toInt().coerceAtLeast(0)
+            is String ->
+                when {
+                    raw.equals("true", ignoreCase = true) -> 1
+                    else -> raw.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                }
+            else -> 0
         }
 }

@@ -1241,32 +1241,31 @@ internal object EraSpriteStore {
                     when (clothingTag) {
                         "裸" -> {
                             when {
-                                isNudeAlias -> score -= 180
-                                isUnderwearAlias -> score -= 80
-                                isClothedAlias -> score += 120
+                                isNudeAlias -> score -= 240
+                                isUnderwearAlias -> score -= 60
+                                isClothedAlias -> score += 200
                             }
                         }
                         "下着" -> {
                             when {
-                                isUnderwearAlias -> score -= 180
-                                intimate && !hasUnderwearSprite && isNudeAlias -> score -= 150
-                                intimate && isNudeAlias -> score -= 60
-                                isClothedAlias -> if (intimate) score += 80 else score -= 120
-                                isNudeAlias -> score += 140
+                                isUnderwearAlias -> score -= 200
+                                !hasUnderwearSprite && isClothedAlias -> score -= 120
+                                isClothedAlias -> score -= 80
+                                isNudeAlias -> score += 220
                             }
                         }
                         "半裸" -> {
                             when {
                                 isUnderwearAlias -> score -= 160
-                                isClothedAlias -> score -= 110
-                                isNudeAlias -> score += if (intimate) 40 else 160
+                                isClothedAlias -> score -= 120
+                                isNudeAlias -> score += 220
                             }
                         }
                         else -> {
                             when {
-                                isClothedAlias -> score -= 160
+                                isClothedAlias -> score -= 180
                                 isUnderwearAlias -> score += 100
-                                isNudeAlias -> score += 160
+                                isNudeAlias -> score += 260
                             }
                         }
                     }

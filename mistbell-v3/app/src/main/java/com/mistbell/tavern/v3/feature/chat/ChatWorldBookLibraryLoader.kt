@@ -5,6 +5,7 @@ import android.util.AtomicFile
 import com.mistbell.tavern.v3.core.diagnostics.DiagnosticLogStore
 import com.mistbell.tavern.v3.feature.worldbook.WorldBookEntry
 import com.mistbell.tavern.v3.feature.worldbook.WorldBookParser
+import com.mistbell.tavern.v3.feature.worldbook.withLibraryFileId
 import java.io.File
 
 /**
@@ -30,7 +31,7 @@ internal class ChatWorldBookLibraryLoader(
                         WorldBookParser.parse(
                             AtomicFile(file).openRead().use { it.readBytes().toString(Charsets.UTF_8) },
                             file.nameWithoutExtension,
-                        )?.entries.orEmpty()
+                        )?.withLibraryFileId(file.nameWithoutExtension)?.entries.orEmpty()
                     }.getOrElse { error ->
                         diagnosticStore.warn(
                             "worldbook.file_skipped",

@@ -18,6 +18,7 @@ object TavernPalette {
     val DeepGrape = Color(0xFF150C22)
     val Surface = Color(0xFF171020)
     val SurfaceRaised = Color(0xFF241A33)
+    val SurfaceHighest = Color(0xFF2E2242)
     val Purple = Color(0xFF9B6BFF)
     val PurpleSoft = Color(0xFFD8B4FE)
     val PurpleDeep = Color(0xFF5B21B6)
@@ -30,8 +31,12 @@ object TavernPalette {
     val Border = Color(0x26FFFFFF)
     val BorderStrong = Color(0x40FFFFFF)
     val Glass = Color(0x14FFFFFF)
+    val GlassHover = Color(0x24FFFFFF)
     val GlassStrong = Color(0x1FFFFFFF)
+    val Success = Color(0xFF6EE7B7)
+    val Warm = Color(0xFFFFCE8A)
     val Danger = Color(0xFFFF7A90)
+    val DangerContainer = Color(0xFF471A26)
 }
 
 /** Material scheme fed to every screen so Material widgets inherit the night tavern look. */
@@ -43,18 +48,27 @@ internal val TavernColorScheme =
         onPrimaryContainer = TavernPalette.TextPrimary,
         secondary = TavernPalette.PurpleSoft,
         onSecondary = TavernPalette.Night,
+        secondaryContainer = Color(0xFF2C1F42),
+        onSecondaryContainer = TavernPalette.TextPrimary,
         tertiary = TavernPalette.Gold,
         onTertiary = TavernPalette.Night,
+        tertiaryContainer = Color(0xFF3A2A1A),
+        onTertiaryContainer = TavernPalette.Gold,
         background = TavernPalette.Night,
         onBackground = TavernPalette.TextPrimary,
         surface = TavernPalette.Surface,
         onSurface = TavernPalette.TextPrimary,
         surfaceVariant = TavernPalette.SurfaceRaised,
         onSurfaceVariant = TavernPalette.TextSecondary,
+        surfaceContainerLowest = TavernPalette.Night,
+        surfaceContainerLow = TavernPalette.Ink,
         surfaceContainer = TavernPalette.Surface,
         surfaceContainerHigh = TavernPalette.SurfaceRaised,
+        surfaceContainerHighest = TavernPalette.SurfaceHighest,
         outline = TavernPalette.Border,
         outlineVariant = TavernPalette.BorderStrong,
         error = TavernPalette.Danger,
         onError = Color.White,
+        errorContainer = TavernPalette.DangerContainer,
+        onErrorContainer = TavernPalette.TextPrimary,
     )

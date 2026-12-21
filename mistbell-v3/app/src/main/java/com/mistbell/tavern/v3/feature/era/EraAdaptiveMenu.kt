@@ -73,6 +73,8 @@ import com.mistbell.tavern.v3.feature.era.ui.EraGrowthMenuBody
 import com.mistbell.tavern.v3.feature.era.ui.EraProfileMenuBody
 import com.mistbell.tavern.v3.feature.era.ui.EraShopGridBody
 import com.mistbell.tavern.v3.feature.era.ui.EraSortieMenuBody
+import com.mistbell.tavern.v3.feature.era.ui.EraStarRailMenuBody
+import com.mistbell.tavern.v3.feature.era.ui.EraWhereMenuBody
 import com.mistbell.tavern.v3.feature.era.ui.StigmaActionChip
 import com.mistbell.tavern.v3.feature.era.ui.StigmaAtmosphericBackdrop
 import com.mistbell.tavern.v3.feature.era.ui.StigmaBrushes
@@ -90,6 +92,7 @@ import com.mistbell.tavern.v3.feature.era.ui.parseEraGrowthMenu
 import com.mistbell.tavern.v3.feature.era.ui.parseEraProfileMenu
 import com.mistbell.tavern.v3.feature.era.ui.parseEraShopMenu
 import com.mistbell.tavern.v3.feature.era.ui.parseEraSortieMenu
+import com.mistbell.tavern.v3.feature.era.ui.parseEraWhereMenu
 import com.mistbell.tavern.v3.feature.era.ui.stigmaFrostedGlass
 import com.mistbell.tavern.v3.feature.era.ui.stigmaPressScale
 import kotlinx.coroutines.Dispatchers
@@ -242,6 +245,20 @@ internal fun EraAdaptiveMenuSheet(
             }
         }
 
+    val hasPriorToWhere = hasPriorToShop || shopMenu != null
+    val whereMenu =
+        remember(title, items, richContextLines, hasPriorToWhere) {
+            if (hasPriorToWhere) {
+                null
+            } else {
+                parseEraWhereMenu(
+                    title = title,
+                    items = items,
+                    richContextLines = richContextLines,
+                )
+            }
+        }
+
     val isOcgRichActive = ocgRichMenu != null
     val isBuildOverviewActive = buildOverviewMenu != null
     val isAchievementActive = achievementMenu != null
@@ -250,9 +267,16 @@ internal fun EraAdaptiveMenuSheet(
     val isDummyActive = dummyMenu != null
     val isSortieActive = sortieMenu != null
     val isShopActive = shopMenu != null
-    val isModernDedicatedUi =
+    val isWhereActive = whereMenu != null
+    val hasSpecializedDedicatedUi =
         isBuildOverviewActive || isAchievementActive || isGrowthActive || isProfileActive ||
-            isDummyActive || isSortieActive || isShopActive
+            isDummyActive || isSortieActive || isShopActive || isWhereActive
+    val isTinyConfirmOnly =
+        !hasScriptTree && !isOcgRichActive && items.size <= 3 && richContextLines.size <= 3 && navItems.isEmpty()
+    val isTitlePrompt = title.contains("游戏标题")
+    val isStarRailGenericActive =
+        !hasSpecializedDedicatedUi && !hasScriptTree && !isOcgRichActive && !isTinyConfirmOnly && !isTitlePrompt
+    val isModernDedicatedUi = hasSpecializedDedicatedUi || isStarRailGenericActive
 
     val currentOnPickItem by rememberUpdatedState(onPickItem)
     val dispatchPick: (TurnButtonItem) -> Unit = { item -> currentOnPickItem(item) }
@@ -262,10 +286,22 @@ internal fun EraAdaptiveMenuSheet(
         val isBackNav: (TurnButtonItem) -> Boolean = { nav ->
             val l = nav.label.trim()
             val v = nav.button.value.trim()
-            v in setOf("999", "9999", "0") || l.contains("返回") || l.contains("退出") || l.contains("关闭")
+            v in setOf("999", "9999", "99", "0") ||
+                l.contains("返回") ||
+                l.contains("退出") ||
+                l.contains("关闭") ||
+                l.contains("离开") ||
+                l.contains("合上") ||
+                l.contains("取消")
         }
-        val primaryBackNav = navItems.firstOrNull { isBackNav(it) }
+        val primaryBackNav = navItems.firstOrNull { isBackNav(it) } ?: items.lastOrNull { isBackNav(it) }
         val extraHeaderNavs = navItems.filterNot { it === primaryBackNav }
+        val starRailItems =
+            if (isStarRailGenericActive && primaryBackNav != null) {
+                items.filterNot { it === primaryBackNav }
+            } else {
+                items
+            }
         val handleBack: () -> Unit = {
             if (primaryBackNav != null) {
                 currentDispatch(primaryBackNav)
@@ -381,6 +417,28 @@ internal fun EraAdaptiveMenuSheet(
                         onCancelBatch = onCancelShopBatch,
                     )
                 }
+                isWhereActive -> {
+                    EraWhereMenuBody(
+                        model = whereMenu!!,
+                        gameDir = gameDir,
+                        isLandscape = isLandscape,
+                        onPick = currentDispatch,
+                        modifier = bodyMod,
+                    )
+                }
+                isStarRailGenericActive -> {
+                    EraStarRailMenuBody(
+                        title = title,
+                        richContextLines = richContextLines,
+                        items = starRailItems,
+                        generation = generation,
+                        gameDir = gameDir,
+                        isLandscape = isLandscape,
+                        onPickItem = currentDispatch,
+                        onPickInlineButton = onPickInlineButton,
+                        modifier = bodyMod,
+                    )
+                }
             }
         }
 
@@ -389,6 +447,7 @@ internal fun EraAdaptiveMenuSheet(
                 isSortieActive -> StigmaPalette.Crimson
                 isGrowthActive -> StigmaPalette.Emerald
                 isProfileActive -> StigmaPalette.RoseAccent
+                isWhereActive -> StigmaPalette.CyanGlow
                 else -> StigmaPalette.StigmaGold
             }
 

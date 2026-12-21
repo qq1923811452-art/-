@@ -196,6 +196,13 @@ internal val STATUS_HINTS =
         "存档位置", "读档位置", "<上回指令", "上回指令", "好感度", "信赖度", "欲求不满", "情緒", "情绪",
     )
 
+internal val KOJO_NON_STORY_PREFIXES =
+    listOf(
+        "现在位置", "現在位置", "体力(", "你 体(", "同行中:", "同室:", "【上半身】", "【下半身】",
+        "工作情报:", "差分[", "快感槽:", "所持金", "【", "◈", "▸", "──", "══", "<时间停止", "<疲劳", "<要睡眠",
+        "警告", "(无法显示", "Now Loading",
+    )
+
 internal fun extractSpokenDialogueLines(lines: List<TurnDisplayLine>): List<TurnDisplayLine> =
     lines.filter { line ->
         if (line.entries.any { it.button != null }) return@filter false
@@ -212,6 +219,48 @@ internal fun extractSpokenDialogueLines(lines: List<TurnDisplayLine>): List<Turn
         if (!hasSpeechQuotes) return@filter false
         if (STATUS_HINTS.any { text.contains(it) }) return@filter false
         true
+    }
+
+private val SHOP_RECEIPT_HINTS =
+    listOf("剩余所持金", "已购入【", "已批量购入【", "★ 已购入", "▸ 已购入", "▸ 已批量购入", "▸ 已兑换", "▸ 已卖出")
+
+private fun isShopReceiptLine(text: String): Boolean = SHOP_RECEIPT_HINTS.any { text.contains(it) }
+
+/**
+ * 提取完整口上剧情行（同时保留对白「…」与口上旁白叙述，严格剔除 HUD/按钮/分隔线/系统提示）。
+ */
+internal fun extractKojoStoryLines(lines: List<TurnDisplayLine>): List<TurnDisplayLine> =
+    lines.filter { line ->
+        if (line.entries.any { it.button != null }) return@filter false
+        val text =
+            line.entries.joinToString("") { entry -> entry.segments.joinToString("") { it.text } }.trim()
+        if (text.isEmpty() || meaningfulChars(text) < 3) return@filter false
+        if (isEngineProtocolLine(text) || com.mistbell.tavern.v3.feature.era.ui.isFontLoadFailureText(text)) {
+            return@filter false
+        }
+        if (DIVIDER_LINE.matches(text) || isDebugDivider(text) || isAsciiMapArtLine(text)) {
+            return@filter false
+        }
+        if (LEADING_OPTION_PREFIX.containsMatchIn(text)) return@filter false
+        if (STATUS_HINTS.any { text.contains(it) }) return@filter false
+        if (KOJO_NON_STORY_PREFIXES.any { text.startsWith(it) }) return@filter false
+        if (isShopReceiptLine(text)) return@filter false
+        if (text.contains("好感度") && text.contains("信赖度")) return@filter false
+        if (text.startsWith("情绪:") || text.startsWith("情緒:")) return@filter false
+        val hasSpeechQuotes =
+            (text.contains("「") && text.contains("」")) ||
+                (text.contains("『") && text.contains("』")) ||
+                (text.contains("“") && text.contains("”"))
+        val looksLikeNarration =
+            text.length >= 6 &&
+                !text.contains("│") &&
+                !text.contains("｜") &&
+                (
+                    text.endsWith("。") || text.endsWith("！") || text.endsWith("？") ||
+                        text.endsWith("…") || text.endsWith("♪") || text.endsWith("♥") ||
+                        text.contains("，") || text.contains("、") || text.contains("……")
+                )
+        hasSpeechQuotes || looksLikeNarration
     }
 
 /** 从纯文本行中合成 `[ 1] - 灵梦` 等角色/选项卡片 */
@@ -445,6 +494,8 @@ internal fun detectAdaptiveMenuTitle(
             line.entries.joinToString("") { e -> e.segments.joinToString("") { it.text } }
         }
     return when {
+        joined.contains("居場所察知") || joined.contains("居场所察知") || joined.contains("幻想乡寻人") ->
+            "◈ 幻想乡寻人"
         joined.contains("可以设定住处") || joined.contains("想住在哪里呢") ||
             (items.any { it.button.value.trim() == "1999" } && items.any { it.button.value.trim() == "2000" }) ->
             "◈ 选择住处"
@@ -453,7 +504,9 @@ internal fun detectAdaptiveMenuTitle(
         joined.contains("身体情报") || joined.contains("陷落状态") || joined.contains("服装&能力") ||
             items.any { it.label.contains("身体情报") || it.label.contains("陷落状态") } -> "◈ 角色状态与情报"
         joined.contains("口上") || joined.contains("剧本") || items.any { it.label.contains("跳转首页") } -> "◈ 角色剧本设定"
-        joined.contains("魔法") || items.any { it.label.contains("魔法") } -> "◈ 魔法与秘术设定"
+        (joined.contains("魔法") && !joined.contains("魔法之森")) ||
+            items.any { it.label.contains("魔法") && !it.label.contains("魔法之森") } ->
+            "◈ 魔法与秘术设定"
         joined.contains("BOSS 房") || joined.contains("BOSS房") ||
             joined.contains("无限木桩") || joined.contains("木桩") ||
             items.any { it.label.contains("BOSS 房") || it.label.contains("BOSS房") || it.label.contains("木桩") } ->

@@ -181,7 +181,7 @@ private fun MessageHeader(
     }
 }
 
-@Suppress("FunctionNaming")
+@Suppress("FunctionNaming", "LongMethod")
 @Composable
 private fun ChatBubble(
     line: ChatLine,
@@ -220,12 +220,22 @@ private fun ChatBubble(
                 modifier = Modifier.clickable { thinkingExpanded = !thinkingExpanded },
             )
             if (thinkingExpanded) {
-                Text(
-                    text = thinkingText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = THINKING_TEXT_COLOR,
-                    modifier = Modifier.padding(top = THINKING_TEXT_GAP),
-                )
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = THINKING_TEXT_GAP, bottom = 6.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x38120A1B))
+                            .border(1.dp, Color(0x339B6BFF), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = thinkingText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = THINKING_TEXT_COLOR,
+                    )
+                }
             }
         }
         if (line.attachments.isNotEmpty()) {

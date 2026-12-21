@@ -302,15 +302,33 @@ internal fun classifySkillType(
 
 /**
  * 优先加载 `gameDir/hd_portraits/<id>/通常.png`；
- * 读不到时依次回落 `通常.webp` / `default.png` / 自定义角色立绘，再失败返回 null 由 UI 绘渐变+首字占位。
+ * 读不到时依次回落 `通常.webp` / `default.png` / 自定义角色立绘 / `EraSpriteStore`（`resources.pak` 立绘包），
+ * 再失败返回 null 由 UI 绘渐变+首字占位。
  */
-internal fun loadCharaPanelPortrait(
+internal suspend fun loadCharaPanelPortrait(
     gameDir: String?,
     charaId: Int?,
     customPortraitPath: String? = null,
+    charaNameHint: String? = null,
 ): Bitmap? {
-    val candidate = resolvePortraitFile(gameDir, charaId, customPortraitPath) ?: return null
-    return decodeSampledBitmap(candidate)
+    val candidate = resolvePortraitFile(gameDir, charaId, customPortraitPath)
+    if (candidate != null) {
+        decodeSampledBitmap(candidate)?.let { return it }
+    }
+    val validCharaId = charaId?.takeIf { it > 0 }
+    val hasSpriteQuery = validCharaId != null || !charaNameHint.isNullOrBlank()
+    if (!gameDir.isNullOrBlank() && hasSpriteQuery) {
+        EraSpriteStore.loadPortrait(
+            gameDir = gameDir,
+            name = charaNameHint,
+            charaNoHint = validCharaId,
+            heightPx = 720,
+            intimate = false,
+            clothingTag = null,
+            preferredMoods = listOf("通常"),
+        )?.bitmap?.let { return it }
+    }
+    return null
 }
 
 private fun resolvePortraitFile(

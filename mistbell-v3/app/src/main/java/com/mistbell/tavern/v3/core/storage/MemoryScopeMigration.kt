@@ -2,9 +2,11 @@ package com.mistbell.tavern.v3.core.storage
 
 import android.content.Context
 import com.mistbell.tavern.v3.core.memory.EffectiveMemoryResolver
+import com.mistbell.tavern.v3.core.memory.IncrementalVectorIndexPolicy
 import com.mistbell.tavern.v3.core.memory.MemoryOverride
 import com.mistbell.tavern.v3.core.memory.MemoryProjection
 import com.mistbell.tavern.v3.core.memory.MemoryTextCodec
+import com.mistbell.tavern.v3.core.memory.StoredVector
 import com.mistbell.tavern.v3.core.memory.TemporalFactCodec
 import com.mistbell.tavern.v3.core.memory.TemporalFactLedger
 import com.mistbell.tavern.v3.core.memory.TemporalFactObservation
@@ -207,11 +209,20 @@ object MemoryScopeMigration {
                 VectorSnapshotCodec.MAX_SNAPSHOT_BYTES.toLong(),
             )
                 ?: return null
-        val snapshot = VectorSnapshotCodec.decode(bytes)
-        return VectorSnapshotCodec.encode(
-            snapshot.copy(
-                records = snapshot.records.map { record -> record.copy(id = textIdMap[record.id] ?: record.id) },
-            ),
-        )
+        val baseSnapshot = VectorSnapshotCodec.decode(bytes)
+        val baseFile = File(directory, forScope(AtomicVectorSnapshotStore.DEFAULT_FILE_NAME, scopeId))
+        val deltaFile = IncrementalVectorIndexPolicy.deltaFileFor(baseFile)
+        val delta = IncrementalVectorIndexPolicy.loadMatchingDelta(baseFile, deltaFile)
+        val merged =
+            if (delta != null && !delta.isEmpty) {
+                IncrementalVectorIndexPolicy.mergeForCompaction(baseSnapshot, delta)
+            } else {
+                baseSnapshot
+            }
+        val remapped =
+            merged.records
+                .map { record -> record.copy(id = textIdMap[record.id] ?: record.id) }
+                .sortedBy(StoredVector::id)
+        return VectorSnapshotCodec.encode(merged.copy(records = remapped))
     }
 }

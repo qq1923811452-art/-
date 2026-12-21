@@ -203,6 +203,27 @@ object MemoryFactConsolidator {
             "目标" to "goal",
         )
 
+    private val LOCAL_DEDUP_GROUPS =
+        CONSOLIDATABLE_GROUPS +
+            mapOf(
+                "likes" to "likes",
+                "prefers" to "likes",
+                "enjoys" to "likes",
+                "loves" to "likes",
+                "favors" to "likes",
+                "favorite" to "likes",
+                "喜欢" to "likes",
+                "偏好" to "likes",
+                "爱" to "likes",
+                "热爱" to "likes",
+                "promised" to "promised",
+                "承诺" to "promised",
+                "boundary" to "boundary",
+                "边界" to "boundary",
+            )
+
+    fun canonicalConsolidatableGroup(predicate: String): String? = CONSOLIDATABLE_GROUPS[normalize(predicate)]
+
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val TRAILING_PUNCT_REGEX = Regex("[。．.！!？?，,；;、]+$")
 
@@ -278,7 +299,7 @@ object MemoryFactConsolidator {
                 .asSequence()
                 .filter { it.isCurrent && it.origin == MemoryOrigin.MANUAL && it.factId in scopeFactIds }
                 .mapNotNull { entry ->
-                    val group = CONSOLIDATABLE_GROUPS[normalize(entry.predicate)] ?: return@mapNotNull null
+                    val group = LOCAL_DEDUP_GROUPS[normalize(entry.predicate)] ?: return@mapNotNull null
                     Triple(normalize(entry.subject), group, canonicalValue(entry.value))
                 }
                 .toHashSet()
@@ -288,7 +309,7 @@ object MemoryFactConsolidator {
         val buckets =
             activeAutomatic
                 .mapNotNull { entry ->
-                    val group = CONSOLIDATABLE_GROUPS[normalize(entry.predicate)] ?: return@mapNotNull null
+                    val group = LOCAL_DEDUP_GROUPS[normalize(entry.predicate)] ?: return@mapNotNull null
                     (normalize(entry.subject) to group) to entry
                 }
                 .groupBy({ it.first }, { it.second })
@@ -338,6 +359,11 @@ object MemoryFactConsolidator {
         require(conversationId.isNotBlank()) { "Conversation ID must not be blank." }
         require(appliedAtEpochMillis >= 0L) { "Consolidation timestamp must not be negative." }
         if (plan.retractFactIds.isEmpty() && plan.mergedObservations.isEmpty()) return existingFacts
+        // Consolidation only operates on additive facts; reject plans attempting to emit
+        // single-valued predicates that could supersede unrelated active/manual facts.
+        if (plan.mergedObservations.any { !TemporalFactLedger.isAdditivePredicate(it.predicate) }) {
+            return existingFacts
+        }
 
         val manualFactIds =
             EffectiveMemoryResolver.resolve(existingFacts, overrides)

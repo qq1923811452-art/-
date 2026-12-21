@@ -2,7 +2,6 @@
 
 package com.mistbell.tavern.v3.feature.chat
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,11 +29,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mistbell.tavern.v3.R
 import com.mistbell.tavern.v3.core.memory.EffectiveMemory
 import com.mistbell.tavern.v3.core.memory.MemoryOrigin
 import com.mistbell.tavern.v3.feature.memory.MemoryStatusDiagnosis
 import com.mistbell.tavern.v3.feature.memory.MemoryStatusFormat
 import com.mistbell.tavern.v3.feature.memory.MemoryStatusSnapshot
+import com.mistbell.tavern.v3.ui.TavernBackground
 import com.mistbell.tavern.v3.ui.tavern.TavernGlassCard
 import com.mistbell.tavern.v3.ui.tavern.TavernGlyphName
 import com.mistbell.tavern.v3.ui.tavern.TavernIconButton
@@ -71,59 +72,75 @@ internal fun SessionMemoryScreen(
     state: SessionMemoryUiState,
     status: MemoryStatusSnapshot?,
     actions: SessionMemoryActions,
+    consolidating: Boolean = false,
 ) {
     var editing by remember { mutableStateOf<EffectiveMemory?>(null) }
+    var deleting by remember { mutableStateOf<EffectiveMemory?>(null) }
     val loading = state is SessionMemoryUiState.Loading
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .systemBarsPadding()
-            .padding(horizontal = 16.dp)
-            .padding(top = 12.dp, bottom = 16.dp),
+    TavernBackground(
+        drawable = R.drawable.bg_memory,
+        topAlpha = 0.56f,
+        middleAlpha = 0.68f,
+        bottomAlpha = 0.88f,
     ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TavernIconButton(
-                glyph = TavernGlyphName.Back,
-                onClick = actions.onBack,
-                contentDescription = "返回",
-            )
-            TavernPageHeader(
-                title = "会话记忆",
-                subtitle = scopeTitle,
-                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
-            )
-            TavernIconButton(
-                glyph = TavernGlyphName.Refresh,
-                onClick = { if (!loading) actions.onReload() },
-                contentDescription = "刷新",
-                tint = if (loading) TavernPalette.TextTertiary else TavernPalette.PurpleSoft,
-            )
-        }
-        status?.let { MemoryStatusBlock(it, onRetryFailed = actions.onRetryFailed) }
-        when (state) {
-            SessionMemoryUiState.Loading -> {
-                Text(
-                    text = "正在读取本会话记忆…",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TavernPalette.TextSecondary,
-                    modifier = Modifier.padding(top = 16.dp),
+        Column(
+            Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(top = 12.dp, bottom = 16.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TavernIconButton(
+                    glyph = TavernGlyphName.Back,
+                    onClick = actions.onBack,
+                    contentDescription = "返回",
+                )
+                TavernPageHeader(
+                    title = "会话记忆",
+                    subtitle = scopeTitle,
+                    modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                )
+                TavernIconButton(
+                    glyph = TavernGlyphName.Refresh,
+                    onClick = { if (!loading) actions.onReload() },
+                    contentDescription = "刷新",
+                    tint = if (loading) TavernPalette.TextTertiary else TavernPalette.PurpleSoft,
                 )
             }
-            is SessionMemoryUiState.Failed -> {
-                Text(
-                    text = "记忆暂时无法读取：${state.message}\n原数据已保留，未做任何修改。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TavernPalette.Danger,
-                    modifier = Modifier.padding(top = 16.dp),
+            status?.let {
+                MemoryStatusBlock(
+                    status = it,
+                    consolidating = consolidating,
+                    onRetryFailed = actions.onRetryFailed,
+                    onConsolidate = actions.onConsolidate,
                 )
             }
-            is SessionMemoryUiState.Ready -> {
-                MemoryList(
-                    state = state,
-                    onEdit = { editing = it },
-                    onRevert = { actions.onRevert(it.factId, it.revision) },
-                )
+            when (state) {
+                SessionMemoryUiState.Loading -> {
+                    Text(
+                        text = "正在读取本会话记忆…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TavernPalette.TextSecondary,
+                        modifier = Modifier.padding(top = 16.dp),
+                    )
+                }
+                is SessionMemoryUiState.Failed -> {
+                    Text(
+                        text = "记忆暂时无法读取：${state.message}\n原数据已保留，未做任何修改。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TavernPalette.Danger,
+                        modifier = Modifier.padding(top = 16.dp),
+                    )
+                }
+                is SessionMemoryUiState.Ready -> {
+                    MemoryList(
+                        state = state,
+                        onEdit = { editing = it },
+                        onRevert = { actions.onRevert(it.factId, it.revision) },
+                        onDelete = { deleting = it },
+                    )
+                }
             }
         }
     }
@@ -139,6 +156,18 @@ internal fun SessionMemoryScreen(
             },
         )
     }
+
+    val deleteTarget = deleting
+    if (deleteTarget != null) {
+        MemoryDeleteConfirmDialog(
+            entry = deleteTarget,
+            onDismiss = { deleting = null },
+            onConfirm = {
+                deleting = null
+                actions.onDelete(deleteTarget.factId)
+            },
+        )
+    }
 }
 
 /** The pipeline state the user otherwise cannot see: queue, projection and index health. */
@@ -146,7 +175,9 @@ internal fun SessionMemoryScreen(
 @Composable
 private fun MemoryStatusBlock(
     status: MemoryStatusSnapshot,
+    consolidating: Boolean,
     onRetryFailed: () -> Unit,
+    onConsolidate: () -> Unit,
 ) {
     TavernGlassCard(Modifier.fillMaxWidth().padding(top = 14.dp)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
@@ -172,13 +203,34 @@ private fun MemoryStatusBlock(
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
-            if (status.failedJobs > 0) {
-                TavernPill(
-                    label = "重试 ${status.failedJobs} 条失败任务",
-                    onClick = onRetryFailed,
-                    glyph = TavernGlyphName.Refresh,
+            if (status.failedJobs > 0 || status.factsCurrent >= 2) {
+                Row(
                     modifier = Modifier.padding(top = 10.dp),
-                )
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (status.failedJobs > 0) {
+                        TavernPill(
+                            label = "重试 ${status.failedJobs} 条失败任务",
+                            onClick = onRetryFailed,
+                            glyph = TavernGlyphName.Refresh,
+                        )
+                    }
+                    if (status.factsCurrent >= 2) {
+                        TavernPill(
+                            label =
+                                when {
+                                    consolidating -> "整理中…"
+                                    status.consolidationRecommended ->
+                                        "深度整理 (${status.consolidationCandidateGroups} 组)"
+                                    else -> "去重整理"
+                                },
+                            onClick = onConsolidate,
+                            filled = status.consolidationRecommended,
+                            enabled = !consolidating,
+                        )
+                    }
+                }
             }
             Text(
                 "事实 ${status.factsCurrent}/${status.factsTotal} · 文本 ${status.textRecords} · " +
@@ -198,6 +250,7 @@ private fun MemoryList(
     state: SessionMemoryUiState.Ready,
     onEdit: (EffectiveMemory) -> Unit,
     onRevert: (EffectiveMemory) -> Unit,
+    onDelete: (EffectiveMemory) -> Unit,
 ) {
     val current = state.entries.filter(EffectiveMemory::isCurrent)
     val history = state.entries.filterNot(EffectiveMemory::isCurrent)
@@ -236,7 +289,13 @@ private fun MemoryList(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(current, key = { it.factId }) { entry ->
-                MemoryEntryCard(entry, editable = true, onEdit = onEdit, onRevert = onRevert)
+                MemoryEntryCard(
+                    entry = entry,
+                    editable = true,
+                    onEdit = onEdit,
+                    onRevert = onRevert,
+                    onDelete = onDelete,
+                )
             }
             if (history.isNotEmpty()) {
                 item {
@@ -246,7 +305,13 @@ private fun MemoryList(
                     )
                 }
                 items(history, key = { it.factId }) { entry ->
-                    MemoryEntryCard(entry, editable = false, onEdit = onEdit, onRevert = onRevert)
+                    MemoryEntryCard(
+                        entry = entry,
+                        editable = false,
+                        onEdit = onEdit,
+                        onRevert = onRevert,
+                        onDelete = onDelete,
+                    )
                 }
             }
         }
@@ -260,10 +325,14 @@ private fun MemoryEntryCard(
     editable: Boolean,
     onEdit: (EffectiveMemory) -> Unit,
     onRevert: (EffectiveMemory) -> Unit,
+    onDelete: (EffectiveMemory) -> Unit,
 ) {
     TavernGlassCard(Modifier.fillMaxWidth(), shape = TavernShape.CardSmall) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Text(
                     text = entry.subject,
                     color = TavernPalette.TextPrimary,
@@ -273,6 +342,7 @@ private fun MemoryEntryCard(
                 )
                 if (editable) {
                     TavernPill(label = "编辑", onClick = { onEdit(entry) })
+                    TavernPill(label = "遗忘", onClick = { onDelete(entry) }, danger = true)
                 }
             }
             Text(
@@ -394,6 +464,39 @@ private fun MemoryEditDialog(
     )
 }
 
+@Suppress("FunctionNaming")
+@Composable
+private fun MemoryDeleteConfirmDialog(
+    entry: EffectiveMemory,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = TavernPalette.DeepGrape,
+        title = {
+            Text(
+                text = "遗忘这条记忆？",
+                style = MaterialTheme.typography.titleLarge,
+                color = TavernPalette.TextPrimary,
+            )
+        },
+        text = {
+            Text(
+                text = "${entry.subject} · ${entry.predicate}：${entry.value}\n\n停用后将不再注入提示词，也不会被历史任务重新复活。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TavernPalette.TextSecondary,
+            )
+        },
+        confirmButton = {
+            TavernPill(label = "确认遗忘", onClick = onConfirm, danger = true)
+        },
+        dismissButton = {
+            TavernPill(label = "取消", onClick = onDismiss)
+        },
+    )
+}
+
 /** Called by the screen; grouped so the composable stays within the parameter-count budget. */
 internal data class SessionMemoryActions(
     val onBack: () -> Unit,
@@ -401,6 +504,8 @@ internal data class SessionMemoryActions(
     val onSave: (factId: String, revision: Long, subject: String, predicate: String, value: String) -> Unit,
     val onRevert: (factId: String, revision: Long) -> Unit,
     val onRetryFailed: () -> Unit,
+    val onDelete: (factId: String) -> Unit = {},
+    val onConsolidate: () -> Unit = {},
 )
 
 private const val MAX_FIELD_CHARS = 2_000

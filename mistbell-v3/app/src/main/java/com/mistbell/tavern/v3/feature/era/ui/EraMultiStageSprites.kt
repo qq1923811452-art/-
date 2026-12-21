@@ -786,7 +786,12 @@ internal fun EraMultiStageSprites(
                         }
                     }
 
-                LaunchedEffect(intimate, actor.key) {
+                LaunchedEffect(
+                    intimate,
+                    actor.key,
+                    hud?.target?.clothesTop,
+                    hud?.target?.clothesBottom,
+                ) {
                     if (actor.isPrimary) state.syncFromHud(hud, intimate)
                 }
                 LaunchedEffect(lastPickedSeq, actor.key) {
@@ -1084,7 +1089,7 @@ private fun BoxWithConstraintsScope.SingleActorStageLayer(
                                 name = actor.displayName,
                                 charaNoHint = safeCharaNo,
                                 heightPx = heightPx,
-                                intimate = intimate || interactionState.clothingState == EraClothingState.NUDE,
+                                intimate = interactionState.clothingState == EraClothingState.NUDE,
                                 clothingTag = interactionState.clothingState.spriteTag,
                                 preferredMoods = activeMoods,
                                 portraitPack = portraitPack,

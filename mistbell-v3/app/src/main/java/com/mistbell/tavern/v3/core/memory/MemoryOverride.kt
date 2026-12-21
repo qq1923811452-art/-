@@ -51,6 +51,16 @@ object MemoryLogicalKey {
         predicate: String,
     ): String {
         val normalizedSubject = normalize(subject)
+        val canonicalPredicate = TemporalFactLedger.canonicalSingleValuedPredicate(predicate)
+        return "${normalizedSubject.length}:$normalizedSubject$canonicalPredicate"
+    }
+
+    /** Legacy non-synonymized key format retained for backward read compatibility with old overrides. */
+    internal fun legacyOf(
+        subject: String,
+        predicate: String,
+    ): String {
+        val normalizedSubject = normalize(subject)
         return "${normalizedSubject.length}:$normalizedSubject${normalize(predicate)}"
     }
 
@@ -121,10 +131,19 @@ object EffectiveMemoryResolver {
                     if (!fact.isCurrent || TemporalFactLedger.isAdditivePredicate(fact.predicate)) {
                         directOverride
                     } else {
+                        val canonicalKey = MemoryLogicalKey.of(fact.subject, fact.predicate)
+                        val legacyKey = MemoryLogicalKey.legacyOf(fact.subject, fact.predicate)
+                        val logicalCandidates =
+                            buildList {
+                                byLogicalKey[canonicalKey]?.let(::addAll)
+                                if (legacyKey != canonicalKey) {
+                                    byLogicalKey[legacyKey]?.let(::addAll)
+                                }
+                            }
                         val logicalOverride =
-                            byLogicalKey[MemoryLogicalKey.of(fact.subject, fact.predicate)]
-                                ?.filter { it.scopeId == fact.conversationId }
-                                ?.maxByOrNull(MemoryOverride::revision)
+                            logicalCandidates
+                                .filter { it.scopeId == fact.conversationId }
+                                .maxByOrNull(MemoryOverride::revision)
                         when {
                             directOverride == null -> logicalOverride
                             logicalOverride == null -> directOverride
@@ -167,13 +186,36 @@ object EffectiveMemoryResolver {
         )
     }
 
+    @Suppress("ReturnCount")
     fun originalKey(
         override: MemoryOverride,
         factsById: Map<String, TemporalMemoryFact>,
-    ): String =
-        override.sourceLogicalKey ?: factsById[override.factId]?.let {
-            MemoryLogicalKey.of(it.subject, it.predicate)
-        } ?: override.logicalKey
+    ): String {
+        factsById[override.factId]?.let { origin ->
+            return MemoryLogicalKey.of(origin.subject, origin.predicate)
+        }
+        val persisted = override.sourceLogicalKey
+        if (persisted != null) {
+            val canonicalized = canonicalizePersistedKey(persisted)
+            if (canonicalized != null) return canonicalized
+            return persisted
+        }
+        return override.logicalKey
+    }
+
+    @Suppress("ReturnCount")
+    private fun canonicalizePersistedKey(raw: String): String? {
+        val colon = raw.indexOf(':')
+        if (colon <= 0) return null
+        val subjectLen = raw.substring(0, colon).toIntOrNull() ?: return null
+        val predicateStart = colon + 1 + subjectLen
+        if (subjectLen < 0 || predicateStart > raw.length) return null
+        val subjectPart = raw.substring(colon + 1, predicateStart)
+        val predicatePart = raw.substring(predicateStart)
+        if (predicatePart.isEmpty()) return null
+        val canonicalPredicate = TemporalFactLedger.canonicalSingleValuedPredicate(predicatePart)
+        return "$subjectLen:$subjectPart$canonicalPredicate"
+    }
 
     /** Current effective facts only, in the exact text form prompt retrieval consumes. */
     fun currentTexts(

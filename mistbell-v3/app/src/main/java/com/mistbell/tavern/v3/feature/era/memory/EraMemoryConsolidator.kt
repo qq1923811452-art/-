@@ -15,16 +15,12 @@ internal data class EraSceneAnchor(
     val intimate: Boolean,
     val primarySpeaker: String,
 ) {
-    /** 判断是否发生实质性场景切换（换地点 / 跨日 / 日常↔幽会 / 换主要互动角色）。 */
+    /** 判断是否发生实质性场景切换（换地点 / 跨日 / 日常↔幽会）。同房间多角色轮流发言不视为切换场景。 */
     fun hasSceneTransitionTo(next: EraSceneAnchor): Boolean {
         val placeChanged = place.isNotBlank() && next.place.isNotBlank() && place != next.place
         val dateChanged = date.isNotBlank() && next.date.isNotBlank() && date != next.date
         val modeChanged = intimate != next.intimate
-        val speakerChanged =
-            primarySpeaker.isNotBlank() &&
-                next.primarySpeaker.isNotBlank() &&
-                primarySpeaker != next.primarySpeaker
-        return placeChanged || dateChanged || modeChanged || speakerChanged
+        return placeChanged || dateChanged || modeChanged
     }
 }
 
@@ -198,7 +194,8 @@ internal class EraMemoryConsolidator {
                 append(highlights.joinToString("；"))
             }.take(MAX_EPISODE_TOTAL_CHARS)
 
-        val id = "era-scene:${buffer.last().turnId}"
+        val stamp = "%013d".format(java.util.Locale.ROOT, System.currentTimeMillis().coerceAtLeast(0L))
+        val id = "era-scene:$stamp:${buffer.last().turnId}"
         return EraConsolidatedEpisode(
             id = id,
             summaryText = summary,

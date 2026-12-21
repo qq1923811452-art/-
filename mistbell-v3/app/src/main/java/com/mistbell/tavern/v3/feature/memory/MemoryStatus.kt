@@ -6,6 +6,7 @@ import android.content.Context
 import com.mistbell.tavern.v3.core.memory.EffectiveMemoryResolver
 import com.mistbell.tavern.v3.core.memory.IncrementalVectorIndexPolicy
 import com.mistbell.tavern.v3.core.memory.MemoryFactConsolidator
+import com.mistbell.tavern.v3.core.network.EndpointPolicy
 import com.mistbell.tavern.v3.core.security.AndroidKeystoreMemoryCredentialStore
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryOverrideStore
 import com.mistbell.tavern.v3.core.storage.AtomicMemoryTextStore
@@ -349,7 +350,8 @@ internal object MemoryStatusDiagnosis {
         when {
             !snapshot.extractionEnabled -> "记忆抽取已关闭，不会再写入新记忆。"
             !snapshot.configured -> "未配置记忆模型或接口地址，请先完善记忆设置。"
-            !snapshot.credentialSaved -> "未保存记忆 API Key，抽取任务不会入队。"
+            !snapshot.credentialSaved && !EndpointPolicy.isLoopbackHttp(snapshot.endpoint) ->
+                "未保存记忆 API Key，抽取任务不会入队。"
             snapshot.queueUnreadable -> "抽取队列读取失败，原始队列已保留。"
             snapshot.failedJobs > 0 -> failedJobsHint(snapshot)
             snapshot.factIssue != null -> "事实库读取异常：${snapshot.factIssue}。"

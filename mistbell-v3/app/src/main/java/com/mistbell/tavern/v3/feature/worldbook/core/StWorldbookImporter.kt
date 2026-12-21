@@ -3,6 +3,7 @@
 
 package com.mistbell.tavern.v3.feature.worldbook.core
 
+import com.mistbell.tavern.v3.feature.worldbook.WorldBookParser
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -16,22 +17,30 @@ import java.util.Locale
 @Suppress("TooManyFunctions")
 object StWorldbookImporter {
     fun import(rawJson: String): WorldbookDocument {
-        val root = JSONObject(rawJson)
+        val root = JSONObject(rawJson.removePrefix("\uFEFF"))
         val entriesNode =
             root.opt("entries")
                 ?: throw IllegalArgumentException("Worldbook JSON is missing 'entries'.")
-        val entries =
+        val rootRecursiveScanning = root.optBoolean("recursive_scanning", false)
+        val rawEntries =
             when (entriesNode) {
                 is JSONObject ->
                     entriesNode.keys().asSequence()
                         .sorted()
-                        .mapNotNull { key -> parseEntry(key, entriesNode.optJSONObject(key)) }
+                        .mapNotNull { key -> parseEntry(key, entriesNode.optJSONObject(key), rootRecursiveScanning) }
                         .toList()
                 is JSONArray ->
                     (0 until entriesNode.length()).mapNotNull { index ->
-                        parseEntry(index.toString(), entriesNode.optJSONObject(index))
+                        parseEntry(index.toString(), entriesNode.optJSONObject(index), rootRecursiveScanning)
                     }
                 else -> throw IllegalArgumentException("'entries' must be an object or array.")
+            }
+        val seenIds = mutableMapOf<String, Int>()
+        val entries =
+            rawEntries.map { entry ->
+                val count = (seenIds[entry.id] ?: 0) + 1
+                seenIds[entry.id] = count
+                if (count == 1) entry else entry.copy(id = "${entry.id}#$count")
             }
         require(entries.isNotEmpty()) { "Worldbook contains no readable entries." }
         return WorldbookDocument(
@@ -43,19 +52,26 @@ object StWorldbookImporter {
     private fun parseEntry(
         key: String,
         node: JSONObject?,
+        rootRecursiveScanning: Boolean,
     ): WorldbookEntry? {
         val content = node?.let { optNonNullString(it, "content").trim() }.orEmpty()
         if (node == null || content.isEmpty()) return null
         val extensions = node.optJSONObject("extensions")
         val position = readPosition(node, extensions)
         val depth = (nullableInt(node, extensions, "depth") ?: 0).coerceIn(0, 10)
+        val preventRecursion = booleanField(node, extensions, "preventRecursion", "prevent_recursion")
+        val excludeRecursion = booleanField(node, extensions, "excludeRecursion", "exclude_recursion")
+        val delayUntilRecursion = booleanField(node, extensions, "delayUntilRecursion", "delay_until_recursion")
+        val explicitRecursive = nullableBooleanField(node, extensions, "recursive")
+        val recursive = explicitRecursive ?: (rootRecursiveScanning && !preventRecursion)
+        val stickyTurns = readStickyTurns(field(node, extensions, "sticky"))
         return WorldbookEntry(
             id = firstNonEmptyString(node, "uid", "id") ?: key,
             comment = firstNonEmptyString(node, "comment", "name", "title").orEmpty(),
             keys = readKeys(node, "key", "keys"),
             secondaryKeys = readKeys(node, "keysecondary", "secondary_keys", "secondaryKeys"),
             requireSecondaryMatch = booleanField(node, extensions, "selective", "require_secondary_match"),
-            recursive = booleanField(node, extensions, "recursive"),
+            recursive = recursive,
             content = content,
             constant = booleanField(node, extensions, "constant", "always_on"),
             disabled = isDisabled(node, extensions),
@@ -64,10 +80,21 @@ object StWorldbookImporter {
             depth = if (position == WorldbookPositions.DEPTH) depth else 0,
             probability = readProbability(node, extensions),
             depthRole = readDepthRole(node, extensions),
-            sticky = readSticky(field(node, extensions, "sticky")),
+            sticky = stickyTurns > 0,
+            stickyTurns = stickyTurns,
             cooldown = (nullableInt(node, extensions, "cooldown") ?: 0).coerceAtLeast(0),
             delay = (nullableInt(node, extensions, "delay") ?: 0).coerceAtLeast(0),
             groupName = ((field(node, extensions, "group") as? String).orEmpty()).trim(),
+            selectiveLogic =
+                SelectiveLogic.fromRaw(
+                    field(node, extensions, "selectiveLogic")
+                        ?: field(node, extensions, "selective_logic"),
+                ),
+            preventRecursion = preventRecursion,
+            excludeRecursion = excludeRecursion,
+            delayUntilRecursion = delayUntilRecursion,
+            caseSensitive = booleanField(node, extensions, "case_sensitive", "caseSensitive"),
+            matchWholeWords = booleanField(node, extensions, "match_whole_words", "matchWholeWords"),
         )
     }
 
@@ -98,7 +125,7 @@ object StWorldbookImporter {
                 (0 until raw.length()).mapNotNull { index ->
                     (raw.opt(index) as? String)?.trim()?.takeIf(String::isNotEmpty)
                 }
-            is String -> raw.split(',').map(String::trim).filter(String::isNotEmpty)
+            is String -> WorldBookParser.splitKeywordString(raw)
             else -> emptyList()
         }
     }
@@ -140,21 +167,35 @@ object StWorldbookImporter {
             else -> WorldbookPositions.BEFORE_PROMPT
         }
 
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
     private fun readProbability(
         node: JSONObject,
         extensions: JSONObject?,
     ): Double {
         if (field(node, extensions, "useProbability") as? Boolean == false) return 1.0
-        val raw =
-            when (val value = field(node, extensions, "probability")) {
-                is Number -> value.toDouble()
-                is String -> value.trim().toDoubleOrNull()
-                else -> null
+        val value = field(node, extensions, "probability") ?: return 1.0
+        return when (value) {
+            is Int -> (value.toDouble() / 100.0).coerceIn(0.0, 1.0)
+            is Long -> (value.toDouble() / 100.0).coerceIn(0.0, 1.0)
+            is Number -> {
+                val raw = value.toDouble()
+                when {
+                    !raw.isFinite() -> 1.0
+                    raw > 1.0 -> (raw / 100.0).coerceIn(0.0, 1.0)
+                    else -> raw.coerceIn(0.0, 1.0)
+                }
             }
-        return when {
-            raw == null || !raw.isFinite() -> 1.0
-            raw > 1.0 -> (raw / 100.0).coerceIn(0.0, 1.0)
-            else -> raw.coerceIn(0.0, 1.0)
+            is String -> {
+                val trimmed = value.trim()
+                val raw = trimmed.toDoubleOrNull()
+                when {
+                    raw == null || !raw.isFinite() -> 1.0
+                    '.' !in trimmed -> (raw / 100.0).coerceIn(0.0, 1.0)
+                    raw > 1.0 -> (raw / 100.0).coerceIn(0.0, 1.0)
+                    else -> raw.coerceIn(0.0, 1.0)
+                }
+            }
+            else -> 1.0
         }
     }
 
@@ -181,12 +222,16 @@ object StWorldbookImporter {
             else -> WorldbookPositions.ROLE_SYSTEM
         }
 
-    private fun readSticky(raw: Any?): Boolean =
+    private fun readStickyTurns(raw: Any?): Int =
         when (raw) {
-            is Boolean -> raw
-            is Number -> raw.toDouble() > 0.0
-            is String -> raw.equals("true", ignoreCase = true) || raw.toDoubleOrNull()?.let { it > 0.0 } == true
-            else -> false
+            is Boolean -> if (raw) 1 else 0
+            is Number -> raw.toInt().coerceAtLeast(0)
+            is String ->
+                when {
+                    raw.equals("true", ignoreCase = true) -> 1
+                    else -> raw.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                }
+            else -> 0
         }
 
     private fun field(
@@ -197,15 +242,20 @@ object StWorldbookImporter {
         extensions?.opt(name)?.takeUnless { it == JSONObject.NULL }
             ?: node.opt(name)?.takeUnless { it == JSONObject.NULL }
 
+    private fun nullableBooleanField(
+        node: JSONObject,
+        extensions: JSONObject?,
+        vararg names: String,
+    ): Boolean? =
+        names.asSequence()
+            .mapNotNull { field(node, extensions, it) as? Boolean }
+            .firstOrNull()
+
     private fun booleanField(
         node: JSONObject,
         extensions: JSONObject?,
         vararg names: String,
-    ): Boolean =
-        names.asSequence()
-            .mapNotNull { field(node, extensions, it) as? Boolean }
-            .firstOrNull()
-            ?: false
+    ): Boolean = nullableBooleanField(node, extensions, *names) ?: false
 
     private fun firstNonEmptyString(
         node: JSONObject,

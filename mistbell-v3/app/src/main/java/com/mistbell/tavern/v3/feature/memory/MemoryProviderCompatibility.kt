@@ -555,7 +555,7 @@ internal object MemoryProviderCompatibility {
         )
     }
 
-    @Suppress("ReturnCount")
+    @Suppress("NestedBlockDepth", "ReturnCount")
     private fun parseNonSseJsonResponse(raw: String): ParsedCompletionResponse? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
@@ -615,6 +615,7 @@ internal object MemoryProviderCompatibility {
             }
 
         var visibleContent = contentParts.text
+        var finalReasoning = combinedReasoning
         if (visibleContent.isEmpty() && message == null) {
             // Support Gemini native candidates or bare JSON root object.
             val candidateParts =
@@ -623,7 +624,12 @@ internal object MemoryProviderCompatibility {
                     ?.optJSONObject("content")
                     ?.optJSONArray("parts")
             if (candidateParts != null) {
-                visibleContent = extractArrayContentParts(candidateParts).text
+                val extracted = extractArrayContentParts(candidateParts)
+                visibleContent = extracted.text
+                if (extracted.thinking.isNotEmpty()) {
+                    finalReasoning =
+                        if (finalReasoning.isEmpty()) extracted.thinking else "$finalReasoning\n${extracted.thinking}"
+                }
             } else if (root.has("facts") || root.has("retractions") ||
                 root.has("merged_facts") || root.has("drop_ids")
             ) {
@@ -633,7 +639,7 @@ internal object MemoryProviderCompatibility {
 
         return ParsedCompletionResponse(
             content = visibleContent,
-            reasoning = combinedReasoning,
+            reasoning = finalReasoning,
             finishReason = finishReason,
             completionTokens = completionTokens,
             reasoningTokens = reasoningTokens,
@@ -683,7 +689,7 @@ internal object MemoryProviderCompatibility {
 
     private fun extractSingleBlockContent(part: JSONObject): ExtractedContentParts {
         val type = part.optString("type", "").trim().lowercase(Locale.ROOT)
-        if (type == "thinking" || type == "reasoning" || type == "thought") {
+        if (type == "thinking" || type == "reasoning" || type == "thought" || part.optBoolean("thought", false)) {
             val nestedThinking =
                 when (val nested = part.opt("thinking")) {
                     is String -> nested

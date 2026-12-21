@@ -25,6 +25,8 @@ data class ProviderProfile(
     val thinkingBodyTemplate: String? = null,
     /** JSON merged into the request body when thinking mode is explicitly disabled. */
     val thinkingDisabledBody: String? = null,
+    /** Extra non-reserved HTTP headers sent with provider requests (e.g. OpenRouter HTTP-Referer). */
+    val customHeaders: Map<String, String> = emptyMap(),
 )
 
 class ProviderProfileSet(

@@ -88,6 +88,24 @@ class MemoryExtractionBatchInputFactoryTest {
         }
     }
 
+    @Test fun collectsAllContiguousGroupRepliesAndUsesGlobalIndexForZeroTimestamp() {
+        val history =
+            listOf(
+                PersistedChatMessage("u1", "user", "hi", 0L, PersistedChatMessage.DeliveryState.COMPLETE),
+                PersistedChatMessage("a1", "assistant", "hello", 0L, PersistedChatMessage.DeliveryState.COMPLETE, speakerName = "Alice"),
+                PersistedChatMessage("u2", "user", "what do you think?", 0L, PersistedChatMessage.DeliveryState.COMPLETE),
+                PersistedChatMessage("a2", "assistant", "I agree", 0L, PersistedChatMessage.DeliveryState.COMPLETE, speakerName = "Alice"),
+                PersistedChatMessage("a3", "assistant", "Me too", 0L, PersistedChatMessage.DeliveryState.COMPLETE, speakerName = "Bob"),
+            )
+        val input = factory.create(job(listOf("u2")), history)
+        assertEquals(
+            "User: what do you think?\nAssistant: [Alice] I agree\n[Bob] Me too",
+            input.textByTurnId.getValue("u2"),
+        )
+        // Global index of u2 is 2 -> fallback timestamp is 3L (> u1's 1L).
+        assertEquals(3L, input.turnObservedAtEpochMillis.getValue("u2"))
+    }
+
     private fun job(turnIds: List<String>) =
         MemoryExtractionJob(
             id = "job-1",

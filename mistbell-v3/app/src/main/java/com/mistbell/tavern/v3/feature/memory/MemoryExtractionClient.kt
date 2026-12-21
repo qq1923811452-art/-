@@ -25,22 +25,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-private val THINK_BLOCK_REGEX =
-    Regex("<think>.*?</think>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-private val ORPHAN_THINK_CLOSE_REGEX =
-    Regex("^.*?</think>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-private val MARKDOWN_FENCE_REGEX =
-    Regex("```[A-Za-z0-9_-]*\\s*([\\s\\S]*?)```")
-
-/** Removes closed reasoning blocks (and orphan `</think>` prefixes) so their braces cannot break JSON extraction. */
-internal fun stripThinkingBlocks(text: String): String {
-    val closedRemoved = text.replace(THINK_BLOCK_REGEX, "")
-    return if (closedRemoved.contains("</think>", ignoreCase = true)) {
-        closedRemoved.replaceFirst(ORPHAN_THINK_CLOSE_REGEX, "")
-    } else {
-        closedRemoved
-    }
-}
+/** Removes closed, orphan-closing, and unclosed reasoning blocks so their braces cannot break JSON extraction. */
+internal fun stripThinkingBlocks(text: String): String = MemoryJsonRecovery.stripThinkingBlocks(text)
 
 private val TURN_ALIAS_PATTERN =
     Regex("^(?:turn[_\\-\\s]?|[tT][_\\-\\s]?|#)?(\\d+)$", RegexOption.IGNORE_CASE)
@@ -941,7 +927,7 @@ class MemoryExtractionClient(
      * Tries strict JSON parsing before any text repair so valid Chinese curly quotes (“...”) inside
      * string values are never corrupted into unescaped ASCII double quotes.
      */
-    @Suppress("ReturnCount")
+    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
     private fun parseFactsWithFallback(
         rawContent: String,
         turnIdsInOrder: List<String>,
@@ -949,20 +935,31 @@ class MemoryExtractionClient(
     ): MemoryExtractionResult {
         require(rawContent.length <= MAX_RESPONSE_BYTES) { "Memory response is too large." }
         val cleaned = stripThinkingBlocks(rawContent).trim().removePrefix("\uFEFF")
-        val candidates = collectJsonCandidates(cleaned)
+        val candidates = MemoryJsonRecovery.collectJsonCandidates(cleaned, MAX_JSON_CANDIDATES)
         if (candidates.isEmpty()) {
             throw FactValidationException("no_json_structure")
         }
 
         val bareModes = if (allowBareSingleFactObject) listOf(false, true) else listOf(false)
         var lastError: Exception? = null
+        var bareEmptyFallback: MemoryExtractionResult? = null
 
         fun tryParseAll(transform: (String) -> String?): MemoryExtractionResult? {
             for (allowBare in bareModes) {
                 for (candidate in candidates) {
                     val prepared = transform(candidate) ?: continue
                     try {
-                        return parseFactsFromJson(prepared, turnIdsInOrder, allowBare)
+                        val parsed = parseFactsFromJson(prepared, turnIdsInOrder, allowBare)
+                        val isBareEmptyBrace =
+                            prepared.trim() == "{}" &&
+                                parsed.facts.isEmpty() &&
+                                parsed.retractions.isEmpty() &&
+                                parsed.sceneSummary == null
+                        if (isBareEmptyBrace && candidates.size > 1) {
+                            if (bareEmptyFallback == null) bareEmptyFallback = parsed
+                            continue
+                        }
+                        return parsed
                     } catch (error: Exception) {
                         lastError = error
                     }
@@ -975,149 +972,15 @@ class MemoryExtractionClient(
         tryParseAll { it }?.let { return it }
         // Pass 2: strip trailing commas outside string literals only
         tryParseAll { candidate ->
-            stripTrailingCommasOutsideStrings(candidate).takeIf { it != candidate }
+            MemoryJsonRecovery.stripTrailingCommasOutsideStrings(candidate).takeIf { it != candidate }
         }?.let { return it }
         // Pass 3: last-resort curly-quote normalization for models that emit curly JSON delimiters
         tryParseAll { candidate ->
-            val repaired =
-                stripTrailingCommasOutsideStrings(
-                    candidate
-                        .replace('\u201C', '"').replace('\u201D', '"')
-                        .replace('\u2018', '\'').replace('\u2019', '\''),
-                )
-            repaired.takeIf { it != candidate }
+            MemoryJsonRecovery.repairCurlyQuotesAndCommas(candidate).takeIf { it != candidate }
         }?.let { return it }
 
+        bareEmptyFallback?.let { return it }
         throw lastError ?: FactValidationException("json_parse_failed")
-    }
-
-    private fun collectJsonCandidates(cleaned: String): List<String> {
-        val candidates = LinkedHashSet<String>()
-        if (isSingleBalancedJson(cleaned)) {
-            candidates += cleaned
-        }
-        MARKDOWN_FENCE_REGEX.findAll(cleaned).toList().asReversed().forEach { match ->
-            val inside = match.groupValues[1].trim()
-            if (inside.isNotEmpty()) {
-                if (isSingleBalancedJson(inside)) candidates += inside
-                extractBalancedJsonSlices(inside).asReversed().forEach(candidates::add)
-            }
-        }
-        if (cleaned.startsWith("```")) {
-            val stripped = cleaned.replaceFirst(Regex("^```[A-Za-z0-9_-]*\\s*"), "").trim()
-            if (stripped.isNotEmpty()) {
-                if (isSingleBalancedJson(stripped)) candidates += stripped
-                extractBalancedJsonSlices(stripped).asReversed().forEach(candidates::add)
-            }
-        }
-        extractBalancedJsonSlices(cleaned).asReversed().forEach(candidates::add)
-        return candidates.toList()
-    }
-
-    private fun isSingleBalancedJson(text: String): Boolean =
-        text.isNotEmpty() &&
-            (text[0] == '{' || text[0] == '[') &&
-            findBalancedEnd(text, 0) == text.lastIndex
-
-    /** Scans balanced top-level `{...}` / `[...]` slices while ignoring brackets inside JSON strings. */
-    private fun extractBalancedJsonSlices(text: String): List<String> {
-        val slices = mutableListOf<String>()
-
-        @Suppress("LoopWithTooManyJumpStatements")
-        var index = 0
-        while (index < text.length && slices.size < MAX_JSON_CANDIDATES) {
-            val ch = text[index]
-            if (ch != '{' && ch != '[') {
-                index++
-                continue
-            }
-            val end = findBalancedEnd(text, index)
-            if (end > index) {
-                slices += text.substring(index, end + 1)
-                index = end + 1
-            } else {
-                val close = if (ch == '{') '}' else ']'
-                val lastClose = text.lastIndexOf(close)
-                if (lastClose > index) {
-                    slices += text.substring(index, lastClose + 1)
-                }
-                break
-            }
-        }
-        return slices
-    }
-
-    @Suppress("NestedBlockDepth")
-    private fun findBalancedEnd(
-        text: String,
-        start: Int,
-    ): Int {
-        val open = text[start]
-        val close = if (open == '{') '}' else ']'
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (index in start until text.length) {
-            val ch = text[index]
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    ch == '\\' -> escaped = true
-                    ch == '"' -> inString = false
-                }
-            } else {
-                when (ch) {
-                    '"' -> inString = true
-                    open -> depth++
-                    close -> {
-                        depth--
-                        if (depth == 0) return index
-                    }
-                }
-            }
-        }
-        return -1
-    }
-
-    /** Removes trailing commas before `}` or `]` outside quoted string literals. */
-    @Suppress("CyclomaticComplexMethod")
-    private fun stripTrailingCommasOutsideStrings(json: String): String {
-        val out = StringBuilder(json.length)
-        var inString = false
-        var escaped = false
-
-        @Suppress("LoopWithTooManyJumpStatements")
-        var index = 0
-        while (index < json.length) {
-            val ch = json[index]
-            if (inString) {
-                out.append(ch)
-                when {
-                    escaped -> escaped = false
-                    ch == '\\' -> escaped = true
-                    ch == '"' -> inString = false
-                }
-                index++
-                continue
-            }
-            if (ch == '"') {
-                inString = true
-                out.append(ch)
-                index++
-                continue
-            }
-            if (ch == ',') {
-                var lookahead = index + 1
-                while (lookahead < json.length && json[lookahead].isWhitespace()) lookahead++
-                if (lookahead < json.length && (json[lookahead] == '}' || json[lookahead] == ']')) {
-                    index++
-                    continue
-                }
-            }
-            out.append(ch)
-            index++
-        }
-        return out.toString()
     }
 
     @Suppress("ReturnCount")

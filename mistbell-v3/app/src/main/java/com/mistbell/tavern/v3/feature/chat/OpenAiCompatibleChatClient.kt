@@ -3,6 +3,8 @@ package com.mistbell.tavern.v3.feature.chat
 import com.mistbell.tavern.v3.core.model.ProviderKind
 import com.mistbell.tavern.v3.core.model.ProviderProfileSet
 import com.mistbell.tavern.v3.core.network.EndpointPolicy
+import com.mistbell.tavern.v3.core.settings.ApiProfileRepository
+import com.mistbell.tavern.v3.feature.memory.MemoryProviderCompatibility
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -172,12 +174,18 @@ class OpenAiCompatibleChatClient(
                     .put("content", message.content),
             )
         }
+        val capability = MemoryProviderCompatibility.resolveCapability(baseUrl, profile.modelId)
         val body =
             JSONObject()
                 .put("model", profile.modelId)
                 .put("stream", options.stream)
-                .put("temperature", options.temperature)
-                .put("max_tokens", options.maxTokens)
+                .apply {
+                    if (capability.sendTemperature) put("temperature", options.temperature)
+                    put(
+                        if (capability.useMaxCompletionTokens) "max_completion_tokens" else "max_tokens",
+                        options.maxTokens,
+                    )
+                }
                 .put("messages", messagesJson)
                 .also { payload ->
                     if (options.includeUsage && options.stream) {
@@ -215,6 +223,9 @@ class OpenAiCompatibleChatClient(
                 .header("Content-Type", "application/json")
                 .post(body)
         if (apiKey != null) requestBuilder.header("Authorization", "Bearer $apiKey")
+        ApiProfileRepository.sanitizeHeaders(profile.customHeaders).forEach { (k, v) ->
+            requestBuilder.header(k, v)
+        }
 
         val call = httpClient.newCall(requestBuilder.build())
         if (!options.stream) {
@@ -408,7 +419,11 @@ class OpenAiCompatibleChatClient(
                                         completionChars += text.length
                                         observer.onDelta(text)
                                     }
-                                ChatCompletionParser.textOf(delta.opt("reasoning_content"))
+                                val reasoningRaw =
+                                    delta.opt("reasoning_content")
+                                        ?: delta.opt("reasoning")
+                                        ?: delta.opt("thinking")
+                                ChatCompletionParser.textOf(reasoningRaw)
                                     ?.takeIf(String::isNotEmpty)
                                     ?.let(observer::onReasoningDelta)
                             }
@@ -467,6 +482,7 @@ class OpenAiCompatibleChatClient(
                 "stream_options",
                 "temperature",
                 "max_tokens",
+                "max_completion_tokens",
                 "n",
                 "stop",
             )
