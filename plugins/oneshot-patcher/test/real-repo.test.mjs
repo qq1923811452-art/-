@@ -3,18 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { packContext } from '../server/lib/packer.mjs';
 import { applyPatchBatch } from '../server/lib/applier.mjs';
 import { lineHash2 } from '../server/lib/hashline.mjs';
 import { normalizeToLf } from '../server/lib/paths.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REAL_REPO = process.env.ONESHOT_REAL_REPO || path.resolve(__dirname, '..', '..', '..');
+const REAL_REPO = String(process.env.ONESHOT_REAL_REPO || '').trim();
 
 test('Real-repo verification on Mistbell Tavern (890-file Kotlin/Android repo, non-destructive)', async (t) => {
-  if (!fs.existsSync(REAL_REPO)) {
-    t.skip(`Real repo not present at ${REAL_REPO}`);
+  if (!REAL_REPO || !fs.existsSync(REAL_REPO)) {
+    t.skip(
+      REAL_REPO
+        ? `Real repo not present at ${REAL_REPO}`
+        : 'ONESHOT_REAL_REPO is not configured',
+    );
     return;
   }
 

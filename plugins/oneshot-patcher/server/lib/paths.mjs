@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import ignore from 'ignore';
 
 export const DEFAULT_EXCLUDE_DIRS = [
@@ -43,6 +44,48 @@ export const BINARY_EXTENSIONS = new Set([
   '.sqlite', '.sqlite3', '.db', '.lockb',
 ]);
 
+const BUNDLE_ID_RE = /^bnd_\d{14}_[0-9a-f]{6}$/;
+const BATCH_ID_RE = /^bat_\d{14}_[0-9a-f]{6}$/;
+
+export function validateBundleId(rawId) {
+  const id = String(rawId || '').trim();
+  if (!BUNDLE_ID_RE.test(id)) {
+    throw new Error(`Invalid bundle_id: "${id}"`);
+  }
+  return id;
+}
+
+export function validateBatchId(rawId) {
+  const id = String(rawId || '').trim();
+  if (!BATCH_ID_RE.test(id)) {
+    throw new Error(`Invalid batch_id: "${id}"`);
+  }
+  return id;
+}
+
+export function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Symlink/alias-safe ESM entrypoint check (handles Android /data/user/0 vs /data/data,
+ * macOS /tmp vs /private/tmp, symlinked plugin directories, pnpm/npm links).
+ */
+export function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const modulePath = fileURLToPath(metaUrl);
+  const entryPath = path.resolve(argv1);
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(modulePath);
+  } catch {
+    return entryPath === path.resolve(modulePath);
+  }
+}
+
 export function resolvePluginDataDir(explicitDir = '') {
   const candidates = [
     explicitDir,
@@ -51,9 +94,10 @@ export function resolvePluginDataDir(explicitDir = '') {
     path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'oneshot-patcher'),
   ];
   for (const raw of candidates) {
-    const trimmed = String(raw || '').trim();
-    if (trimmed && !trimmed.includes('${PLUGIN_DATA}')) {
-      const resolved = path.resolve(trimmed);
+    if (raw === undefined || raw === null) continue;
+    const str = String(raw);
+    if (str.trim().length > 0 && !str.includes('${PLUGIN_DATA}')) {
+      const resolved = path.resolve(str);
       fs.mkdirSync(resolved, { recursive: true });
       return resolved;
     }
@@ -64,46 +108,411 @@ export function resolvePluginDataDir(explicitDir = '') {
 }
 
 export function resolveWorkspaceRoot(explicitRoot = '') {
-  const raw = String(explicitRoot || process.env.ONESHOT_WORKSPACE_ROOT || process.cwd()).trim();
-  return path.resolve(raw);
+  const candidates = [explicitRoot, process.env.ONESHOT_WORKSPACE_ROOT, process.cwd()];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null) continue;
+    const str = String(raw);
+    if (str.trim().length > 0) {
+      return path.resolve(str);
+    }
+  }
+  return path.resolve(process.cwd());
+}
+
+/**
+ * Resolves a workspace root to its canonical physical directory so bundles and snapshots
+ * stay bound to the original directory even if a switchable symlink root later repoints (H02).
+ */
+export function resolveCanonicalWorkspaceRoot(explicitRoot = '') {
+  return safeRealpath(resolveWorkspaceRoot(explicitRoot));
+}
+
+export function sameWorkspaceRoot(a, b) {
+  const sa = a === undefined || a === null ? '' : String(a);
+  const sb = b === undefined || b === null ? '' : String(b);
+  if (sa.trim().length === 0 || sb.trim().length === 0) return false;
+  const ra = resolveCanonicalWorkspaceRoot(sa);
+  const rb = resolveCanonicalWorkspaceRoot(sb);
+  return process.platform === 'win32'
+    ? ra.toLowerCase() === rb.toLowerCase()
+    : ra === rb;
+}
+
+function isInsideRoot(root, target) {
+  const cmpRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+  const cmpCand = process.platform === 'win32' ? target.toLowerCase() : target;
+  const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
+  return cmpCand === cmpRoot || cmpCand.startsWith(prefix);
+}
+
+function findNearestExistingAncestor(targetPath) {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    try {
+      fs.lstatSync(cur);
+      return cur;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function isExactPath(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Maps an aliased absolute path (e.g. Android `/data/user/0/.../ws/new.txt` or a symlinked
+ * workspace root `current/link.txt`) onto `realRoot` by walking prefixes TOP-DOWN and stopping
+ * at the FIRST prefix whose realpath equals `realRoot`, keeping all remaining segments verbatim.
+ * - Preserves internal file symlinks (`link.txt -> real.txt`) and internal dir symlinks (`loop -> A`)
+ *   for downstream `assertNotSymlinkTarget` rejection (I03, I04).
+ * - Allows non-existent new files under a valid workspace root alias (I14).
+ * - Conservatively returns null for external aliases that point directly to a file without traversing
+ *   a prefix matching `realRoot`.
+ */
+function mapAliasedAbsolutePathToRealRoot(realRoot, absCand) {
+  const parsed = path.parse(absCand);
+  const rootPrefix = parsed.root;
+  const tail = absCand.slice(rootPrefix.length);
+  const segments = tail.split(path.sep).filter(Boolean);
+
+  try {
+    if (isExactPath(fs.realpathSync(rootPrefix), realRoot)) {
+      return path.join(realRoot, ...segments);
+    }
+  } catch {}
+
+  let cur = rootPrefix;
+  for (let i = 0; i < segments.length; i++) {
+    cur = path.join(cur, segments[i]);
+    let realCur;
+    try {
+      realCur = fs.realpathSync(cur);
+    } catch {
+      // Stop as soon as a prefix does not exist; deeper prefixes cannot exist either
+      return null;
+    }
+    if (isExactPath(realCur, realRoot)) {
+      // Stop at the FIRST (shallowest) matching root prefix so deeper internal symlinks (e.g. loop -> A) stay intact
+      return path.join(realRoot, ...segments.slice(i + 1));
+    }
+  }
+  return null;
 }
 
 export function toPosixRel(workspaceRoot, absOrRelPath) {
-  const root = path.resolve(workspaceRoot);
-  const abs = path.isAbsolute(absOrRelPath) ? path.resolve(absOrRelPath) : path.resolve(root, absOrRelPath);
-  const rel = path.relative(root, abs);
+  const absRoot = path.resolve(workspaceRoot);
+  const realRoot = safeRealpath(absRoot);
+  let abs;
+  if (path.isAbsolute(absOrRelPath)) {
+    const rawAbs = path.resolve(absOrRelPath);
+    if (isInsideRoot(realRoot, rawAbs)) {
+      abs = rawAbs;
+    } else if (isInsideRoot(absRoot, rawAbs)) {
+      abs = path.resolve(realRoot, path.relative(absRoot, rawAbs));
+    } else {
+      abs = mapAliasedAbsolutePathToRealRoot(realRoot, rawAbs) || rawAbs;
+    }
+  } else {
+    abs = path.resolve(realRoot, absOrRelPath);
+  }
+  const rel = path.relative(realRoot, abs);
   return rel.split(path.sep).join('/');
 }
 
 export function resolveInsideWorkspace(workspaceRoot, filePath) {
-  const root = fs.realpathSync.native ? safeRealpath(path.resolve(workspaceRoot)) : path.resolve(workspaceRoot);
-  const candidate = path.isAbsolute(filePath)
-    ? path.resolve(filePath)
-    : path.resolve(root, filePath);
+  const absRoot = path.resolve(workspaceRoot);
+  const realRoot = safeRealpath(absRoot);
 
-  const cmpRoot = process.platform === 'win32' ? root.toLowerCase() : root;
-  const cmpCand = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
-  const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
-  if (cmpCand !== cmpRoot && !cmpCand.startsWith(prefix)) {
+  let candidate;
+  if (path.isAbsolute(filePath)) {
+    const absCand = path.resolve(filePath);
+    if (isInsideRoot(realRoot, absCand)) {
+      candidate = absCand;
+    } else if (isInsideRoot(absRoot, absCand)) {
+      candidate = path.resolve(realRoot, path.relative(absRoot, absCand));
+    } else {
+      const mapped = mapAliasedAbsolutePathToRealRoot(realRoot, absCand);
+      if (!mapped || !isInsideRoot(realRoot, mapped)) {
+        throw new Error(`Path escapes workspace root: ${filePath}`);
+      }
+      candidate = mapped;
+    }
+  } else {
+    candidate = path.resolve(realRoot, filePath);
+  }
+
+  if (!isInsideRoot(realRoot, candidate)) {
     throw new Error(`Path escapes workspace root: ${filePath}`);
   }
 
-  if (fs.existsSync(candidate)) {
-    const realCand = safeRealpath(candidate);
-    const cmpReal = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
-    if (cmpReal !== cmpRoot && !cmpReal.startsWith(prefix)) {
+  // Symlink escape guard for both existing files and new files inside symlinked parent directories
+  const ancestor = findNearestExistingAncestor(candidate);
+  if (ancestor) {
+    const realAncestor = safeRealpath(ancestor);
+    if (!isInsideRoot(realRoot, realAncestor)) {
       throw new Error(`Symlink escapes workspace root: ${filePath}`);
     }
   }
   return candidate;
 }
 
-function safeRealpath(p) {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
+/**
+ * Refuses mutating/deleting any symbolic link inside the workspace (including dangling symlinks
+ * and paths traversing an internal symlinked directory) so symlinks are never silently replaced
+ * or followed unexpectedly.
+ */
+export function assertNotSymlinkTarget(workspaceRoot, absTarget) {
+  const realRoot = safeRealpath(path.resolve(workspaceRoot));
+  const rel = path.relative(realRoot, absTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes workspace root: ${absTarget}`);
   }
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cur = realRoot;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let lst;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') break;
+      throw err;
+    }
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing operation on symbolic link path: ${toPosixRel(realRoot, cur)}`);
+    }
+  }
+}
+
+function writeTempFileClosed(tmpPath, buf, mode = null) {
+  let fd = null;
+  let created = false;
+  try {
+    fd = fs.openSync(tmpPath, 'wx', mode ?? 0o666);
+    created = true;
+    fs.writeFileSync(fd, buf);
+    if (mode !== null && process.platform !== 'win32') {
+      // fchmod on open fd bypasses umask (e.g. 0077 on Android/Termux) without path-based chmod after close
+      fs.fchmodSync(fd, mode);
+    }
+    const fdToClose = fd;
+    fd = null;
+    fs.closeSync(fdToClose);
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (created) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
+    throw err;
+  }
+}
+
+/**
+ * Verifies that `targetPath` still refers to the exact regular file created by our `wx` open
+ * (matching dev/ino identity and written byte ownership) before unlinking on failure (C12).
+ * Never unlinks a file replaced or modified externally.
+ */
+function safeCleanupCreatedExclusiveFile(targetPath, { createdStat, expectedBuf, writeCompleted }) {
+  let curStat;
+  try {
+    curStat = fs.lstatSync(targetPath, { bigint: true });
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { status: 'already_gone' };
+    return { status: 'cleanup_failed', reason: err.message };
+  }
+
+  if (!curStat.isFile()) {
+    return {
+      status: 'externally_replaced',
+      reason: 'Target path is no longer a regular file before cleanup; preserved target.',
+    };
+  }
+
+  if (
+    !createdStat ||
+    createdStat.ino <= 0n ||
+    curStat.dev !== createdStat.dev ||
+    curStat.ino !== createdStat.ino
+  ) {
+    return {
+      status: 'externally_replaced',
+      reason: 'Target path was replaced externally before cleanup; preserved replacement file.',
+    };
+  }
+
+  let curBuf;
+  try {
+    curBuf = fs.readFileSync(targetPath);
+  } catch (err) {
+    return { status: 'cleanup_failed', reason: `Failed reading target before cleanup: ${err.message}` };
+  }
+
+  const contentOwned = writeCompleted
+    ? curBuf.equals(expectedBuf)
+    : curBuf.length <= expectedBuf.length && expectedBuf.subarray(0, curBuf.length).equals(curBuf);
+
+  if (!contentOwned) {
+    return {
+      status: 'externally_replaced',
+      reason: 'Target content changed externally before cleanup; preserved external file.',
+    };
+  }
+
+  try {
+    fs.unlinkSync(targetPath);
+    return { status: 'removed' };
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { status: 'already_gone' };
+    return { status: 'cleanup_failed', reason: err.message };
+  }
+}
+
+export function atomicWriteBuffer(
+  targetPath,
+  data,
+  { mode = null, exclusive = false, beforePublish = null } = {},
+) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data ?? ''), 'utf8');
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+  const tmpPath = `${targetPath}.oneshot.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+
+  if (exclusive) {
+    // Fast pre-check so existing target fails immediately without creating a temp file
+    try {
+      fs.lstatSync(targetPath);
+      throw Object.assign(new Error(`File already exists: ${targetPath}`), { code: 'EEXIST' });
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+
+    // Strategy 1 (preferred): stage complete file in same-dir temp file, fchmod + close cleanly,
+    // verify beforePublish right before linkSync, then publish atomically without overwriting.
+    writeTempFileClosed(tmpPath, buf, mode);
+
+    let linkUnsupported = false;
+    try {
+      if (typeof beforePublish === 'function') {
+        beforePublish();
+      }
+      fs.linkSync(tmpPath, targetPath);
+      try { fs.unlinkSync(tmpPath); } catch {}
+      return;
+    } catch (linkErr) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+      if (
+        linkErr &&
+        ['EPERM', 'EACCES', 'EXDEV', 'ENOTSUP', 'ENOSYS', 'EROFS'].includes(linkErr.code)
+      ) {
+        linkUnsupported = true;
+      } else {
+        throw linkErr;
+      }
+    }
+
+    if (linkUnsupported) {
+      // Strategy 2 (fallback when hard links are blocked, e.g. Android SELinux/FUSE):
+      // O_CREAT | O_EXCL ('wx'), verifying beforePublish right before open, recording (dev, ino),
+      // setting exact mode via fchmodSync BEFORE closing fd (D10), and verifying identity on cleanup (C12).
+      if (typeof beforePublish === 'function') {
+        beforePublish();
+      }
+      let fd = null;
+      let createdByUs = false;
+      let createdStat = null;
+      let writeCompleted = false;
+      try {
+        fd = fs.openSync(targetPath, 'wx', mode ?? 0o666);
+        createdByUs = true;
+        try {
+          createdStat = fs.fstatSync(fd, { bigint: true });
+        } catch {
+          createdStat = null;
+        }
+        fs.writeFileSync(fd, buf);
+        writeCompleted = true;
+        if (mode !== null && process.platform !== 'win32') {
+          fs.fchmodSync(fd, mode);
+        }
+        const fdToClose = fd;
+        fd = null;
+        fs.closeSync(fdToClose);
+        return;
+      } catch (wxErr) {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+        if (createdByUs) {
+          const cleanup = safeCleanupCreatedExclusiveFile(targetPath, {
+            createdStat,
+            expectedBuf: buf,
+            writeCompleted,
+          });
+          if (cleanup.status === 'externally_replaced') {
+            wxErr.targetExternallyReplaced = true;
+            wxErr.cleanupSkippedReason = cleanup.reason;
+          } else if (cleanup.status === 'cleanup_failed') {
+            wxErr.targetPossiblyCreated = true;
+            wxErr.cleanupError = cleanup.reason;
+          }
+        }
+        throw wxErr;
+      }
+    }
+  }
+
+  // Non-exclusive atomic replace: stage & close temp file, re-run beforePublish before EVERY
+  // rename attempt and before EXDEV copy fallback (D03, D04).
+  writeTempFileClosed(tmpPath, buf, mode);
+  try {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (typeof beforePublish === 'function') {
+        beforePublish();
+      }
+      let renameErr = null;
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        renameErr = err;
+      }
+      lastErr = renameErr;
+      if (renameErr && renameErr.code === 'EXDEV') {
+        if (typeof beforePublish === 'function') {
+          beforePublish();
+        }
+        fs.copyFileSync(tmpPath, targetPath);
+        if (mode !== null && process.platform !== 'win32') {
+          fs.chmodSync(targetPath, mode);
+        }
+        fs.unlinkSync(tmpPath);
+        return;
+      }
+      if (renameErr && (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY') && attempt < 2) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 35 * (attempt + 1));
+        continue;
+      }
+      throw renameErr;
+    }
+    throw lastErr;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+export function atomicWriteJson(targetPath, value, opts = {}) {
+  return atomicWriteBuffer(targetPath, JSON.stringify(value, null, 2), opts);
 }
 
 export function isBinaryPath(filePath) {
@@ -161,6 +570,17 @@ export function sha256Buffer(buf) {
 }
 
 /**
+ * Counts logical lines consistently with Selective Hashline:
+ * a single trailing newline terminates the final line and does NOT create a phantom extra line.
+ */
+export function countLogicalLines(text) {
+  const lf = normalizeToLf(String(text ?? ''));
+  if (lf.length === 0) return 0;
+  const body = lf.endsWith('\n') ? lf.slice(0, -1) : lf;
+  return body.split('\n').length;
+}
+
+/**
  * Fast, code-calibrated token estimator.
  * ASCII/code averages ~3.6 chars/token; CJK/emoji averages ~1.5 chars/token.
  */
@@ -188,4 +608,63 @@ export function normalizeToLf(text) {
 export function restoreLineEnding(text, eol) {
   const lf = normalizeToLf(text);
   return eol === '\r\n' ? lf.replace(/\n/g, '\r\n') : lf;
+}
+
+/**
+ * Lightweight best-effort retention GC for ${PLUGIN_DATA} subdirectories (bundles, snapshots, logs).
+ * Supports grouping related files (e.g., bundle xml + meta.json + delta-*.xml) by a shared key
+ * and an optional `shouldSkip(item)` predicate to protect active or unsettled batches.
+ */
+export function pruneOldEntries(
+  dir,
+  { maxCount = 60, maxAgeMs = 14 * 24 * 60 * 60 * 1000, groupKey = null, shouldSkip = null } = {},
+) {
+  try {
+    if (!fs.existsSync(dir)) return;
+    const names = fs.readdirSync(dir);
+    if (names.length === 0) return;
+
+    const now = Date.now();
+    const groups = new Map();
+
+    for (const name of names) {
+      const fullPath = path.join(dir, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(fullPath).mtimeMs;
+      } catch {
+        continue;
+      }
+      const key = typeof groupKey === 'function' ? groupKey(name) : name;
+      if (!key) continue;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.paths.push(fullPath);
+        if (mtimeMs > existing.mtimeMs) existing.mtimeMs = mtimeMs;
+      } else {
+        groups.set(key, { key, mtimeMs, paths: [fullPath] });
+      }
+    }
+
+    const sorted = [...groups.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = 0; i < sorted.length; i++) {
+      const item = sorted[i];
+      if (typeof shouldSkip === 'function') {
+        try {
+          if (shouldSkip(item)) continue;
+        } catch {
+          continue;
+        }
+      }
+      const expired = maxAgeMs > 0 && now - item.mtimeMs > maxAgeMs;
+      const overQuota = maxCount > 0 && i >= maxCount;
+      if (overQuota || (expired && i >= Math.min(10, maxCount))) {
+        for (const p of item.paths) {
+          try {
+            fs.rmSync(p, { recursive: true, force: true });
+          } catch {}
+        }
+      }
+    }
+  } catch {}
 }

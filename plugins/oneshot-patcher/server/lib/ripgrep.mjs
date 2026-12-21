@@ -1,21 +1,56 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
-import { rgPath as bundledRgPath } from '@vscode/ripgrep';
 import { DEFAULT_EXCLUDE_DIRS, isBinaryPath, loadWorkspaceIgnore } from './paths.mjs';
 import { isBlockedSecretFile } from './secrets.mjs';
 
+const require = createRequire(import.meta.url);
 const execFileAsync = promisify(execFile);
 
 let cachedRgBinary = null;
+let rgSupportsNoRequireGit = null;
+
+const SECRET_NEGATIVE_GLOBS = [
+  '!.env',
+  '!.env.local',
+  '!.env.production',
+  '!.env.development',
+  '!.env.staging',
+  '!.env.test',
+  '!*.pem',
+  '!*.key',
+  '!*.p12',
+  '!*.pfx',
+  '!*.jks',
+  '!*.keystore',
+  '!id_rsa',
+  '!id_ed25519',
+];
 
 export function resolveRipgrepBinary() {
   if (cachedRgBinary !== null) return cachedRgBinary;
-  if (bundledRgPath && fs.existsSync(bundledRgPath)) {
-    cachedRgBinary = bundledRgPath;
-    return cachedRgBinary;
-  }
+  try {
+    const mod = require('@vscode/ripgrep');
+    if (mod?.rgPath && fs.existsSync(mod.rgPath)) {
+      cachedRgBinary = mod.rgPath;
+      return cachedRgBinary;
+    }
+  } catch {}
+  try {
+    const found = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['rg'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    })
+      .split(/\r?\n/)[0]
+      .trim();
+    if (found && fs.existsSync(found)) {
+      cachedRgBinary = found;
+      return cachedRgBinary;
+    }
+  } catch {}
   cachedRgBinary = '';
   return cachedRgBinary;
 }
@@ -24,6 +59,9 @@ function buildGlobArgs(include = [], exclude = []) {
   const args = [];
   for (const dir of DEFAULT_EXCLUDE_DIRS) {
     args.push('--glob', `!${dir}/**`);
+  }
+  for (const sg of SECRET_NEGATIVE_GLOBS) {
+    args.push('--glob', sg);
   }
   args.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map');
   for (const pat of include || []) {
@@ -40,28 +78,43 @@ function buildGlobArgs(include = [], exclude = []) {
   return args;
 }
 
+async function execRg(rg, baseArgs, { cwd, maxBuffer = 16 * 1024 * 1024, timeout = 15000 }) {
+  const useFlag = rgSupportsNoRequireGit !== false;
+  const args = useFlag ? ['--no-require-git', ...baseArgs] : baseArgs;
+  try {
+    const res = await execFileAsync(rg, args, { cwd, maxBuffer, windowsHide: true, timeout });
+    if (rgSupportsNoRequireGit === null) rgSupportsNoRequireGit = true;
+    return res;
+  } catch (err) {
+    if (useFlag && err && err.code === 2 && /no-require-git/i.test(String(err.stderr || err.message || ''))) {
+      rgSupportsNoRequireGit = false;
+      return execFileAsync(rg, baseArgs, { cwd, maxBuffer, windowsHide: true, timeout });
+    }
+    throw err;
+  }
+}
+
 export async function listWorkspaceFiles(workspaceRoot, { include = [], exclude = [], maxFiles = 5000 } = {}) {
+  const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
   const rg = resolveRipgrepBinary();
   if (rg) {
     try {
       const args = ['--files', '--hidden', ...buildGlobArgs(include, exclude), '.'];
-      const { stdout } = await execFileAsync(rg, args, {
+      const { stdout } = await execRg(rg, args, {
         cwd: workspaceRoot,
         maxBuffer: 32 * 1024 * 1024,
-        windowsHide: true,
         timeout: 15000,
       });
       const files = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
         const rel = rawLine.trim().replace(/\\/g, '/').replace(/^\.\//, '');
         if (!rel) continue;
-        if (isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
+        if (ig.ignores(rel) || isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
         files.push(rel);
         if (files.length >= maxFiles) break;
       }
       return { files, engine: 'ripgrep' };
     } catch (err) {
-      // rg exit code 1 means 0 matches; other errors fall through to Node walker
       if (err && err.code === 1) return { files: [], engine: 'ripgrep' };
     }
   }
@@ -79,6 +132,7 @@ export async function searchFilesWithMatches(
     return listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles });
   }
 
+  const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
   const rg = resolveRipgrepBinary();
   if (rg) {
     const args = ['--files-with-matches', '--hidden', '--no-messages'];
@@ -87,17 +141,16 @@ export async function searchFilesWithMatches(
     args.push(...buildGlobArgs(include, exclude), '--', trimmedQuery, '.');
 
     try {
-      const { stdout } = await execFileAsync(rg, args, {
+      const { stdout } = await execRg(rg, args, {
         cwd: workspaceRoot,
         maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
         timeout: 15000,
       });
       const files = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
         const rel = rawLine.trim().replace(/\\/g, '/').replace(/^\.\//, '');
         if (!rel) continue;
-        if (isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
+        if (ig.ignores(rel) || isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
         files.push(rel);
         if (files.length >= maxFiles) break;
       }
@@ -107,7 +160,6 @@ export async function searchFilesWithMatches(
     }
   }
 
-  // Fallback: scan listed files in Node
   const listed = walkWorkspaceNode(workspaceRoot, { include, exclude, maxFiles: 3000 });
   const matcher = regex
     ? new RegExp(trimmedQuery, caseSensitive ? '' : 'i')
@@ -132,19 +184,224 @@ export async function searchFilesWithMatches(
   return { files: matched, engine: 'node-fallback' };
 }
 
-function globToRegExp(glob) {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*\//g, '(?:.*/)?')
-    .replace(/\*\*/g, '.*')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]');
-  return new RegExp(`^${escaped}$`, 'i');
+export function escapeRegexLiteral(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export async function searchFilesMatchingAny(
+  workspaceRoot,
+  terms,
+  { include = [], exclude = [], maxFiles = 200, caseSensitive = false } = {},
+) {
+  const clean = [...new Set((terms || []).map((t) => String(t || '').trim()).filter(Boolean))];
+  if (clean.length === 0) {
+    return listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles });
+  }
+  if (clean.length === 1) {
+    return searchFilesWithMatches(workspaceRoot, clean[0], {
+      include,
+      exclude,
+      maxFiles,
+      regex: false,
+      caseSensitive,
+    });
+  }
+  const combinedRegex = clean.map(escapeRegexLiteral).join('|');
+  return searchFilesWithMatches(workspaceRoot, combinedRegex, {
+    include,
+    exclude,
+    maxFiles,
+    regex: true,
+    caseSensitive,
+  });
+}
+
+/**
+ * Single-pass glob-to-RegExp compiler (fixes R26 multi-pass replacement corruption):
+ * - Supports `**\/` (zero or more directory segments: root, 1-level, deep), `**`, `*`, `?`, `{a,b}`, `[...]`.
+ * - Matches `rg --glob` semantics: patterns without `/` match basename at any depth;
+ *   patterns containing `/` match relative to workspace root.
+ */
+function findMatchingBrace(str, openIdx) {
+  let depth = 0;
+  let inBracket = false;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '\\' && i + 1 < str.length) {
+      i++;
+      continue;
+    }
+    if (inBracket) {
+      if (ch === ']') inBracket = false;
+      continue;
+    }
+    if (ch === '[') {
+      inBracket = true;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelBraceAlts(inner) {
+  const alts = [];
+  let cur = '';
+  let depth = 0;
+  let inBracket = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      cur += ch + inner[++i];
+      continue;
+    }
+    if (inBracket) {
+      if (ch === ']') inBracket = false;
+      cur += ch;
+      continue;
+    }
+    if (ch === '[') {
+      inBracket = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === '}' && depth > 0) {
+      depth--;
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      alts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  alts.push(cur);
+  return alts;
+}
+
+function compileGlobSegment(glob) {
+  let regexStr = '';
+  let i = 0;
+
+  while (i < glob.length) {
+    const ch = glob[i];
+
+    if (ch === '\\' && i + 1 < glob.length) {
+      const next = glob[++i];
+      regexStr += /[.+^$()|[\]{}\\*?]/.test(next) ? `\\${next}` : next;
+      i++;
+      continue;
+    }
+
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        while (glob[i] === '*') i++;
+        if (glob[i] === '/') {
+          regexStr += '(?:.*/)?';
+          i++;
+        } else {
+          regexStr += '.*';
+        }
+      } else {
+        regexStr += '[^/]*';
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '?') {
+      regexStr += '[^/]';
+      i++;
+      continue;
+    }
+
+    if (ch === '{') {
+      const close = findMatchingBrace(glob, i);
+      if (close > i + 1) {
+        const alts = splitTopLevelBraceAlts(glob.slice(i + 1, close));
+        if (alts.length > 1) {
+          // H10: Recursively compile each brace branch so patterns like `**/{*.ts,*.js}` work identically to rg
+          regexStr += `(?:${alts.map(compileGlobSegment).join('|')})`;
+          i = close + 1;
+          continue;
+        }
+      }
+      regexStr += '\\{';
+      i++;
+      continue;
+    }
+
+    if (ch === '[') {
+      let j = i + 1;
+      if (j < glob.length && (glob[j] === '!' || glob[j] === '^')) j++;
+      if (j < glob.length && glob[j] === ']') j++;
+      while (j < glob.length && glob[j] !== ']') j++;
+      if (j < glob.length && glob[j] === ']') {
+        let body = glob.slice(i + 1, j);
+        if (body.startsWith('!')) body = '^' + body.slice(1);
+        regexStr += `[${body}]`;
+        i = j + 1;
+        continue;
+      }
+      regexStr += '\\[';
+      i++;
+      continue;
+    }
+
+    if ('.+^$()|]\\}'.includes(ch)) {
+      regexStr += `\\${ch}`;
+      i++;
+      continue;
+    }
+
+    regexStr += ch;
+    i++;
+  }
+
+  return regexStr;
+}
+
+/**
+ * Single-pass recursive glob-to-RegExp compiler aligned with `rg --glob` (R26, H10):
+ * - Compiles wildcards inside `{...}` brace alternations (`**\/{*.ts,*.js}`).
+ * - Defaults to case-sensitive on POSIX (matching native `rg --glob`) and case-insensitive on Windows.
+ */
+export function globToRegExp(rawGlob, { caseSensitive = process.platform !== 'win32' } = {}) {
+  let glob = String(rawGlob || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!glob) return /^$/;
+
+  const rooted = glob.startsWith('/');
+  if (rooted) glob = glob.slice(1);
+  const hasSlash = rooted || glob.includes('/');
+  const prefix = hasSlash ? '^' : '(?:^|/)';
+  return new RegExp(`${prefix}${compileGlobSegment(glob)}$`, caseSensitive ? '' : 'i');
 }
 
 function walkWorkspaceNode(workspaceRoot, { include = [], exclude = [], maxFiles = 5000 } = {}) {
   const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
-  const includeRegexes = (include || []).filter(Boolean).map(globToRegExp);
+  const includePosRegexes = [];
+  const includeNegRegexes = [];
+  for (const raw of include || []) {
+    const pat = String(raw || '').trim();
+    if (!pat) continue;
+    if (pat.startsWith('!')) {
+      includeNegRegexes.push(globToRegExp(pat.slice(1)));
+    } else {
+      includePosRegexes.push(globToRegExp(pat));
+    }
+  }
   const results = [];
 
   function walk(dirRel) {
@@ -167,7 +424,8 @@ function walkWorkspaceNode(workspaceRoot, { include = [], exclude = [], maxFiles
       } else if (ent.isFile()) {
         if (ig.ignores(rel)) continue;
         if (isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
-        if (includeRegexes.length > 0 && !includeRegexes.some((rx) => rx.test(rel))) continue;
+        if (includeNegRegexes.length > 0 && includeNegRegexes.some((rx) => rx.test(rel))) continue;
+        if (includePosRegexes.length > 0 && !includePosRegexes.some((rx) => rx.test(rel))) continue;
         results.push(rel);
       }
     }

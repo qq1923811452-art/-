@@ -91,6 +91,24 @@ const html = `<!doctype html>
   .meter-bar.ok { background: var(--color-text-success, #3fb950); }
   .meter-bar.warn { background: var(--color-text-warning, #d29922); }
   .meter-bar.danger { background: var(--color-text-danger, #f85149); }
+  .selected-bar {
+    display: flex; flex-wrap: wrap; gap: 4px; max-height: 58px; overflow-y: auto;
+  }
+  .sel-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 999px;
+    font-size: 11px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  .sel-chip.c-t1 { background: rgba(31, 111, 235, 0.22); border: 1px solid var(--color-border-info, #388bfd); }
+  .sel-chip.c-t2 { background: rgba(35, 134, 54, 0.22); border: 1px solid var(--color-border-success, #3fb950); }
+  .chip-x {
+    background: none; border: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1;
+  }
+  .warnings-box {
+    padding: 6px 9px; border-radius: 6px; font-size: 11px; line-height: 1.4;
+    background: rgba(210, 153, 34, 0.14);
+    border: 1px solid var(--color-text-warning, #d29922);
+    color: var(--color-text-primary, #e6edf3);
+  }
   .file-list, .history-list { flex: 1; overflow-y: auto; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
   .history-list h4 { margin: 8px 0 4px; font-size: 12px; color: var(--color-text-secondary, #8b949e); }
   .file-row, .hist-row {

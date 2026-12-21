@@ -4,11 +4,22 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'OneShot Packer', version: '1.0.0' }, {});
+const app = new App({ name: 'OneShot Packer', version: '1.1.0' }, {});
 
 const state = {
   tab: 'packer',
   workspaceRoot: '',
+  activeWorkspaceRoot: '',
+  activeWorkspaceKey: '',
+  workspaceGen: 0,
+  scanSeq: 0,
+  packSeq: 0,
+  rollbackSeq: 0,
+  rollbackOpSeq: 0,
+  activeRollbackId: 0,
+  historySeq: 0,
+  appliedHistorySeq: 0,
+  pendingHostInput: null, // { workspaceGen, scanSeq, historySeq, workspaceKey, query }
   query: '',
   includeGlob: '',
   autoDeps: true,
@@ -19,11 +30,16 @@ const state = {
   candidates: [],
   tier1: new Set(),
   tier2: new Set(),
+  selectedMeta: new Map(), // path -> { est_tokens, language } preserved across re-scans of the SAME workspace
   lastBundle: null,
   recentBundles: [],
   recentBatches: [],
+  pendingForceRollback: null, // { batchId, conflicts, workspaceGen, rollbackSeq, workspaceRoot }
   statusText: 'Ready',
   busy: false,
+  scanBusy: false,
+  packBusy: false,
+  rollbackBusy: false,
   taskPrompt: '',
   capabilities: {},
 };
@@ -31,6 +47,10 @@ const state = {
 const els = {
   root: document.getElementById('app'),
 };
+
+function syncBusy() {
+  state.busy = state.scanBusy || state.packBusy || state.rollbackBusy;
+}
 
 function esc(str) {
   return String(str ?? '')
@@ -40,14 +60,141 @@ function esc(str) {
     .replace(/"/g, '&quot;');
 }
 
+function nonBlankRoot(ws) {
+  const raw = ws === undefined || ws === null ? '' : String(ws);
+  return raw.trim().length > 0 ? raw : '';
+}
+
+function normalizeWsKey(ws) {
+  const raw = nonBlankRoot(ws);
+  if (!raw) return '';
+  if (/^\/+$/ .test(raw)) return '/';
+  if (/^[A-Za-z]:\/+$/ .test(raw)) return `${raw.slice(0, 2)}/`;
+  const stripped = raw.replace(/\/+$/, '');
+  if (stripped.trim().length === 0) {
+    return `${stripped}/`;
+  }
+  return stripped;
+}
+
+function getRequestWorkspaceRoot() {
+  return nonBlankRoot(state.activeWorkspaceRoot) || nonBlankRoot(state.workspaceRoot);
+}
+
+/**
+ * Splits comma-separated include globs ONLY outside `{...}` braces and `[...]` char classes
+ * so `**\/*.{js,ts},src/**` stays `["**\/*.{js,ts}", "src/**"]` (H11).
+ */
+function splitGlobList(raw) {
+  const text = String(raw || '');
+  const out = [];
+  let cur = '';
+  let braceDepth = 0;
+  let inBracket = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length) {
+      cur += ch + text[++i];
+      continue;
+    }
+    if (inBracket) {
+      if (ch === ']') inBracket = false;
+      cur += ch;
+      continue;
+    }
+    if (ch === '[') {
+      inBracket = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && braceDepth === 0) {
+      const trimmed = cur.trim();
+      if (trimmed) out.push(trimmed);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  const tail = cur.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+/**
+ * Resets all workspace-scoped UI state (selections, scan results, bundle, history, taskPrompt,
+ * pending rollback confirmation) and invalidates any in-flight scan/pack/rollback/history/host calls
+ * so late successes or failures from a previous workspace can never clobber the active one (H03–H06).
+ */
+function resetForWorkspaceSwitch(nextWorkspaceRoot, { invalidateHost = true, force = false } = {}) {
+  const nextRaw = nonBlankRoot(nextWorkspaceRoot);
+  const nextKey = normalizeWsKey(nextRaw);
+  const prevKey = state.activeWorkspaceKey;
+  if (!force && prevKey && nextKey && prevKey === nextKey) {
+    return false;
+  }
+  if (!force && !prevKey && !nextKey) {
+    return false;
+  }
+  state.workspaceGen++;
+  state.scanSeq++;
+  state.packSeq++;
+  state.rollbackSeq++;
+  state.historySeq++;
+  state.appliedHistorySeq = 0;
+  if (invalidateHost) {
+    state.pendingHostInput = null;
+  }
+  state.activeRollbackId = 0;
+  state.scanBusy = false;
+  state.packBusy = false;
+  state.rollbackBusy = false;
+  syncBusy();
+  state.activeWorkspaceRoot = nextRaw;
+  state.activeWorkspaceKey = nextKey;
+  state.candidates = [];
+  state.tier1.clear();
+  state.tier2.clear();
+  state.selectedMeta.clear();
+  state.lastBundle = null;
+  state.recentBundles = [];
+  state.recentBatches = [];
+  state.pendingForceRollback = null;
+  state.taskPrompt = '';
+  return true;
+}
+
+function indexCandidatesMeta(list) {
+  for (const c of list || []) {
+    if (c?.path) {
+      state.selectedMeta.set(c.path, {
+        est_tokens: c.est_tokens || 0,
+        language: c.language || 'text',
+      });
+    }
+  }
+}
+
 function estimateSelectedTokens() {
   let t1 = 0;
   let t2 = 0;
-  for (const c of state.candidates) {
-    if (state.tier1.has(c.path)) t1 += c.est_tokens || 0;
-    else if (state.tier2.has(c.path)) t2 += Math.ceil((c.est_tokens || 0) * 0.35);
+  for (const p of state.tier1) {
+    t1 += state.selectedMeta.get(p)?.est_tokens || 0;
   }
-  return { t1, t2, total: t1 + t2 + 1200 };
+  for (const p of state.tier2) {
+    t2 += Math.ceil((state.selectedMeta.get(p)?.est_tokens || 0) * 0.35);
+  }
+  const baseOverhead = state.tier1.size + state.tier2.size > 0 ? 1200 : 0;
+  return { t1, t2, total: t1 + t2 + baseOverhead };
 }
 
 function getStructured(result) {
@@ -62,34 +209,77 @@ function getStructured(result) {
 }
 
 async function scanWorkspace() {
-  state.busy = true;
+  // I07: A manual scan supersedes any still-pending initial host tool result even in the same workspace
+  state.pendingHostInput = null;
+  const requestedRoot = nonBlankRoot(state.workspaceRoot);
+  const requestedKey = normalizeWsKey(requestedRoot);
+  if (
+    state.activeWorkspaceKey &&
+    requestedKey &&
+    requestedKey !== state.activeWorkspaceKey
+  ) {
+    resetForWorkspaceSwitch(requestedRoot);
+  }
+
+  const reqSeq = ++state.scanSeq;
+  state.scanBusy = true;
+  syncBusy();
   state.statusText = 'Scanning workspace...';
   render();
   try {
-    const include = state.includeGlob
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const include = splitGlobList(state.includeGlob);
     const res = await app.callServerTool({
       name: 'app_scan_workspace',
       arguments: {
-        workspace_root: state.workspaceRoot || undefined,
+        workspace_root: requestedRoot || undefined,
         query: state.query || undefined,
         include: include.length ? include : undefined,
         max_discover: 200,
       },
     });
+    // Ignore stale response if a newer scan or workspace switch occurred while in flight
+    if (reqSeq !== state.scanSeq) return;
+
     const data = getStructured(res);
-    if (data) {
-      state.workspaceRoot = data.workspace_root || state.workspaceRoot;
+    if (data?.error) {
+      state.statusText = `Scan error: ${data.error}`;
+    } else if (data) {
+      const resolvedRoot = nonBlankRoot(data.workspace_root) || requestedRoot || nonBlankRoot(state.workspaceRoot);
+      const resolvedKey = normalizeWsKey(resolvedRoot);
+      if (
+        state.activeWorkspaceKey &&
+        resolvedKey &&
+        resolvedKey !== state.activeWorkspaceKey
+      ) {
+        state.tier1.clear();
+        state.tier2.clear();
+        state.selectedMeta.clear();
+        state.lastBundle = null;
+        state.pendingForceRollback = null;
+        state.recentBundles = [];
+        state.recentBatches = [];
+        state.taskPrompt = '';
+        state.rollbackSeq++;
+        state.historySeq++;
+        state.appliedHistorySeq = 0;
+      }
+      state.workspaceRoot = resolvedRoot;
+      state.activeWorkspaceRoot = resolvedRoot;
+      state.activeWorkspaceKey = resolvedKey;
       state.candidates = data.candidates || [];
+      indexCandidatesMeta(state.candidates);
       state.statusText = `Found ${state.candidates.length} files via ${data.search_engine || 'scanner'}`;
     }
   } catch (err) {
+    // Ignore stale errors from superseded scans or old workspaces
+    if (reqSeq !== state.scanSeq) return;
     state.statusText = `Scan error: ${err?.message || err}`;
   } finally {
-    state.busy = false;
-    render();
+    if (reqSeq === state.scanSeq) {
+      state.scanBusy = false;
+      syncBusy();
+      render();
+    }
   }
 }
 
@@ -99,14 +289,17 @@ async function buildBundle() {
     render();
     return;
   }
-  state.busy = true;
+  const reqGen = state.workspaceGen;
+  const reqPackSeq = ++state.packSeq;
+  state.packBusy = true;
+  syncBusy();
   state.statusText = 'Packing tiered XML bundle (0 tokens)...';
   render();
   try {
     const res = await app.callServerTool({
       name: 'app_build_bundle',
       arguments: {
-        workspace_root: state.workspaceRoot || undefined,
+        workspace_root: state.workspaceRoot.trim().length > 0 ? state.workspaceRoot : undefined,
         targets: [...state.tier1],
         skeletons: [...state.tier2],
         auto_deps: state.autoDeps,
@@ -114,55 +307,136 @@ async function buildBundle() {
         format: state.format,
       },
     });
+    if (reqGen !== state.workspaceGen || reqPackSeq !== state.packSeq) return;
+
     const data = getStructured(res);
-    if (data) {
+    if (data?.error) {
+      state.statusText = `Pack error: ${data.error}`;
+    } else if (data) {
       state.lastBundle = data;
       state.statusText = `Packed ${data.bundle_id} (~${data.token_count} tok, ${data.edit_format})`;
       await refreshHistory();
+      if (reqGen !== state.workspaceGen || reqPackSeq !== state.packSeq) return;
     }
   } catch (err) {
+    if (reqGen !== state.workspaceGen || reqPackSeq !== state.packSeq) return;
     state.statusText = `Pack error: ${err?.message || err}`;
   } finally {
-    state.busy = false;
-    render();
+    if (reqGen === state.workspaceGen && reqPackSeq === state.packSeq) {
+      state.packBusy = false;
+      syncBusy();
+      render();
+    }
   }
 }
 
 async function refreshHistory() {
+  const ws = getRequestWorkspaceRoot();
+  // I05 / L08: Do not fetch global history or advance historySeq when workspace is empty or pending default root
+  if (!ws) {
+    state.recentBundles = [];
+    state.recentBatches = [];
+    state.pendingForceRollback = null;
+    if (!state.pendingHostInput) {
+      state.statusText = 'Enter a workspace path and click Scan to view history.';
+    }
+    return;
+  }
+  const reqGen = state.workspaceGen;
+  const reqHistSeq = ++state.historySeq;
   try {
-    const res = await app.callServerTool({ name: 'app_list_history', arguments: {} });
+    const res = await app.callServerTool({
+      name: 'app_list_history',
+      arguments: { workspace_root: ws },
+    });
+    if (reqGen !== state.workspaceGen || reqHistSeq !== state.historySeq || reqHistSeq < state.appliedHistorySeq) return;
     const data = getStructured(res);
-    if (data) {
+    if (data && !data.error) {
       state.recentBundles = data.recent_bundles || [];
       state.recentBatches = data.recent_batches || [];
+      state.appliedHistorySeq = reqHistSeq;
     }
   } catch {}
 }
 
-async function rollbackBatch(batchId) {
-  state.busy = true;
-  state.statusText = `Rolling back ${batchId}...`;
+async function rollbackBatch(batchId, force = false, expectedConfirmation = null) {
+  if (expectedConfirmation) {
+    // H03: Disallow reusing any stale/cancelled/cross-workspace Force Rollback button handler
+    if (
+      state.pendingForceRollback !== expectedConfirmation ||
+      expectedConfirmation.workspaceGen !== state.workspaceGen ||
+      expectedConfirmation.rollbackSeq !== state.rollbackSeq
+    ) {
+      return;
+    }
+  }
+
+  const reqRoot = getRequestWorkspaceRoot();
+  // I05: Refuse unscoped rollback when no active workspace is set
+  if (!reqRoot) {
+    state.pendingForceRollback = null;
+    state.statusText = 'Enter a workspace path and click Scan before rolling back.';
+    render();
+    return;
+  }
+
+  const reqGen = state.workspaceGen;
+  const reqRbSeq = ++state.rollbackSeq;
+  const reqOpId = ++state.rollbackOpSeq;
+
+  state.activeRollbackId = reqOpId;
+  state.rollbackBusy = true;
+  syncBusy();
+  state.pendingForceRollback = null;
+  state.statusText = `${force ? 'Force rolling' : 'Rolling'} back ${batchId}...`;
   render();
   try {
     const res = await app.callServerTool({
       name: 'app_rollback_batch',
-      arguments: { batch_id: batchId },
+      arguments: {
+        batch_id: batchId,
+        workspace_root: reqRoot || undefined,
+        force,
+      },
     });
+    // H03: Ignore late rollback responses (including MODIFIED_SINCE_BATCH) after workspace switch or newer rollback
+    if (reqGen !== state.workspaceGen || reqRbSeq !== state.rollbackSeq) return;
+
     const data = getStructured(res);
-    state.statusText = data
-      ? `Restored ${(data.restored_files || []).length} file(s) from ${batchId}`
-      : `Rollback finished for ${batchId}`;
-    await refreshHistory();
+    if (data?.error) {
+      state.statusText = `Rollback error: ${data.error}`;
+    } else if (data?.status === 'MODIFIED_SINCE_BATCH') {
+      state.pendingForceRollback = {
+        batchId,
+        conflicts: data.conflicts || [],
+        workspaceGen: reqGen,
+        rollbackSeq: reqRbSeq,
+        workspaceRoot: reqRoot,
+      };
+      state.statusText = `Safety stop: ${(data.conflicts || []).length} file(s) edited since ${batchId}. Click Force Rollback to overwrite.`;
+    } else {
+      state.statusText = data
+        ? `Restored ${(data.restored_files || []).length} file(s) from ${batchId}`
+        : `Rollback finished for ${batchId}`;
+      await refreshHistory();
+      if (reqGen !== state.workspaceGen || reqRbSeq !== state.rollbackSeq) return;
+    }
   } catch (err) {
+    if (reqGen !== state.workspaceGen || reqRbSeq !== state.rollbackSeq) return;
     state.statusText = `Rollback error: ${err?.message || err}`;
   } finally {
-    state.busy = false;
-    render();
+    if (state.activeRollbackId === reqOpId) {
+      state.activeRollbackId = 0;
+      state.rollbackBusy = false;
+      syncBusy();
+      render();
+    }
   }
 }
 
 async function attachPointerContext(bundle) {
   if (!bundle) return;
+  const reqGen = state.workspaceGen;
   const manifest = JSON.stringify({
     bundle_id: bundle.bundle_id,
     bundle_path: bundle.bundle_path,
@@ -185,8 +459,10 @@ async function attachPointerContext(bundle) {
         },
       ],
     });
+    if (reqGen !== state.workspaceGen) return;
     state.statusText = `Attached ${bundle.bundle_id} pointer to next chat message.`;
   } catch (err) {
+    if (reqGen !== state.workspaceGen) return;
     state.statusText = `Attach failed: ${err?.message || err}`;
   }
   render();
@@ -194,6 +470,7 @@ async function attachPointerContext(bundle) {
 
 async function sendOneShotPrompt(bundle) {
   if (!bundle) return;
+  const reqGen = state.workspaceGen;
   const goal = state.taskPrompt.trim() || 'Implement the requested changes cleanly using the pre-packed bundle.';
   const text =
     `/oneshot-patch ${goal}\n\n` +
@@ -204,8 +481,10 @@ async function sendOneShotPrompt(bundle) {
       role: 'user',
       content: [{ type: 'text', text }],
     });
+    if (reqGen !== state.workspaceGen) return;
     state.statusText = `Sent /oneshot-patch task with ${bundle.bundle_id}.`;
   } catch (err) {
+    if (reqGen !== state.workspaceGen) return;
     state.statusText = `Send failed: ${err?.message || err}`;
   }
   render();
@@ -228,12 +507,27 @@ function toggleTier(filePath, targetTier) {
   render();
 }
 
+function removeSelected(filePath) {
+  state.tier1.delete(filePath);
+  state.tier2.delete(filePath);
+  render();
+}
+
 function render() {
+  const prevFileScroll = els.root.querySelector('.file-list')?.scrollTop || 0;
+  const prevHistScroll = els.root.querySelector('.history-list')?.scrollTop || 0;
+
   const est = estimateSelectedTokens();
   const pct = Math.min(100, Math.round((est.total / state.softWarn) * 100));
   const meterClass = est.total > state.softWarn ? 'danger' : est.total > state.tokenBudget ? 'warn' : 'ok';
   const canMsg = Boolean(state.capabilities?.message);
   const canCtx = Boolean(state.capabilities?.updateModelContext);
+
+  const selectedChips = [
+    ...[...state.tier1].map((p) => ({ path: p, tier: 1 })),
+    ...[...state.tier2].map((p) => ({ path: p, tier: 2 })),
+  ];
+  const bundleWarnings = Array.isArray(state.lastBundle?.warnings) ? state.lastBundle.warnings : [];
 
   els.root.innerHTML = `
     <div class="shell">
@@ -266,7 +560,7 @@ function render() {
             <option value="selective_hashline" ${state.format === 'selective_hashline' ? 'selected' : ''}>Selective Hashline</option>
             <option value="search_replace" ${state.format === 'search_replace' ? 'selected' : ''}>SEARCH/REPLACE</option>
           </select>
-          <input id="inp-budget" type="number" min="5000" max="100000" step="5000" value="${state.tokenBudget}" title="Token budget" style="width:92px" />
+          <input id="inp-budget" type="number" min="5000" max="85000" step="5000" value="${state.tokenBudget}" title="Token budget" style="width:92px" />
           <button id="btn-clear" class="btn ghost">Clear</button>
         </div>
         <div class="meter-wrap">
@@ -276,6 +570,16 @@ function render() {
           </div>
           <div class="meter"><div class="meter-bar ${meterClass}" style="width:${pct}%"></div></div>
         </div>
+        ${selectedChips.length > 0 ? `
+          <div class="selected-bar" title="Pinned selections kept across searches in the active workspace">
+            ${selectedChips.map((item) => `
+              <span class="sel-chip ${item.tier === 1 ? 'c-t1' : 'c-t2'}">
+                <span>${item.tier === 1 ? 'T1' : 'T2'} ${esc(item.path.split('/').pop())}</span>
+                <button class="chip-x" data-rm="${esc(item.path)}" title="Remove ${esc(item.path)}">&times;</button>
+              </span>
+            `).join('')}
+          </div>
+        ` : ''}
       </section>
 
       <section class="file-list">
@@ -310,6 +614,13 @@ function render() {
               ${canMsg ? `<button id="btn-launch" class="btn primary">Run /oneshot-patch</button>` : ''}
             </div>
           </div>
+          ${bundleWarnings.length > 0 ? `
+            <div class="warnings-box">
+              <strong>Warnings (${bundleWarnings.length}):</strong>
+              ${bundleWarnings.slice(0, 4).map((w) => `<div>• ${esc(w)}</div>`).join('')}
+              ${bundleWarnings.length > 4 ? `<div>• ...and ${bundleWarnings.length - 4} more</div>` : ''}
+            </div>
+          ` : ''}
           ${canMsg ? `<input id="inp-task" type="text" placeholder="Task goal for single-turn flagship patch..." value="${esc(state.taskPrompt)}" />` : ''}
         ` : ''}
         <div class="footer-bar">
@@ -319,6 +630,17 @@ function render() {
       </footer>
       ` : `
       <section class="history-list">
+        ${state.pendingForceRollback ? `
+          <div class="warnings-box">
+            <strong>Post-patch edits detected for ${esc(state.pendingForceRollback.batchId)}:</strong>
+            ${state.pendingForceRollback.conflicts.map((c) => `<div>• ${esc(c.path)}: ${esc(c.reason)}</div>`).join('')}
+            <div style="margin-top:6px;display:flex;gap:6px;">
+              <button id="btn-force-rb" class="btn danger-outline">Force Rollback (Overwrite)</button>
+              <button id="btn-cancel-rb" class="btn ghost">Cancel</button>
+            </div>
+          </div>
+        ` : ''}
+
         <h4>Recent Bundles (${state.recentBundles.length})</h4>
         ${state.recentBundles.length === 0 ? '<div class="empty">No bundles built yet.</div>' : state.recentBundles.map((b) => `
           <div class="hist-row">
@@ -346,7 +668,11 @@ function render() {
     </div>
   `;
 
-  // Wire handlers
+  const nextFileList = els.root.querySelector('.file-list');
+  if (nextFileList) nextFileList.scrollTop = prevFileScroll;
+  const nextHistList = els.root.querySelector('.history-list');
+  if (nextHistList) nextHistList.scrollTop = prevHistScroll;
+
   els.root.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.onclick = async () => {
       state.tab = btn.dataset.tab;
@@ -356,7 +682,24 @@ function render() {
   });
 
   const inpRoot = document.getElementById('inp-root');
-  if (inpRoot) inpRoot.onchange = () => { state.workspaceRoot = inpRoot.value.trim(); };
+  if (inpRoot) {
+    inpRoot.onchange = () => {
+      const next = inpRoot.value.trim().length > 0 ? inpRoot.value : '';
+      state.workspaceRoot = next;
+      if (resetForWorkspaceSwitch(next)) {
+        state.statusText = 'Workspace changed; click Scan to load files.';
+        render();
+      }
+    };
+    inpRoot.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        const next = inpRoot.value.trim().length > 0 ? inpRoot.value : '';
+        state.workspaceRoot = next;
+        resetForWorkspaceSwitch(next);
+        scanWorkspace();
+      }
+    };
+  }
   const inpQuery = document.getElementById('inp-query');
   if (inpQuery) {
     inpQuery.oninput = () => { state.query = inpQuery.value; };
@@ -369,7 +712,13 @@ function render() {
   const selFmt = document.getElementById('sel-format');
   if (selFmt) selFmt.onchange = () => { state.format = selFmt.value; };
   const inpBudget = document.getElementById('inp-budget');
-  if (inpBudget) inpBudget.onchange = () => { state.tokenBudget = Number(inpBudget.value) || 35000; render(); };
+  if (inpBudget) {
+    inpBudget.onchange = () => {
+      const val = Number(inpBudget.value) || 35000;
+      state.tokenBudget = Math.min(state.hardCap, Math.max(1000, val));
+      render();
+    };
+  }
   const inpTask = document.getElementById('inp-task');
   if (inpTask) inpTask.oninput = () => { state.taskPrompt = inpTask.value; };
 
@@ -384,8 +733,25 @@ function render() {
   const btnLaunch = document.getElementById('btn-launch');
   if (btnLaunch) btnLaunch.onclick = () => sendOneShotPrompt(state.lastBundle);
 
+  const btnForceRb = document.getElementById('btn-force-rb');
+  if (btnForceRb && state.pendingForceRollback) {
+    const confirmation = state.pendingForceRollback;
+    btnForceRb.onclick = () => rollbackBatch(confirmation.batchId, true, confirmation);
+  }
+  const btnCancelRb = document.getElementById('btn-cancel-rb');
+  if (btnCancelRb) {
+    btnCancelRb.onclick = () => {
+      state.rollbackSeq++;
+      state.pendingForceRollback = null;
+      render();
+    };
+  }
+
   els.root.querySelectorAll('.tbtn').forEach((btn) => {
     btn.onclick = () => toggleTier(btn.dataset.path, Number(btn.dataset.tier));
+  });
+  els.root.querySelectorAll('.chip-x').forEach((btn) => {
+    btn.onclick = () => removeSelected(btn.dataset.rm);
   });
   els.root.querySelectorAll('.btn-reattach').forEach((btn) => {
     btn.onclick = () => {
@@ -394,27 +760,96 @@ function render() {
     };
   });
   els.root.querySelectorAll('.btn-rollback').forEach((btn) => {
-    btn.onclick = () => rollbackBatch(btn.dataset.batch);
+    btn.onclick = () => rollbackBatch(btn.dataset.batch, false);
   });
 }
 
 function hydrateFromResult(data) {
   if (!data) return;
-  if (data.workspace_root) state.workspaceRoot = data.workspace_root;
+  const incomingRootRaw = nonBlankRoot(data.workspace_root);
+  const incomingRootKey = normalizeWsKey(incomingRootRaw);
+  const hasEchoedRoot = Object.hasOwn(data, 'requested_workspace_root') && typeof data.requested_workspace_root === 'string';
+  const echoedRootKey = hasEchoedRoot ? normalizeWsKey(data.requested_workspace_root) : '';
+  const hasEchoedQuery = Object.hasOwn(data, 'requested_query') && typeof data.requested_query === 'string';
+  const echoedQuery = hasEchoedQuery ? data.requested_query : '';
+  const pending = state.pendingHostInput;
+
+  if (pending) {
+    // Reject stale host result if user already switched workspaces or started a manual scan
+    if (pending.workspaceGen !== state.workspaceGen || pending.scanSeq !== state.scanSeq) return;
+    if (hasEchoedRoot) {
+      // Distinguish explicit empty echo "" (default root) from explicit requested roots (including ".")
+      if (echoedRootKey !== pending.workspaceKey) return;
+    } else if (pending.workspaceKey) {
+      // Legacy response compatibility (no requested_workspace_root field)
+      if (!incomingRootKey || incomingRootKey !== pending.workspaceKey) return;
+    }
+    if (hasEchoedQuery) {
+      // Distinguish explicit empty echo "" from non-empty queries; accept only matching query
+      if (echoedQuery !== pending.query) return;
+    }
+    state.pendingHostInput = null;
+  } else {
+    // No pending host input: allow cold initial hydration, but ignore late host results after user already took over
+    const alreadyInitialized = Boolean(state.activeWorkspaceKey) || state.scanSeq > 0 || state.workspaceGen > 0;
+    if (alreadyInitialized) return;
+  }
+
+  const hostHistorySeq = pending ? pending.historySeq : null;
+  const canApplyHistory =
+    hostHistorySeq === null ||
+    (hostHistorySeq === state.historySeq && hostHistorySeq >= state.appliedHistorySeq);
+
+  if (incomingRootRaw) {
+    state.workspaceRoot = incomingRootRaw;
+    state.activeWorkspaceRoot = incomingRootRaw;
+    state.activeWorkspaceKey = incomingRootKey;
+  }
   if (data.default_token_budget) state.tokenBudget = data.default_token_budget;
   if (data.soft_warn_tokens) state.softWarn = data.soft_warn_tokens;
   if (data.hard_cap_tokens) state.hardCap = data.hard_cap_tokens;
-  if (Array.isArray(data.candidates)) state.candidates = data.candidates;
-  if (Array.isArray(data.recent_bundles)) state.recentBundles = data.recent_bundles;
-  if (Array.isArray(data.recent_batches)) state.recentBatches = data.recent_batches;
+  if (Array.isArray(data.candidates)) {
+    state.candidates = data.candidates;
+    indexCandidatesMeta(state.candidates);
+  }
+  if (canApplyHistory) {
+    if (Array.isArray(data.recent_bundles)) state.recentBundles = data.recent_bundles;
+    if (Array.isArray(data.recent_batches)) state.recentBatches = data.recent_batches;
+    if (hostHistorySeq !== null) state.appliedHistorySeq = hostHistorySeq;
+  }
   state.statusText = `Loaded ${state.candidates.length} candidate files`;
   render();
 }
 
-// Register all handlers BEFORE calling app.connect() per MCP App spec
-app.ontoolinput = ({ arguments: args }) => {
-  if (args?.workspace_root) state.workspaceRoot = args.workspace_root;
-  if (args?.query) state.query = args.query;
+app.ontoolinput = ({ arguments: args } = {}) => {
+  const nextRoot = nonBlankRoot(typeof args?.workspace_root === 'string' ? args.workspace_root : '');
+  const nextRootKey = normalizeWsKey(nextRoot);
+  const nextQuery = typeof args?.query === 'string' ? args.query : '';
+
+  if (nextRoot) {
+    const switched = resetForWorkspaceSwitch(nextRoot, { invalidateHost: false });
+    state.workspaceRoot = nextRoot;
+    if (!switched) {
+      // Same-root host input: invalidate only older manual scans without clearing pack/rollback busy state
+      state.scanSeq++;
+      state.scanBusy = false;
+      syncBusy();
+    }
+  } else {
+    // Waiting for default root (omitted/blank): clear prior workspace selections, history, and in-flight requests
+    resetForWorkspaceSwitch('', { invalidateHost: false, force: true });
+    state.workspaceRoot = '';
+  }
+
+  const hostHistorySeq = ++state.historySeq;
+  state.query = nextQuery;
+  state.pendingHostInput = {
+    workspaceGen: state.workspaceGen,
+    scanSeq: state.scanSeq,
+    historySeq: hostHistorySeq,
+    workspaceKey: nextRootKey,
+    query: nextQuery,
+  };
   state.statusText = 'Loading workspace...';
   render();
 };

@@ -1,26 +1,33 @@
 #!/usr/bin/env node
 /**
  * Antigravity PreToolUse hook for run_command log compression.
- *
- * Why PreToolUse (with `overwrite`) instead of PostToolUse:
- * Antigravity's PostToolUse input does not include the original stdout/stderr of
- * run_command (its `overwriteResult` replaces output blindly). Wrapping noisy
- * test/build commands via PreToolUse `overwrite` lets run-compact.mjs capture
- * full raw output to disk, preserve the exact exit code, pass short outputs
- * through untouched, and compress long passing test/build spam before it enters
- * the model's context window.
- *
- * Notice we intentionally omit `decision` so user permissions and other plugins'
- * PreToolUse policies (e.g. "ask" / "deny") are never overridden.
+ * Intentionally omits `decision` so user permissions and other plugins' policies are never overridden.
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainModule } from '../server/lib/paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUN_COMPACT_SCRIPT = path.join(__dirname, 'run-compact.mjs');
 
-const VERBOSE_BUILD_TEST_CMD =
-  /^\s*(?:(?:npm(?:\.cmd)?|pnpm(?:\.cmd)?|yarn(?:\.cmd)?)\s+(?:test|run\s+(?:test|build|check|lint|typecheck)\b)|(?:npx(?:\.cmd)?\s+)?(?:vitest|jest|tsc|eslint|playwright)\b|node(?:\.exe)?\s+--test\b|(?:pytest|python(?:3)?\s+-m\s+(?:pytest|unittest))\b|(?:\.[\\/])?gradlew(?:\.bat)?\b|gradle\b|cargo\s+(?:test|check|build|clippy)\b|go\s+test\b|mvn(?:\.cmd)?\s+(?:test|verify|package)\b)/i;
+const LEADING_ENV_VARS = '(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s]+\\s+)*';
+
+const VERBOSE_BUILD_TEST_CMD = new RegExp(
+  `^\\s*${LEADING_ENV_VARS}(?:` +
+    `(?:npm|pnpm|yarn|bun)(?:\\.cmd)?\\s+(?:test|exec\\b|run\\s+(?:test|build|check|lint|typecheck)\\b)|` +
+    `(?:npx(?:\\.cmd)?\\s+)?(?:vitest|jest|tsc|eslint|playwright)\\b|` +
+    `node(?:\\.exe)?\\s+--test\\b|` +
+    `(?:pytest|python(?:3)?\\s+-m\\s+(?:pytest|unittest)|(?:uv|poetry)\\s+run\\s+pytest)\\b|` +
+    `(?:\\.[\\\\/])?gradlew(?:\\.bat)?\\b|gradle\\b|` +
+    `cargo\\s+(?:test|check|build|clippy)\\b|` +
+    `go\\s+test\\b|` +
+    `mvn(?:\\.cmd)?\\s+(?:test|verify|package)\\b|` +
+    `dotnet\\s+(?:test|build)\\b|` +
+    `(?:flutter|dart|swift|mix|bazel)\\s+test\\b|` +
+    `ctest\\b` +
+  `)`,
+  'i',
+);
 
 const COMPLEX_SHELL_SYNTAX = /[|><;&\r\n`]|(\$\()/;
 
@@ -61,10 +68,8 @@ async function main() {
   process.stdout.write(`${JSON.stringify(out)}\n`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   main().catch(() => {
-    // Always fail-open on unexpected errors
     process.stdout.write('{}\n');
   });
 }

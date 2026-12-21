@@ -1,7 +1,8 @@
 /**
  * Deterministic test & build log compressor.
  * Keeps short outputs untouched; compresses verbose passing test/build spam while
- * preserving ALL failures, compiler errors, assertion diffs, stack frames, and summaries.
+ * preserving ALL failures (even progress-prefixed ones — R24), compiler errors,
+ * assertion diffs, stack frames, summaries, and long-line head/tail markers.
  */
 
 // eslint-disable-next-line no-control-regex
@@ -11,18 +12,96 @@ export function stripAnsi(text) {
   return String(text || '').replace(ANSI_REGEX, '').replace(/\r(?!\n)/g, '\n');
 }
 
-const ERROR_OR_IMPORTANT_LINE = /(error|fail|failed|failure|exception|traceback|assertion|expected|received|actual|panic|fatal|cannot find|syntaxerror|typeerror|referenceerror|unresolved|compilation|exit code|exited with|not ok\b|✗|✘|×|FAIL\b|ERR!|ERROR:|WARNING:|tests?\s+\d+|passed|failing|total|duration|summary|BUILD FAILED|BUILD SUCCESSFUL|test result:)/i;
+// Passing/progress spam lines across node:test, vitest/jest, pytest, cargo, go test, gradle, maven, npm
+const PASSING_NOISE_LINE = new RegExp(
+  [
+    '^\\s*(?:✔|✓|√|ok\\s+\\d+|PASS\\b|passed\\b|---\\s*PASS:|===\\s*RUN\\b|#\\s*Subtest:)',
+    '^\\s*> Task :.*\\b(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE)\\b',
+    '^\\s*(?:Downloading\\s|Progress:|Compiling\\s|Checking\\s|Building\\s|\\[\\d+\\/\\d+\\]|added \\d+ packages|audited \\d+ packages)',
+    '^\\s*test\\s+\\S+.*\\.\\.\\.\\s*(?:ok|ignored)\\b',
+    '^\\s*\\S+::\\S+.*\\b(?:PASSED|SKIPPED|XFAIL)\\b',
+    '^\\s*ok\\s+\\S+\\s+[0-9.]+s\\b',
+  ].join('|'),
+  'i',
+);
 
-const PASSING_NOISE_LINE = /^(\s*(?:✔|✓|√|ok\s+\d+|PASS\b|passed\b|--- PASS:|> Task :.*\b(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE)\b|Downloading\s|Progress:|Compiling\s|Checking\s|Building\s|\[\d+\/\d+\]|added \d+ packages|audited \d+ packages|\.\.\.\s*ok\b))/i;
+// Explicit passing test-case markers (used only to avoid treating a passing test named "test_error" as failure)
+const EXPLICIT_PASS_TEST_LINE = new RegExp(
+  [
+    '^\\s*(?:✔|✓|√|---\\s*PASS:|ok\\s+\\d+\\s+-)',
+    '^\\s*test\\s+\\S+.*\\.\\.\\.\\s*(?:ok|ignored)\\s*$',
+    '^\\s*\\S+::\\S+.*\\b(?:PASSED|SKIPPED|XFAIL)\\b',
+    '^\\s*ok\\s+\\S+\\s+[0-9.]+s\\s*$',
+  ].join('|'),
+);
+
+// Case-sensitive strong failure markers on explicit pass-formatted lines so lowercase test names
+// like "ok 1 - should fail on invalid input" are NOT misclassified as failures (H08).
+const HARD_FAIL_ON_PASS_LINE =
+  /(?:\b(?:FAIL|FAILED|FAILURE|FATAL|PANIC)\b|BUILD FAILED|(?:ERROR|FAILED|FAIL):|ERR!|AssertionError|Traceback\s*\(|✗|✘|✖)/;
+
+// Lines that signal real errors/failures and open multi-line context capture (e.g. assertion diffs)
+const ERROR_TRIGGER_LINE =
+  /(error|fail|failed|failure|exception|traceback|assertion|expected|received|actual|panic|panicked|fatal|cannot find|syntaxerror|typeerror|referenceerror|unresolved|compilation|not ok\b|✗|✘|×|✖|\bFAIL\b|ERR!|ERROR:|BUILD FAILED|^e:\s+file:\/\/|error\[E\d+\]|^\s*E\s{2,})/i;
+
+// Summary/diagnostic single lines kept on their own WITHOUT opening multi-line context capture.
+// Banner summaries (`=== ... passed/failed/error ... ===`) are matched in O(n) via isBannerSummaryLine (H07).
+const SUMMARY_ONLY_LINE =
+  /(tests?\s*:\s*\d+|test files?\s+\d+|\b\d+\s+(?:passed|failed|failing|skipped|errors?)\b|test result:|BUILD SUCCESSFUL|WARNING:|exit code|exited with|^\s*#\s*(?:tests|pass|fail|suites|duration_ms)\s+\d+)/i;
 
 const STACK_FRAME_LINE = /^\s*(at\s+|File\s+"|-->\s+|#\d+\s+|\s*\^\s*$|\s*~\s*$|\|\s+)/;
+
+function isBannerSummaryLine(line) {
+  const first = line.indexOf('===');
+  if (first < 0) return false;
+  const last = line.lastIndexOf('===');
+  if (last <= first + 2) return false;
+  const middle = line.slice(first + 3, last);
+  return /\b(?:passed|failed|error|errors)\b/i.test(middle);
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Clamps ultra-long single lines while preserving both head and tail markers
+ * and never splitting UTF-16 surrogate pairs (prevents U+FFFD corruption — H09).
+ */
+function clampLongLine(line, maxLineChars) {
+  if (!maxLineChars || line.length <= maxLineChars) return line;
+  let headEnd = Math.max(64, Math.floor(maxLineChars * 0.55));
+  let tailStart = line.length - Math.max(64, Math.floor(maxLineChars * 0.35));
+  if (headEnd > 0 && headEnd < line.length && isHighSurrogate(line.charCodeAt(headEnd - 1))) {
+    headEnd--;
+  }
+  if (tailStart > 0 && tailStart < line.length && isLowSurrogate(line.charCodeAt(tailStart))) {
+    tailStart++;
+  }
+  const omitted = tailStart - headEnd;
+  if (omitted <= 0) return line;
+  return `${line.slice(0, headEnd)} ... [truncated ${omitted} chars] ... ${line.slice(tailStart)}`;
+}
+
+function isRealFailureLine(line) {
+  if (!ERROR_TRIGGER_LINE.test(line)) return false;
+  if (EXPLICIT_PASS_TEST_LINE.test(line) && !HARD_FAIL_ON_PASS_LINE.test(line)) {
+    return false;
+  }
+  return true;
+}
 
 export function compressCommandOutput(
   rawText,
   {
     maxPassthroughLines = 60,
     maxPassthroughChars = 4000,
-    maxOutputLines = 140,
+    maxOutputLines = 150,
+    maxLineChars = 2000,
     rawLogPath = '',
     exitCode = 0,
   } = {},
@@ -48,55 +127,75 @@ export function compressCommandOutput(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const isTail = i >= tailKeepStart;
-    const isImportant = ERROR_OR_IMPORTANT_LINE.test(line);
-    const isStack = STACK_FRAME_LINE.test(line);
-    const isNoise = PASSING_NOISE_LINE.test(line);
 
-    if (isImportant && !isNoise) {
-      kept.push(line);
-      errorContextBudget = 8; // Keep 8 lines following any error/failure header
+    // R24: Check real failure signals BEFORE dropping progress/passing noise lines!
+    if (isRealFailureLine(line)) {
+      kept.push({ text: clampLongLine(line, maxLineChars), isError: true });
+      errorContextBudget = 16;
       continue;
     }
 
-    if (errorContextBudget > 0 && !isNoise) {
-      kept.push(line);
+    if (PASSING_NOISE_LINE.test(line)) {
+      omittedNoise++;
+      continue;
+    }
+
+    if (SUMMARY_ONLY_LINE.test(line) || isBannerSummaryLine(line)) {
+      kept.push({ text: clampLongLine(line, maxLineChars), isError: false });
+      continue;
+    }
+
+    if (errorContextBudget > 0) {
+      kept.push({ text: clampLongLine(line, maxLineChars), isError: false });
       errorContextBudget--;
       continue;
     }
 
-    if (isStack && exitCode !== 0) {
-      kept.push(line);
+    if (STACK_FRAME_LINE.test(line) && exitCode !== 0) {
+      kept.push({ text: clampLongLine(line, maxLineChars), isError: false });
       continue;
     }
 
-    if (isTail && !isNoise) {
-      kept.push(line);
+    if (isTail) {
+      kept.push({ text: clampLongLine(line, maxLineChars), isError: false });
       continue;
     }
 
     omittedNoise++;
   }
 
-  // Deduplicate excessive blank lines & enforce maxOutputLines cap
+  // Deduplicate excessive blank lines
   const compact = [];
   let prevBlank = false;
-  for (const l of kept) {
-    const isBlank = l.trim().length === 0;
+  for (const item of kept) {
+    const isBlank = item.text.trim().length === 0;
     if (isBlank && prevBlank) continue;
-    compact.push(l);
+    compact.push(item);
     prevBlank = isBlank;
   }
 
-  let finalLines = compact;
+  let finalLines = compact.map((item) => item.text);
   let extraTruncated = 0;
-  if (finalLines.length > maxOutputLines) {
-    const headCount = Math.floor(maxOutputLines * 0.65);
-    const tailCount = maxOutputLines - headCount;
-    extraTruncated = finalLines.length - maxOutputLines;
+  if (compact.length > maxOutputLines) {
+    const headCount = Math.floor(maxOutputLines * 0.6);
+    const tailCount = Math.floor(maxOutputLines * 0.3);
+    const middleBudget = Math.max(0, maxOutputLines - headCount - tailCount);
+
+    const headSlice = compact.slice(0, headCount);
+    const middleSlice = compact.slice(headCount, compact.length - tailCount);
+    const tailSlice = compact.slice(compact.length - tailCount);
+
+    // Preserve critical error trigger lines from the compressed middle if any
+    const middleErrors = middleBudget > 0
+      ? middleSlice.filter((item) => item.isError).slice(0, middleBudget)
+      : [];
+
+    extraTruncated = middleSlice.length - middleErrors.length;
     finalLines = [
-      ...finalLines.slice(0, headCount),
+      ...headSlice.map((item) => item.text),
       `... [compressed ${extraTruncated} middle lines] ...`,
-      ...finalLines.slice(finalLines.length - tailCount),
+      ...middleErrors.map((item) => item.text),
+      ...tailSlice.map((item) => item.text),
     ];
   }
 

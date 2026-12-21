@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import Parser from 'web-tree-sitter';
-import { estimateTokens, normalizeToLf } from './paths.mjs';
+import { estimateTokens, normalizeToLf, sha256Text } from './paths.mjs';
+import { redactSecrets, scrubKnownSecrets } from './secrets.mjs';
+import { searchFilesMatchingAny } from './ripgrep.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -66,6 +68,7 @@ const FUNCTION_OWNER_TYPES = new Set([
   'init_declaration',
   'deinit_declaration',
   'function_signature',
+  'local_function_statement',
 ]);
 
 const BODY_NODE_TYPES = new Set([
@@ -97,9 +100,23 @@ const DECLARATION_SYMBOL_TYPES = new Set([
   'method_definition',
 ]);
 
+const GENERIC_STEMS = new Set([
+  'index', 'main', 'app', 'mod', 'lib', 'init', '__init__', 'utils', 'util',
+  'types', 'constants', 'config', 'helpers', 'common', 'test', 'spec',
+]);
+
+const MAX_OUTWARD_SYNTAX_ERRORS = 25;
+
 let initPromise = null;
 const languageCache = new Map();
+const parserPool = new Map();
+const astFileCache = new Map(); // absPath -> { mtimeMs, size, info }
+const MAX_AST_CACHE_SIZE = 2500;
 let wasmsOutDir = null;
+
+export function clearAstCache() {
+  astFileCache.clear();
+}
 
 function resolveWasmsDir() {
   if (wasmsOutDir !== null) return wasmsOutDir;
@@ -149,19 +166,34 @@ export async function loadLanguage(langName) {
   }
 }
 
+async function getPooledParser(langName) {
+  if (!langName) return null;
+  if (parserPool.has(langName)) return parserPool.get(langName);
+  const lang = await loadLanguage(langName);
+  if (!lang) return null;
+  try {
+    const parser = new Parser();
+    parser.setLanguage(lang);
+    parserPool.set(langName, parser);
+    return parser;
+  } catch {
+    parserPool.delete(langName);
+    return null;
+  }
+}
+
+const NOOP_PARSER_HANDLE = { delete() {} };
+
 export async function parseSource(source, filePath) {
   const langName = detectLanguage(filePath);
   if (!langName) return null;
-  const lang = await loadLanguage(langName);
-  if (!lang) return null;
-  const parser = new Parser();
+  const parser = await getPooledParser(langName);
+  if (!parser) return null;
   try {
-    parser.setLanguage(lang);
     const tree = parser.parse(source);
-    return { tree, langName, parser };
+    return { tree, langName, parser: NOOP_PARSER_HANDLE };
   } catch {
-    languageCache.set(langName, null);
-    try { parser.delete(); } catch {}
+    parserPool.delete(langName);
     return null;
   }
 }
@@ -171,7 +203,6 @@ function findDirectBodyChild(node) {
     const child = node.namedChild(i);
     if (!child) continue;
     if (BODY_NODE_TYPES.has(child.type)) return child;
-    // Kotlin function_body wraps a block or expression
     if (child.type === 'function_body') return child;
   }
   const byField = node.childForFieldName?.('body');
@@ -198,18 +229,17 @@ export async function foldToSkeleton(source, filePath, { minBodyLines = 3 } = {}
     return { text: lf, foldedCount: 0, language: null };
   }
 
-  const { tree, langName, parser } = parsed;
+  const { tree, langName } = parsed;
   try {
     const replacements = [];
 
-    function visit(node, insideFunctionBody = false) {
-      if (FUNCTION_OWNER_TYPES.has(node.type) && !insideFunctionBody) {
+    function visit(node) {
+      if (FUNCTION_OWNER_TYPES.has(node.type)) {
         const body = findDirectBodyChild(node);
         if (body) {
           const lineSpan = body.endPosition.row - body.startPosition.row + 1;
           if (lineSpan >= minBodyLines) {
             if (langName === 'python') {
-              // Keep leading docstring if present
               const firstStmt = body.namedChild(0);
               const isDocstring =
                 firstStmt &&
@@ -249,24 +279,23 @@ export async function foldToSkeleton(source, filePath, { minBodyLines = 3 } = {}
                 });
               }
             }
-            return; // Do not descend into already folded body
+            return;
           }
         }
       }
 
       for (let i = 0; i < node.namedChildCount; i++) {
         const child = node.namedChild(i);
-        if (child) visit(child, insideFunctionBody);
+        if (child) visit(child);
       }
     }
 
-    visit(tree.rootNode, false);
+    visit(tree.rootNode);
 
     if (replacements.length === 0) {
       return { text: lf, foldedCount: 0, language: langName };
     }
 
-    // Deduplicate overlapping replacements (outermost wins)
     replacements.sort((a, b) => a.start - b.start || b.end - a.end);
     const nonOverlapping = [];
     let lastEnd = -1;
@@ -277,7 +306,6 @@ export async function foldToSkeleton(source, filePath, { minBodyLines = 3 } = {}
       }
     }
 
-    // Apply from end to start
     let out = lf;
     for (let i = nonOverlapping.length - 1; i >= 0; i--) {
       const r = nonOverlapping[i];
@@ -287,7 +315,6 @@ export async function foldToSkeleton(source, filePath, { minBodyLines = 3 } = {}
     return { text: out, foldedCount: nonOverlapping.length, language: langName };
   } finally {
     tree.delete();
-    parser.delete();
   }
 }
 
@@ -309,15 +336,208 @@ function extractNodeName(node) {
   return '';
 }
 
+function stripOuterQuotes(str) {
+  const s = String(str || '').trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'")) ||
+    (s.startsWith('`') && s.endsWith('`')) ||
+    (s.startsWith('<') && s.endsWith('>'))
+  ) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function findDirectChildByTypes(node, types) {
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const c = node.namedChild(i);
+    if (c && types.includes(c.type)) return c;
+  }
+  return null;
+}
+
+function extractRustUsePaths(nodeText) {
+  const stripped = String(nodeText || '')
+    .replace(/^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+/, '')
+    .replace(/;\s*$/, '')
+    .trim();
+  if (!stripped) return [];
+  const braceStart = stripped.indexOf('{');
+  const braceEnd = stripped.lastIndexOf('}');
+  if (braceStart > 0 && braceEnd > braceStart) {
+    const prefix = stripped.slice(0, braceStart).replace(/::\s*$/, '');
+    const inner = stripped.slice(braceStart + 1, braceEnd);
+    const out = [];
+    for (const rawPart of inner.split(',')) {
+      const part = rawPart.trim().split(/\s+as\s+/)[0].trim();
+      if (!part || part === 'self' || part === '*') {
+        if (prefix) out.push(prefix);
+      } else if (/^[A-Za-z0-9_:]+$/.test(part)) {
+        out.push(prefix ? `${prefix}::${part}` : part);
+      }
+    }
+    return out.length > 0 ? out : (prefix ? [prefix] : []);
+  }
+  const single = stripped.split(/\s+as\s+/)[0].replace(/::\*$/, '').trim();
+  return single ? [single] : [];
+}
+
+/**
+ * AST-first import extraction (fixes R22, R23, and F05):
+ * - Separates `import_statement` from `export_statement` so `export default './literal'` is never
+ *   mistaken for a module import, while exported declarations/expressions are traversed to catch
+ *   nested `require()` and dynamic `import()` calls.
+ */
+function extractImportsFromAst(rootNode, langName) {
+  const imports = new Set();
+
+  function walk(node, depth = 0) {
+    if (!node || depth > 32) return;
+    const t = node.type;
+
+    if (langName === 'typescript' || langName === 'tsx' || langName === 'javascript') {
+      if (t === 'import_statement') {
+        const src = node.childForFieldName?.('source') || findDirectChildByTypes(node, ['string']);
+        if (src) {
+          const val = stripOuterQuotes(src.text);
+          if (val) imports.add(val);
+        }
+        return;
+      }
+      if (t === 'export_statement') {
+        // Only treat a genuine `source` field (`export ... from '...'`) as a re-export module;
+        // do NOT fall back to arbitrary string literals and DO descend into child declarations (F05).
+        const src = node.childForFieldName?.('source');
+        if (src && src.type === 'string') {
+          const val = stripOuterQuotes(src.text);
+          if (val) imports.add(val);
+          return;
+        }
+      }
+      if (t === 'call_expression') {
+        const fn = node.childForFieldName?.('function') || node.namedChild(0);
+        if (fn && (fn.text === 'require' || fn.type === 'import' || fn.text === 'import')) {
+          const args = node.childForFieldName?.('arguments') || findDirectChildByTypes(node, ['arguments']);
+          const arg0 = args?.namedChild(0);
+          if (arg0 && (arg0.type === 'string' || arg0.type === 'template_string')) {
+            const val = stripOuterQuotes(arg0.text);
+            if (val && !val.includes('${')) imports.add(val);
+          }
+        }
+      }
+    } else if (langName === 'python') {
+      if (t === 'import_statement') {
+        for (let i = 0; i < node.namedChildCount; i++) {
+          const c = node.namedChild(i);
+          if (!c) continue;
+          if (c.type === 'dotted_name') {
+            const mod = c.text.trim();
+            if (mod) imports.add(mod);
+          } else if (c.type === 'aliased_import') {
+            const nameNode = c.childForFieldName?.('name') || c.namedChild(0);
+            const mod = nameNode?.text?.trim();
+            if (mod) imports.add(mod);
+          }
+        }
+        return;
+      }
+      if (t === 'import_from_statement') {
+        const modNode =
+          node.childForFieldName?.('module_name') ||
+          findDirectChildByTypes(node, ['relative_import', 'dotted_name']);
+        if (modNode) {
+          const mod = modNode.text.trim();
+          if (mod && !/^\.+$/.test(mod)) {
+            imports.add(mod);
+          } else if (mod && /^\.+$/.test(mod)) {
+            for (let i = 0; i < node.namedChildCount; i++) {
+              const c = node.namedChild(i);
+              if (!c || c === modNode) continue;
+              if (c.type === 'dotted_name') {
+                imports.add(`${mod}${c.text.trim()}`);
+              } else if (c.type === 'aliased_import') {
+                const nameNode = c.childForFieldName?.('name') || c.namedChild(0);
+                if (nameNode?.text) imports.add(`${mod}${nameNode.text.trim()}`);
+              }
+            }
+          }
+        }
+        return;
+      }
+    } else if (langName === 'c' || langName === 'cpp') {
+      if (t === 'preproc_include') {
+        const p =
+          node.childForFieldName?.('path') ||
+          findDirectChildByTypes(node, ['string_literal', 'system_lib_string']);
+        if (p) {
+          const val = stripOuterQuotes(p.text);
+          if (val) imports.add(val);
+        }
+        return;
+      }
+    } else if (langName === 'rust') {
+      if (t === 'use_declaration') {
+        for (const p of extractRustUsePaths(node.text)) {
+          imports.add(p);
+        }
+        return;
+      }
+      if (t === 'mod_item') {
+        const body = node.childForFieldName?.('body') || findDirectChildByTypes(node, ['declaration_list']);
+        if (!body) {
+          const name = extractNodeName(node);
+          if (name) imports.add(name);
+        }
+        return;
+      }
+    } else if (langName === 'kotlin' || langName === 'java') {
+      if (t === 'import_header' || t === 'import_declaration') {
+        const m = node.text.match(/^\s*import\s+(?:static\s+)?([A-Za-z0-9_.*]+)/);
+        if (m) imports.add(m[1]);
+        return;
+      }
+    } else if (langName === 'go') {
+      if (t === 'import_spec') {
+        const p =
+          node.childForFieldName?.('path') ||
+          findDirectChildByTypes(node, ['interpreted_string_literal', 'raw_string_literal']);
+        if (p) {
+          const val = stripOuterQuotes(p.text);
+          if (val) imports.add(val);
+        }
+        return;
+      }
+    } else if (langName === 'c_sharp') {
+      if (t === 'using_directive') {
+        const m = node.text.match(/^\s*using\s+(?:static\s+)?([A-Za-z0-9_.]+)/);
+        if (m) imports.add(m[1]);
+        return;
+      }
+    }
+
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const c = node.namedChild(i);
+      if (c) walk(c, depth + 1);
+    }
+  }
+
+  walk(rootNode, 0);
+  return [...imports];
+}
+
 function extractImportsByRegex(source, langName) {
   const imports = new Set();
   const lf = normalizeToLf(source);
 
   if (langName === 'typescript' || langName === 'tsx' || langName === 'javascript' || langName === 'vue') {
-    for (const m of lf.matchAll(/(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g)) {
+    for (const m of lf.matchAll(/^\s*import[ \t]+['"]([^'"]+)['"]/gm)) {
       imports.add(m[1]);
     }
-    for (const m of lf.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    for (const m of lf.matchAll(/(?:import|export)\s+(?:type\s+)?(?:[^'";]+?)\s+from\s+['"]([^'"]+)['"]/g)) {
+      imports.add(m[1]);
+    }
+    for (const m of lf.matchAll(/\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
       imports.add(m[1]);
     }
   } else if (langName === 'kotlin' || langName === 'java') {
@@ -325,12 +545,12 @@ function extractImportsByRegex(source, langName) {
       imports.add(m[1]);
     }
   } else if (langName === 'python') {
-    for (const m of lf.matchAll(/^\s*from\s+([.A-Za-z0-9_]+)\s+import\b/gm)) {
+    for (const m of lf.matchAll(/^\s*from[ \t]+([.A-Za-z0-9_]+)[ \t]+import\b/gm)) {
       imports.add(m[1]);
     }
-    for (const m of lf.matchAll(/^\s*import\s+([A-Za-z0-9_.,\s]+)/gm)) {
+    for (const m of lf.matchAll(/^\s*import[ \t]+([A-Za-z0-9_., \t]+)/gm)) {
       for (const part of m[1].split(',')) {
-        const clean = part.trim().split(/\s+as\s+/)[0].trim();
+        const clean = part.trim().split(/[ \t]+as[ \t]+/)[0].trim();
         if (clean) imports.add(clean);
       }
     }
@@ -347,7 +567,7 @@ function extractImportsByRegex(source, langName) {
       imports.add(m[1]);
     }
   } else if (langName === 'rust') {
-    for (const m of lf.matchAll(/^\s*(?:use|mod)\s+([A-Za-z0-9_:]+)/gm)) {
+    for (const m of lf.matchAll(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|mod)\s+([A-Za-z0-9_:]+)/gm)) {
       imports.add(m[1]);
     }
   }
@@ -366,17 +586,52 @@ function extractPackageName(source, langName) {
   return '';
 }
 
+function loadTsPathAliases(workspaceRoot) {
+  const aliases = [];
+  for (const cfgName of ['tsconfig.json', 'jsconfig.json']) {
+    const cfgPath = path.join(workspaceRoot, cfgName);
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const raw = fs.readFileSync(cfgPath, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '')
+        .replace(/,\s*([}\]])/g, '$1');
+      const parsed = JSON.parse(raw);
+      const co = parsed?.compilerOptions || {};
+      const baseUrl = String(co.baseUrl || '.').replace(/\\/g, '/').replace(/^\.\//, '');
+      const pathsObj = co.paths && typeof co.paths === 'object' ? co.paths : {};
+      for (const [pattern, targets] of Object.entries(pathsObj)) {
+        if (!Array.isArray(targets) || targets.length === 0) continue;
+        const starIdx = pattern.indexOf('*');
+        const prefix = starIdx >= 0 ? pattern.slice(0, starIdx) : pattern;
+        const target = String(targets[0]).replace(/\\/g, '/').replace(/\*$/, '').replace(/^\.\//, '');
+        const resolvedBase = baseUrl && baseUrl !== '.' ? path.posix.join(baseUrl, target) : target;
+        aliases.push({ prefix, targetBase: resolvedBase });
+      }
+      break;
+    } catch {}
+  }
+  if (aliases.length === 0) {
+    aliases.push({ prefix: '@/', targetBase: 'src/' });
+    aliases.push({ prefix: '~/', targetBase: 'src/' });
+  }
+  return aliases;
+}
+
 export async function analyzeFileAst(source, filePath) {
   const lf = normalizeToLf(source);
   const langName = detectLanguage(filePath);
-  const imports = extractImportsByRegex(lf, langName);
   const packageName = extractPackageName(lf, langName);
   const symbols = [];
+  let imports = null;
 
   const parsed = await parseSource(lf, filePath);
   if (parsed) {
-    const { tree, parser } = parsed;
+    const { tree } = parsed;
     try {
+      if (langName !== 'vue') {
+        imports = extractImportsFromAst(tree.rootNode, langName);
+      }
       function walk(node, depth = 0) {
         if (depth > 4) return;
         if (DECLARATION_SYMBOL_TYPES.has(node.type)) {
@@ -398,8 +653,11 @@ export async function analyzeFileAst(source, filePath) {
       walk(tree.rootNode, 0);
     } finally {
       tree.delete();
-      parser.delete();
     }
+  }
+
+  if (imports === null) {
+    imports = extractImportsByRegex(lf, langName);
   }
 
   return { filePath, language: langName, packageName, imports, symbols };
@@ -407,6 +665,7 @@ export async function analyzeFileAst(source, filePath) {
 
 /**
  * Builds a local file dependency graph and runs PageRank to score architectural centrality.
+ * Uses process-level (mtime, size) AST caching and ripgrep reverse-caller discovery for large repos.
  */
 export async function buildDependencyGraphAndRepoMap(
   workspaceRoot,
@@ -415,11 +674,12 @@ export async function buildDependencyGraphAndRepoMap(
 ) {
   const fileSet = new Set(relFiles);
   const analyses = new Map();
+  const sourceCache = new Map();
   const byStem = new Map();
   const byPackageSymbol = new Map();
   const byPackageDir = new Map();
+  const tsAliases = loadTsPathAliases(workspaceRoot);
 
-  // Pre-index stems across ALL workspace code files so seed imports resolve even in 1000+ file repos
   const allCodeFiles = relFiles.filter((f) => detectLanguage(f) !== null);
   for (const rel of allCodeFiles) {
     const stem = path.posix.basename(rel, path.posix.extname(rel));
@@ -427,18 +687,46 @@ export async function buildDependencyGraphAndRepoMap(
     byStem.get(stem).push(rel);
   }
 
-  async function analyzeAndIndex(rel) {
+  async function analyzeAndIndex(rel, keepSource = false) {
     if (analyses.has(rel)) return analyses.get(rel);
     const abs = path.join(workspaceRoot, rel);
-    let content;
+    let st;
     try {
-      const st = fs.statSync(abs);
+      st = fs.statSync(abs);
       if (st.size > 512 * 1024) return null;
-      content = fs.readFileSync(abs, 'utf8');
     } catch {
       return null;
     }
-    const info = await analyzeFileAst(content, rel);
+
+    const cached = astFileCache.get(abs);
+    let info;
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      info = { ...cached.info, filePath: rel };
+      if (keepSource) {
+        try {
+          sourceCache.set(rel, fs.readFileSync(abs, 'utf8'));
+        } catch {}
+      }
+    } else {
+      let content;
+      try {
+        content = fs.readFileSync(abs, 'utf8');
+      } catch {
+        return null;
+      }
+      if (keepSource) sourceCache.set(rel, content);
+      info = await analyzeFileAst(content, rel);
+      if (astFileCache.size >= MAX_AST_CACHE_SIZE) {
+        const dropCount = Math.floor(MAX_AST_CACHE_SIZE * 0.2);
+        let dropped = 0;
+        for (const k of astFileCache.keys()) {
+          astFileCache.delete(k);
+          if (++dropped >= dropCount) break;
+        }
+      }
+      astFileCache.set(abs, { mtimeMs: st.mtimeMs, size: st.size, info });
+    }
+
     analyses.set(rel, info);
 
     if (info.packageName) {
@@ -453,26 +741,51 @@ export async function buildDependencyGraphAndRepoMap(
     return info;
   }
 
-  // 1. Always analyze seed files first and resolve their imported target paths across the whole repo
   const priorityQueue = new Set();
+  const reverseSearchTerms = new Set();
+
   for (const s of seedFiles || []) {
-    if (fileSet.has(s)) {
-      priorityQueue.add(s);
-      const info = await analyzeAndIndex(s);
-      if (info) {
-        // Also prioritize same-directory / same-package files & stem matches for seed imports
-        const seedDir = path.posix.dirname(s);
-        for (const rel of allCodeFiles) {
-          if (path.posix.dirname(rel) === seedDir) priorityQueue.add(rel);
-        }
-        for (const imp of info.imports) {
-          const lastSeg = imp.replace(/\.\*$/, '').split(/[./:\\]/).pop();
-          if (lastSeg && byStem.has(lastSeg)) {
-            for (const c of byStem.get(lastSeg).slice(0, 6)) priorityQueue.add(c);
-          }
-        }
+    if (!fileSet.has(s)) continue;
+    priorityQueue.add(s);
+    const info = await analyzeAndIndex(s, true);
+    if (!info) continue;
+
+    const stem = path.posix.basename(s, path.posix.extname(s));
+    if (stem.length >= 3 && !GENERIC_STEMS.has(stem.toLowerCase())) {
+      reverseSearchTerms.add(stem);
+    }
+    for (const sym of info.symbols.slice(0, 4)) {
+      if (sym.name.length >= 4 && !GENERIC_STEMS.has(sym.name.toLowerCase())) {
+        reverseSearchTerms.add(sym.name);
       }
     }
+
+    const seedDir = path.posix.dirname(s);
+    for (const rel of allCodeFiles) {
+      if (path.posix.dirname(rel) === seedDir) priorityQueue.add(rel);
+    }
+    for (const imp of info.imports) {
+      const cleaned = imp.replace(/\.\*$/, '');
+      const seg = cleaned.includes('::')
+        ? cleaned.split('::').pop()
+        : path.posix.basename(cleaned, path.posix.extname(cleaned)).split(/[./\\]/).pop();
+      if (seg && byStem.has(seg)) {
+        for (const c of byStem.get(seg).slice(0, 6)) priorityQueue.add(c);
+      }
+    }
+  }
+
+  if (reverseSearchTerms.size > 0 && allCodeFiles.length > maxAnalyzeFiles) {
+    try {
+      const terms = [...reverseSearchTerms].slice(0, 8);
+      const rev = await searchFilesMatchingAny(workspaceRoot, terms, {
+        maxFiles: 60,
+        caseSensitive: true,
+      });
+      for (const f of rev.files) {
+        if (fileSet.has(f)) priorityQueue.add(f);
+      }
+    } catch {}
   }
 
   const orderedToAnalyze = [
@@ -480,8 +793,9 @@ export async function buildDependencyGraphAndRepoMap(
     ...allCodeFiles.filter((f) => !priorityQueue.has(f)),
   ].slice(0, maxAnalyzeFiles);
 
+  const seedSetForSource = new Set(seedFiles || []);
   for (const rel of orderedToAnalyze) {
-    await analyzeAndIndex(rel);
+    await analyzeAndIndex(rel, seedSetForSource.has(rel));
   }
 
   const adjOut = new Map();
@@ -497,16 +811,15 @@ export async function buildDependencyGraphAndRepoMap(
     adjIn.get(to).add(from);
   }
 
-  const resolveRelativeImport = (fromRel, spec) => {
-    const baseDir = path.posix.dirname(fromRel);
-    const joined = path.posix.normalize(path.posix.join(baseDir, spec));
+  const resolveCandidatePath = (joined) => {
+    const clean = path.posix.normalize(joined).replace(/^\.\//, '');
     const candidates = [
-      joined,
-      `${joined}.ts`, `${joined}.tsx`, `${joined}.mts`,
-      `${joined}.js`, `${joined}.mjs`, `${joined}.cjs`, `${joined}.jsx`,
-      `${joined}.py`, `${joined}.kt`, `${joined}.java`,
-      `${joined}/index.ts`, `${joined}/index.tsx`, `${joined}/index.js`, `${joined}/index.mjs`,
-      `${joined}/__init__.py`,
+      clean,
+      `${clean}.ts`, `${clean}.tsx`, `${clean}.mts`,
+      `${clean}.js`, `${clean}.mjs`, `${clean}.cjs`, `${clean}.jsx`,
+      `${clean}.py`, `${clean}.kt`, `${clean}.java`, `${clean}.rs`,
+      `${clean}/index.ts`, `${clean}/index.tsx`, `${clean}/index.js`, `${clean}/index.mjs`,
+      `${clean}/__init__.py`, `${clean}/mod.rs`,
     ];
     for (const c of candidates) {
       if (fileSet.has(c)) return c;
@@ -514,13 +827,86 @@ export async function buildDependencyGraphAndRepoMap(
     return null;
   };
 
+  const resolveRelativeImport = (fromRel, spec) => {
+    const baseDir = path.posix.dirname(fromRel);
+    return resolveCandidatePath(path.posix.join(baseDir, spec));
+  };
+
+  const resolvePythonRelativeImport = (fromRel, spec) => {
+    const m = spec.match(/^(\.+)(.*)$/);
+    if (!m) return null;
+    const dotCount = m[1].length;
+    const rest = m[2].replace(/\./g, '/');
+    const upPrefix = dotCount <= 1 ? './' : '../'.repeat(dotCount - 1);
+    return resolveRelativeImport(fromRel, upPrefix + rest);
+  };
+
   for (const [rel, info] of analyses.entries()) {
     for (const imp of info.imports) {
       if (imp.startsWith('.')) {
-        const resolved = resolveRelativeImport(rel, imp);
+        const resolved = info.language === 'python'
+          ? resolvePythonRelativeImport(rel, imp)
+          : resolveRelativeImport(rel, imp);
         if (resolved) addEdge(rel, resolved);
         continue;
       }
+
+      if (info.language === 'typescript' || info.language === 'tsx' || info.language === 'javascript' || info.language === 'vue') {
+        let aliasMatched = false;
+        for (const al of tsAliases) {
+          if (imp.startsWith(al.prefix)) {
+            const rest = imp.slice(al.prefix.length);
+            const resolved = resolveCandidatePath(path.posix.join(al.targetBase, rest));
+            if (resolved) {
+              addEdge(rel, resolved);
+              aliasMatched = true;
+              break;
+            }
+          }
+        }
+        if (aliasMatched) continue;
+      }
+
+      if (info.language === 'c' || info.language === 'cpp') {
+        const normInc = imp.replace(/\\/g, '/');
+        const exactSuffix = allCodeFiles.find((c) => c === normInc || c.endsWith(`/${normInc}`));
+        if (exactSuffix) {
+          addEdge(rel, exactSuffix);
+          continue;
+        }
+        const incStem = path.posix.basename(normInc, path.posix.extname(normInc));
+        if (byStem.has(incStem)) {
+          const cands = byStem.get(incStem);
+          if (cands.length === 1) addEdge(rel, cands[0]);
+        }
+        continue;
+      }
+
+      if (info.language === 'rust') {
+        const parts = imp.split('::').filter((p) => p && p !== 'crate' && p !== 'self' && p !== 'super');
+        if (parts.length > 0) {
+          const joinedAll = parts.join('/');
+          const joinedParent = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+          const match =
+            resolveCandidatePath(`src/${joinedAll}`) ||
+            (joinedParent ? resolveCandidatePath(`src/${joinedParent}`) : null);
+          if (match) {
+            addEdge(rel, match);
+            continue;
+          }
+          for (let k = parts.length - 1; k >= 0; k--) {
+            if (byStem.has(parts[k])) {
+              const cands = byStem.get(parts[k]);
+              if (cands.length === 1) {
+                addEdge(rel, cands[0]);
+                break;
+              }
+            }
+          }
+        }
+        continue;
+      }
+
       if (byPackageSymbol.has(imp)) {
         addEdge(rel, byPackageSymbol.get(imp));
         continue;
@@ -532,10 +918,12 @@ export async function buildDependencyGraphAndRepoMap(
         }
         continue;
       }
-      // Header or path-like import (e.g. C++ #include "foo/bar.h" or Python pkg.mod)
-      const normalizedPath = imp.replace(/\./g, '/');
+
+      const ext = path.posix.extname(imp);
+      const withoutKnownExt = EXT_TO_LANG[ext.toLowerCase()] ? imp.slice(0, -ext.length) : imp;
+      const normalizedPath = withoutKnownExt.replace(/\./g, '/');
       const lastSeg = normalizedPath.split('/').pop();
-      if (byStem.has(lastSeg)) {
+      if (lastSeg && byStem.has(lastSeg)) {
         const cands = byStem.get(lastSeg);
         if (cands.length === 1) {
           addEdge(rel, cands[0]);
@@ -545,9 +933,29 @@ export async function buildDependencyGraphAndRepoMap(
         }
       }
     }
+
+    if ((info.language === 'kotlin' || info.language === 'java') && info.packageName && sourceCache.has(rel)) {
+      const src = sourceCache.get(rel);
+      const siblings = (byPackageDir.get(info.packageName) || []).slice(0, 40);
+      for (const sib of siblings) {
+        if (sib === rel) continue;
+        const sibInfo = analyses.get(sib);
+        if (!sibInfo) continue;
+        const sibTypes = sibInfo.symbols.filter(
+          (s) => s.name.length >= 3 && s.kind !== 'function' && s.kind !== 'method',
+        );
+        const sibStem = path.posix.basename(sib, path.posix.extname(sib));
+        const namesToCheck = sibTypes.length > 0 ? sibTypes.map((s) => s.name) : [sibStem];
+        for (const symName of namesToCheck.slice(0, 6)) {
+          if (new RegExp(`\\b${symName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(src)) {
+            addEdge(rel, sib);
+            break;
+          }
+        }
+      }
+    }
   }
 
-  // PageRank (d = 0.85, 15 iterations)
   const nodes = [...analyses.keys()];
   const n = nodes.length;
   const ranks = new Map();
@@ -572,10 +980,10 @@ export async function buildDependencyGraphAndRepoMap(
     }
   }
 
-  function getNeighbors(seedFiles, maxCount = 12) {
-    const seedSet = new Set(seedFiles);
+  function getNeighbors(seeds, maxCount = 12) {
+    const seedSet = new Set(seeds);
     const score = new Map();
-    for (const seed of seedFiles) {
+    for (const seed of seeds) {
       for (const out of adjOut.get(seed) || []) {
         if (!seedSet.has(out)) score.set(out, (score.get(out) || 0) + 2 + (ranks.get(out) || 0));
       }
@@ -618,9 +1026,10 @@ export async function buildDependencyGraphAndRepoMap(
   return { analyses, adjOut, adjIn, ranks, getNeighbors, formatRepoMap };
 }
 
-function collectSyntaxErrors(rootNode, source) {
+function collectSyntaxErrors(rootNode, source, redactedSource) {
   const errors = [];
-  const lines = normalizeToLf(source).split('\n');
+  const rawLines = normalizeToLf(source).split('\n');
+  const safeLines = normalizeToLf(redactedSource).split('\n');
   let totalErrorNodes = 0;
   let topErrorSpanLines = 0;
 
@@ -632,18 +1041,20 @@ function collectSyntaxErrors(rootNode, source) {
       const span = node.endPosition.row - node.startPosition.row + 1;
       if (!insideError) {
         topErrorSpanLines += span;
-        if (errors.length < 25) {
-          const line = node.startPosition.row + 1;
-          const column = node.startPosition.column + 1;
-          errors.push({
-            type: node.isMissing ? 'MISSING' : 'ERROR',
-            nodeType: node.type,
-            line,
-            column,
-            spanLines: span,
-            snippet: (lines[line - 1] || '').trim().slice(0, 120),
-          });
-        }
+        const line = node.startPosition.row + 1;
+        const column = node.startPosition.column + 1;
+        const type = node.isMissing ? 'MISSING' : 'ERROR';
+        const rawTrimmed = (rawLines[line - 1] || '').trim();
+        const safeSnippet = (safeLines[line - 1] || '').trim().slice(0, 120);
+        errors.push({
+          type,
+          nodeType: node.type,
+          line,
+          column,
+          spanLines: span,
+          snippet: safeSnippet,
+          sig: `${type}:${node.type}:${sha256Text(rawTrimmed)}`,
+        });
       }
     }
     for (let i = 0; i < node.childCount; i++) {
@@ -656,70 +1067,77 @@ function collectSyntaxErrors(rootNode, source) {
   return { errors, totalErrorNodes, topErrorSpanLines };
 }
 
-/**
- * In-memory Tree-sitter syntax pre-check before touching disk.
- * Compares new source against original source so pre-existing syntax quirks don't falsely block,
- * while ANY net increase in ERROR/MISSING nodes or major AST error-span collapse fails the check.
- */
 export async function checkSyntaxDiff(originalSource, newSource, filePath) {
   const langName = detectLanguage(filePath);
   if (!langName) {
-    return { checked: false, language: null, ok: true, introducedErrors: [] };
+    return { checked: false, status: 'unsupported_language', language: null, ok: true, introducedErrors: [] };
   }
-  const lang = await loadLanguage(langName);
-  if (!lang) {
-    return { checked: false, language: langName, ok: true, introducedErrors: [] };
+  const parser = await getPooledParser(langName);
+  if (!parser) {
+    return { checked: false, status: 'parser_unavailable', language: langName, ok: true, introducedErrors: [] };
   }
 
-  const parser = new Parser();
   let oldTree = null;
   let newTree = null;
   try {
-    parser.setLanguage(lang);
-    oldTree = parser.parse(normalizeToLf(originalSource));
-    newTree = parser.parse(normalizeToLf(newSource));
+    const origLf = normalizeToLf(String(originalSource ?? ''));
+    const newLf = normalizeToLf(String(newSource ?? ''));
 
-    const oldStats = collectSyntaxErrors(oldTree.rootNode, originalSource);
-    const newStats = collectSyntaxErrors(newTree.rootNode, newSource);
+    const redactedOld = redactSecrets(origLf);
+    const safeRedactedNew = scrubKnownSecrets(newLf, redactedOld.secretFragments);
+
+    oldTree = parser.parse(origLf);
+    newTree = parser.parse(newLf);
+
+    const oldStats = collectSyntaxErrors(oldTree.rootNode, origLf, redactedOld.text);
+    const newStats = collectSyntaxErrors(newTree.rootNode, newLf, safeRedactedNew);
 
     const oldSigs = new Map();
     for (const e of oldStats.errors) {
-      const sig = `${e.type}:${e.snippet}`;
-      oldSigs.set(sig, (oldSigs.get(sig) || 0) + 1);
+      oldSigs.set(e.sig, (oldSigs.get(e.sig) || 0) + 1);
     }
 
     const unmatchedNew = [];
     for (const e of newStats.errors) {
-      const sig = `${e.type}:${e.snippet}`;
-      const remaining = oldSigs.get(sig) || 0;
+      const remaining = oldSigs.get(e.sig) || 0;
       if (remaining > 0) {
-        oldSigs.set(sig, remaining - 1);
+        oldSigs.set(e.sig, remaining - 1);
       } else {
         unmatchedNew.push(e);
       }
     }
 
-    // Incremental count + span-collapse gating:
-    // - Allows clean edits on files with pre-existing Tree-sitter grammar quirks (e.g. Kotlin/Compose)
-    // - Blocks any net increase in total ERROR/MISSING nodes OR major error-span collapse (e.g. unclosed brace swallowing a class)
     const netIncrease = newStats.totalErrorNodes > oldStats.totalErrorNodes;
-    const majorSpanCollapse = newStats.totalErrorNodes > 0 && newStats.topErrorSpanLines > oldStats.topErrorSpanLines + 2;
-    const failed = netIncrease || majorSpanCollapse;
+    const majorSpanCollapse =
+      newStats.totalErrorNodes > 0 && newStats.topErrorSpanLines > oldStats.topErrorSpanLines + 2;
+    const failed = unmatchedNew.length > 0 || netIncrease || majorSpanCollapse;
+
+    const outwardErrors = (failed ? (unmatchedNew.length > 0 ? unmatchedNew : newStats.errors) : [])
+      .slice(0, MAX_OUTWARD_SYNTAX_ERRORS)
+      .map(({ sig: _sig, ...publicErr }) => publicErr);
+
     return {
       checked: true,
+      status: failed ? 'syntax_error' : 'ok',
       language: langName,
       ok: !failed,
       originalErrorCount: oldStats.totalErrorNodes,
       newErrorCount: newStats.totalErrorNodes,
-      introducedErrors: failed ? (unmatchedNew.length > 0 ? unmatchedNew : newStats.errors) : [],
+      introducedErrors: outwardErrors,
     };
-  } catch {
-    languageCache.set(langName, null);
-    return { checked: false, language: langName, ok: true, introducedErrors: [] };
+  } catch (err) {
+    parserPool.delete(langName);
+    return {
+      checked: false,
+      status: 'parse_error',
+      language: langName,
+      ok: true,
+      error: redactSecrets(err?.message || String(err)).text,
+      introducedErrors: [],
+    };
   } finally {
     try { oldTree?.delete(); } catch {}
     try { newTree?.delete(); } catch {}
-    try { parser.delete(); } catch {}
   }
 }
 
@@ -729,7 +1147,6 @@ export async function findSymbolLineRange(source, filePath, symbolName) {
   if (match) {
     return [Math.max(1, match.startLine - 2), match.endLine + 2];
   }
-  // Fallback line search
   const lines = normalizeToLf(source).split('\n');
   const idx = lines.findIndex((l) => l.includes(symbolName));
   if (idx >= 0) {
