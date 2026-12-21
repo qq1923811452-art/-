@@ -1,7 +1,7 @@
 {
   "name": "oneshot-patcher",
   "displayName": "OneShot Patcher",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Hybrid 3-stage token-saving workflow: 0-token ripgrep + Tree-sitter context packing, single-turn flagship patching (Selective Hashline / 4-tier fuzzy SEARCH-REPLACE), atomic snapshots & rollback, shell log compression, and an interactive side-pane Packer UI.",
   "author": "wu",
   "logo": "assets/logo.svg",

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {readFile as readBoundFile} from './bound-file.mjs';
 import {
   atomicWriteBuffer,
   atomicWriteJson,
@@ -42,6 +43,12 @@ const INTEGRITY_VERSION = 1;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const RESUME_ALLOWED_PARAMS = new Set(['mode', 'bundle_id', 'workspace_root', 'plugin_data_dir']);
 const REPAIR = Symbol('local repair');
+const BOUNDED_RESUME = Symbol('bounded local resume');
+
+// Bound the first read under the bundle lock, not just the adapter's subsequent pin check.
+export function resumeRawBundle(params) {
+  return packContext({...params, mode:'resume', [BOUNDED_RESUME]:true});
+}
 const SUPPORTED_EDIT_FORMATS = new Set(['selective_hashline', 'search_replace']);
 
 function resolveServerHardCapTokens() {
@@ -565,7 +572,7 @@ export function computeContextFingerprint({
 function readRegularNonSymlinkBuffer(
   filePath,
   label,
-  { notFoundMessage = '', allowMissing = false } = {},
+  { notFoundMessage = '', allowMissing = false, maxBytes } = {},
 ) {
   let st;
   try {
@@ -583,15 +590,8 @@ function readRegularNonSymlinkBuffer(
   if (!st.isFile()) {
     throw new Error(`Expected regular file for ${label}: ${filePath}`);
   }
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
-  let fd;
   try {
-    fd = fs.openSync(filePath, openFlags);
-    const fdStat = fs.fstatSync(fd);
-    if (!fdStat.isFile()) {
-      throw new Error(`Expected regular file for ${label}: ${filePath}`);
-    }
-    return fs.readFileSync(fd);
+    return readBoundFile(filePath, maxBytes ?? st.size);
   } catch (err) {
     if (err && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
       throw new Error(`Refusing symlink for ${label}: ${filePath}`);
@@ -601,10 +601,6 @@ function readRegularNonSymlinkBuffer(
       throw new Error(notFoundMessage || `Missing ${label}: ${filePath}`);
     }
     throw err;
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
   }
 }
 
@@ -669,6 +665,7 @@ function assertValidBoundWorkspaceRoot(rawRoot, label, attrName = 'workspace_roo
 
 export function validateBundleMainBinding({
   bundleId,
+  maxBytes,
   pluginDataDir = '',
   workspaceRoot = null,
   requireWorkspaceOwnership = false,
@@ -698,6 +695,7 @@ export function validateBundleMainBinding({
     throw new Error(`Derived metadata path escapes bundles directory for ${validId}`);
   }
   const metaBuf = readRegularNonSymlinkBuffer(metaPath, `bundle metadata for ${validId}`, {
+    maxBytes,
     notFoundMessage: missingBundleMsg,
   });
 
@@ -757,6 +755,7 @@ export function validateBundleMainBinding({
   const allowMissingMainXml =
     Boolean(allowMissingLegacyXml) && !isIntegrityTracked && !hasAnyDeltaXmlDigest;
   const mainXmlBuf = readRegularNonSymlinkBuffer(mainXmlPath, `main bundle XML for ${validId}`, {
+    maxBytes,
     allowMissing: allowMissingMainXml,
   });
 
@@ -843,6 +842,7 @@ export function validateBundleMainBinding({
 
 export function validateBundleChainLocked({
   bundleId,
+  maxBytes,
   pluginDataDir = '',
   workspaceRoot = null,
   requireWorkspaceOwnership = false,
@@ -851,6 +851,7 @@ export function validateBundleChainLocked({
 }) {
   const main = validateBundleMainBinding({
     bundleId,
+    maxBytes,
     pluginDataDir,
     workspaceRoot,
     requireWorkspaceOwnership,
@@ -882,7 +883,7 @@ export function validateBundleChainLocked({
     if (path.dirname(deltaXmlPath) !== bundlesDir) {
       throw new Error(`Derived delta XML path escapes bundles directory for ${deltaId}`);
     }
-    const deltaXmlBuf = readRegularNonSymlinkBuffer(deltaXmlPath, `delta XML ${deltaId}`);
+    const deltaXmlBuf = readRegularNonSymlinkBuffer(deltaXmlPath, `delta XML ${deltaId}`, {maxBytes});
     const deltaXmlText = deltaXmlBuf.toString('utf8');
     const deltaAttrs = parseXmlRootStartTag(deltaXmlText, 'oneshot_delta', `delta XML ${deltaId}`);
     if (deltaAttrs.parent_bundle_id !== validId) {
@@ -1247,6 +1248,7 @@ export async function packContext(params = {}) {
       async () => {
         const validated = validateBundleChainLocked({
           bundleId,
+          maxBytes: safeParams[BOUNDED_RESUME] ? 4 * 1024 * 1024 : undefined,
           pluginDataDir,
           workspaceRoot: requestedWorkspace,
           requireWorkspaceOwnership: true,

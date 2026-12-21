@@ -206,7 +206,7 @@ function isPlaceholderValue(val) {
 const SECRET_PATTERNS = [
   {
     name: 'private_key_block',
-    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
     // Preserve exact line count so downstream Hashline anchors never shift!
     replacer: (match) => {
       const eol = match.includes('\r\n') ? '\r\n' : '\n';
@@ -268,6 +268,12 @@ const SECRET_PATTERNS = [
     regex: /(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^:\s/]+:)([^@\s]+)(@)/gi,
     replacer: (_match, p1, _pw, p3) => `${p1}[REDACTED_PASSWORD]${p3}`,
     extractFragments: (_match, _p1, pw) => (pw && pw.length >= 6 ? [pw] : []),
+  },
+  {
+    name: 'plain_config_secret',
+    regex: /^([ \t]*(?:[\w.-]+[.-])?(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|(?:signing|store|key)?[_-]?password)\b[ \t]*[:=][ \t]*)([^\s"'#][^\r\n]{15,})/gim,
+    replacer: (match,prefix,value) => /^\$\{[^}]+\}\s*$/.test(value) ? match : `${prefix}[REDACTED_SECRET]`,
+    extractFragments: (_match,_prefix,value) => [value,value.split(/\s+/)[0]],
   },
   {
     name: 'generic_secret_assignment',

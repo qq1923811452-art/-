@@ -19,18 +19,59 @@ function fixture(t) {
   }
   return {root,a,b,data};
 }
-async function connect(t, f, ui='disabled') {
+async function connect(t, f, ui='disabled', policy='fixed') {
   const client = new Client({name:'editor-probe',version:'1'});
   const android = process.platform==='android';
   await client.connect(new StdioClientTransport({command:android?'/system/bin/linker64':process.execPath,
     args:[...(android?[process.execPath]:[]),path.join(import.meta.dirname,'../server/index.mjs')],
     env:{TMPDIR:os.tmpdir(),PLUGIN_DATA_DIR:f.data,ONESHOT_WORKSPACE_ROOT:f.a,
-      ONESHOT_WORKSPACE_POLICY:'fixed',ONESHOT_UI_MODE:ui}}));
+      ONESHOT_WORKSPACE_POLICY:policy,ONESHOT_UI_MODE:ui}}));
   t.after(()=>client.close());
   return client;
 }
 const pack = {mode:'pack',targets:['a.js'],auto_deps:false,skip_repo_map:true};
 const call = (client,args,name='pack_context')=>client.callTool({name,arguments:args});
+
+test('write tools reject misspellings before touching the workspace',async t=>{
+  const f=fixture(t), client=await connect(t,f,'enabled');
+  const edit={path:'new.js',action:'create',content:'const n=1;'};
+  const apply=args=>call(client,args,'apply_patch_batch');
+  const file=path.join(f.a,edit.path);
+  for (const params of [{dryRun:true},{atomicAll:true},{workspaceRoot:f.b},{workspace_root:'  '},
+    {edits:[{...edit,expectedSha256:'wrong'}]},{edits:[{...edit,delete_file:true}]},
+    {edits:[{...edit,hunks:[{endAnchor:'1:00'}]}]}]) {
+    const r=await apply({edits:[edit],...params});
+    assert.equal(fs.existsSync(file),false,`unexpected write: ${JSON.stringify(params)}`);
+    assert.ok(r.isError);
+  }
+  assert.equal((await apply({edits:[edit],dry_run:true})).structuredContent.status,'DRY_RUN_OK');
+  assert.equal(fs.existsSync(file),false);
+  const {batch_id}= (await apply({edits:[edit]})).structuredContent;
+  for (const tool of ['rollback_patch','app_rollback_batch']) {
+    for (const extra of [{workspaceRoot:f.b},{workspace_root:f.b},{workspace_root:' '}]) {
+      assert.ok((await call(client,{batch_id,...extra},tool)).isError);
+      assert.ok(fs.existsSync(file));
+    }
+  }
+});
+
+test('dynamic rollback checks an explicit root; legacy create/delete flags are unambiguous',async t=>{
+  const f=fixture(t), client=await connect(t,f,'disabled','dynamic');
+  const apply=edit=>call(client,{workspace_root:f.a,edits:[{path:'new.js',...edit}]},'apply_patch_batch');
+  const file=path.join(f.a,'new.js');
+  const created=(await apply({create_file:true,content:'const a=1;'})).structuredContent;
+  assert.equal(created.status,'SUCCESS');
+  assert.ok((await apply({create_file:true,delete_file:true})).isError);
+  assert.ok(fs.existsSync(file));
+  const {status,batch_id}=(await apply({delete_file:true})).structuredContent;
+  assert.equal(status,'SUCCESS');
+  assert.ok((await call(client,{batch_id,workspace_root:f.b,force:true},'rollback_patch')).isError);
+  assert.equal(fs.existsSync(file),false);
+  assert.equal((await call(client,{batch_id,workspace_root:f.a},'rollback_patch')).structuredContent.status,'RESTORED');
+  assert.equal(fs.readFileSync(file,'utf8'),'const a=1;');
+  assert.equal((await call(client,{batch_id:created.batch_id},'rollback_patch')).structuredContent.status,'RESTORED');
+  assert.equal(fs.existsSync(file),false);
+});
 
 test('fixed headless editor: exactly three tools; strict resume, ordered chain and implicit binding',async t=>{
   const f=fixture(t), client=await connect(t,f);
@@ -58,6 +99,12 @@ test('fixed headless editor: exactly three tools; strict resume, ordered chain a
 
 test('fixed UI cannot select another project or follow a replaced physical root',async t=>{
   const f=fixture(t), client=await connect(t,f,'enabled');
+  const ui=await pane();
+  const open=await call(client,{},'open_packer_ui');
+  assert.equal(open.structuredContent.workspace_policy,'fixed');
+  ui.app.ontoolresult(open);
+  assert.equal(ui.state.fixedWorkspace,true);
+  assert.match(ui.root.innerHTML,/id="inp-root"[^>]*readonly/);
   for(const tool of ['open_packer_ui','app_list_history','app_scan_workspace','app_build_bundle']) {
     assert.ok((await call(client,{workspace_root:f.b,targets:['a.js']},tool)).isError);
   }
@@ -74,7 +121,7 @@ async function pane() {
   const u=vm.runInNewContext(src+'\n;({state,app,attachPointerContext,sendOneShotPrompt,resetForWorkspaceSwitch})',
     {App,document:{getElementById:id=>id==='app'?root:null}});
   await new Promise(r=>setImmediate(r));
-  return u;
+  return {...u,root};
 }
 test('dynamic editor refuses recorded physical roots redirected to another project',async t=>{
   const f=fixture(t), opts={workspace_root:f.a,plugin_data_dir:f.data};

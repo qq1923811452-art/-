@@ -8,6 +8,13 @@
 - 新会话、上下文压缩、历史挂载和当前包发送均先 `pack_context({mode:"resume",bundle_id,workspace_root})`。除可省略的工作区外不传其他字段。仅接受 `verified`；主包或链异常、旧包未验证时重打包，不猜历史格式。先读 `bundle.path`，再按 `deltas` 的返回顺序读取；已保留且核对过的前缀只读新增部分。恢复的是本地内容，不是聊天记录或服务端缓存。
 - `targets` 支持 `路径:符号`，可配显式 `slices`。锚点使用原行号，折叠段、骨架及修复 Delta 不可编辑。主包切片不能用 Delta 绕过，需扩大授权时重打包。编辑格式以实际文件为准。
 - 只在可信项目上按需启用 `ONESHOT_REPO_CACHE=1`，将图索引、符号、导入、边与排名放入私有数据目录。另可设 `ONESHOT_GIT_HINTS=1` 调用本地 Git 获取变化提示；仍按内容哈希复核。持久缓存不参与写入授权，损坏时重建，不能把项目标识符当作可公开资料。
+- 图缓存目录与项目不能互相包含。Android 拒绝公共存储；Linux 普通挂载点不因位于 `/mnt` 就被拒绝，仍需自行确认权限。成功写入后按最多 20 份、14 天清理图缓存。压缩钩子的原始日志可能含敏感内容，使用私有目录，按最多 100 份、7 天清理。
+
+## 写入契约
+
+- MCP 写入、回滚工具拒绝未知字段，包括 `edits[]`、`hunks[]` 内的拼写错误。试运行必须显式传 `dry_run: true`，不是 `dryRun`；**省略 `dry_run` 仍是实际写入请求**。优先用 `action: "modify" | "create" | "delete"`；旧的 `create_file`、`delete_file` 布尔值不得彼此冲突或与 `action` 矛盾。
+- 回滚建议同时传 `workspace_root` 和 `batch_id`。动态模式校验显式项目，省略项目时兼容按批次回滚；固定模式始终校验进程绑定，侧栏工作区只读。`force` 不绕过项目归属。
+- 原生 Hashline 在同一边界先输出插入行，再输出替换结果；同点插入保持请求顺序。Raw 的 `@@AFTER` 仍保留后继行，不接受交叠。切片支持单个 UTF-8 BOM，拒绝重复 BOM 和混合换行。
 
 ## 异常中断
 
@@ -20,6 +27,8 @@ node server/recover.mjs recover "$WORKSPACE" "$PRIVATE_DATA" "$BATCH_ID"
 ```
 
 扫描不是写入许可，活跃事务也可能出现在结果里。`inspect` 不修改项目，`recover` 重新加锁检查，只处理未完成事务，不支持强制覆盖。外部保存、权限变化、备份损坏或归属不明时先人工检查。正常已提交的批次使用 `rollback_patch`，不是中断恢复。
+
+有冲突时退出码为 2，输出总数及最多 50 条相对路径和原因分类，无法安全显示的路径为 `null`。其他拒绝退出码为 1。竞争者默认在 3 秒后可尝试回收零字节锁，非空残缺锁仍等待 60 秒；不会仅因锁旧而抢占有效活进程。
 
 ## 核心能力
 
@@ -56,12 +65,16 @@ node server/recover.mjs recover "$WORKSPACE" "$PRIVATE_DATA" "$BATCH_ID"
 
 独立包从包根运行 Raw 脚本；仓库补丁版从插件的 `raw/` 运行。`flow.mjs` 可以把语法或已批准测试的失败反馈接入只读 Delta；只有本地显式 `apply`、批准精确的回复字节、受限测试通过且再次校验成功，才会经此流程提交源码。`usage.mjs` 仅读取宿主提供的计量数据，不接管模型请求。
 
+核心编辑器和预检要求 Node.js 22+；这不保证能执行受限测试。先用 `npm run check:runner` 在插件根目录查看缺失的运行时标志。本机验收环境为 Node.js 26.15.0。缺少网络权限控制等能力时，受审执行返回 `TEST_UNAVAILABLE`，不会给子进程授予网络权限或退回无限制执行。`STAGED_ONLY`、测试跳过均不代表受审执行通过。Node 权限限制不是面向不可信代码的安全沙箱。
+
 ## 常用测试与构建命令
 
 ```powershell
-# 重新打包侧栏 MCP App 单文件 HTML
+# 只在修改侧栏源码后重新打包，并将生成的 HTML 一并纳入变更
 npm run build:ui
 
-# 运行单元测试与 MCP 协议测试；真实仓库验证需要另设 ONESHOT_REAL_REPO，否则跳过
+# 只读检查 UI 产物、运行 test:core 和 test:raw。不要在 CI 检查前自动重建。
+# 真实仓库测试需要 ONESHOT_REAL_REPO 指向 Mistbell Tavern 根目录，否则跳过。
+# 具备硬链接能力的验收机可设 ONESHOT_REQUIRE_HARDLINKS=1，禁止跳过 V05b。
 npm test
 ```

@@ -5,9 +5,10 @@ import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {readMainGrants, assertVisibleHunk, assertVisibleEdits} from '../server/lib/visible-grants.mjs';
 import {isMainModule, resolveInsideWorkspace, assertNotSymlinkTarget} from '../server/lib/paths.mjs';
-import {packContext} from '../server/lib/packer.mjs';
-import {applyPatchBatch} from '../server/lib/applier.mjs';
+import {resumeRawBundle} from '../server/lib/packer.mjs';
+import {preflightRawBatch} from '../server/lib/applier.mjs';
 import {resolveBlocks} from './blocks.mjs';
+import {readFile} from './bound-file.mjs';
 
 const MAX_REPLY = 2 * 1024 * 1024;
 const utf8 = bytes => new TextDecoder('utf-8', {fatal:true}).decode(bytes);
@@ -108,7 +109,7 @@ function parse(reply,id,files,pending) {
       if(op!=='DELETE'){
         while(i<lines.length && lines[i]!=='@@END'){
           let row=lines[i++];
-          if(row.startsWith('@@@@')) row=row.slice(2);
+          if(/^[ \t]*@@@@/.test(row)) row=row.replace(/^([ \t]*)@@/,'$1');
           else check(!row.trimStart().startsWith('@@'),'unexpected control line inside body');
           check(!/^\d+:[0-9a-fA-F]{2}\|/.test(row),'echoed Hashline prefix');
           rows.push(row);
@@ -152,10 +153,10 @@ export async function preflight({workspace,data,id,pin},bytes) {
   const snapshot=Buffer.from(bytes);
   requireOk(/^bnd_\d{14}_[0-9a-f]{6}$/.test(id) && /^[0-9a-f]{64}$/.test(pin),'Invalid local binding');
   const local={workspace_root:fs.realpathSync(workspace),plugin_data_dir:fs.realpathSync(data)};
-  const resume=await packContext({...local,mode:'resume',bundle_id:id});
+  const resume=await resumeRawBundle({...local,bundle_id:id});
   requireOk(resume.integrity_status==='verified' && resume.deltas.every(d => d.repair_ticket) &&
     resume.edit_format===format && resume.bundle.xml_sha256===pin,'Need the pinned, verified Hashline main without file deltas');
-  const xml=fs.readFileSync(resume.bundle_path);
+  const xml=readFile(resume.bundle_path,4*1024*1024);
   requireOk(createHash('sha256').update(xml).digest('hex')===pin,'XML changed during preflight');
   const files=readMainGrants(utf8(xml),local.workspace_root);
   for (const [path,file] of files) {
@@ -168,10 +169,9 @@ export async function preflight({workspace,data,id,pin},bytes) {
     if (!grant.sliced) continue;
     const abs=resolveInsideWorkspace(local.workspace_root,edit.path);
     assertNotSymlinkTarget(local.workspace_root,abs);
-    requireOk(fs.lstatSync(abs).isFile(),'Expected regular slice source');
-    assertVisibleEdits(grant,edit.hunks,fs.readFileSync(abs));
+    assertVisibleEdits(grant,edit.hunks,readFile(abs,2*1024*1024));
   }
-  const result=await applyPatchBatch({...local,...args});
+  const result=await preflightRawBatch({...local,...args},pin);
   requireOk(result.status==='DRY_RUN_OK' && !result.batch_id &&
     result.applied_files.length===args.edits.length &&
     args.edits.every(e=>result.applied_files.includes(e.path)),rejectionMessage(result,args.edits));
@@ -229,9 +229,7 @@ if(isMainModule(import.meta.url)){
   try{
     const [workspace,data,id,pin,input]=process.argv.slice(2);
     requireOk(process.argv.length===7,'Usage: node raw.mjs WORKSPACE PRIVATE_DATA BUNDLE_ID PINNED_XML_SHA256 REPLY');
-    const st=fs.lstatSync(input);
-    requireOk(st.isFile() && st.size<=MAX_REPLY,'Expected a regular reply up to 2 MiB');
-    const payload=await preflight({workspace,data,id,pin},fs.readFileSync(input));
+    const payload=await preflight({workspace,data,id,pin},readFile(input,MAX_REPLY));
     process.stdout.write(JSON.stringify(payload)+'\n');
   } catch(e) {
     console.error(e.message);

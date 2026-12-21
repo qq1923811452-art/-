@@ -40,9 +40,12 @@ const EXPLICIT_PASS_TEST_LINE = new RegExp(
 const HARD_FAIL_ON_PASS_LINE =
   /(?:\b(?:FAIL|FAILED|FAILURE|FATAL|PANIC)\b|BUILD FAILED|(?:ERROR|FAILED|FAIL):|ERR!|AssertionError|Traceback\s*\(|✗|✘|✖)/;
 
+// Only suppress complete progress records, never trailing compiler diagnostics.
+const BUILD_PROGRESS = /^\s*(?:> Task :\S+\s+(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE)|(?:Downloading|Compiling)\s+\S+)\s*$/;
+
 // Lines that signal real errors/failures and open multi-line context capture (e.g. assertion diffs)
 const ERROR_TRIGGER_LINE =
-  /(error|fail|failed|failure|exception|traceback|assertion|expected|received|actual|panic|panicked|fatal|cannot find|syntaxerror|typeerror|referenceerror|unresolved|compilation|not ok\b|✗|✘|×|✖|\bFAIL\b|ERR!|ERROR:|BUILD FAILED|^e:\s+file:\/\/|error\[E\d+\]|^\s*E\s{2,})/i;
+  /(\b(?:errors?|[A-Za-z]+Error|fail(?:ed|ures?|ing)?|expected|received|actual)\b|exception|traceback|assertion|panic|panicked|fatal|cannot find|unresolved|compilation|not ok\b|✗|✘|×|✖|ERR!|ERROR:|BUILD FAILED|^e:\s+file:\/\/|error\[E\d+\]|^\s*E\s{2,})/i;
 
 // Summary/diagnostic single lines kept on their own WITHOUT opening multi-line context capture.
 // Banner summaries (`=== ... passed/failed/error ... ===`) are matched in O(n) via isBannerSummaryLine (H07).
@@ -89,7 +92,7 @@ function clampLongLine(line, maxLineChars) {
 
 function isRealFailureLine(line) {
   if (!ERROR_TRIGGER_LINE.test(line)) return false;
-  if (EXPLICIT_PASS_TEST_LINE.test(line) && !HARD_FAIL_ON_PASS_LINE.test(line)) {
+  if ((EXPLICIT_PASS_TEST_LINE.test(line) || BUILD_PROGRESS.test(line)) && !HARD_FAIL_ON_PASS_LINE.test(line)) {
     return false;
   }
   return true;

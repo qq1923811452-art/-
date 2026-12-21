@@ -202,7 +202,7 @@ async function run() {
       const ts = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
       const id = crypto.randomBytes(2).toString('hex');
       rawLogPath = path.join(logsDir, `cmd_${ts}_${id}.log`);
-      logStream = fs.createWriteStream(rawLogPath);
+      logStream = fs.createWriteStream(rawLogPath,{flags:'wx',mode:0o600});
       logStream.on('error', () => {
         logStreamFailed = true;
         rawLogPath = '';
@@ -307,13 +307,13 @@ async function run() {
   }
 
   const truncatedMem = omittedMemBytes > 0;
-  let combined;
+  let combined, gapNotice;
   if (!truncatedMem) {
     combined = Buffer.concat([...headChunks, ...tailChunks]).toString('utf8');
   } else {
     const headText = trimIncompleteUtf8End(Buffer.concat(headChunks)).toString('utf8');
     const tailText = trimIncompleteUtf8Start(Buffer.concat(tailChunks)).toString('utf8');
-    const gapNotice = `[oneshot-patcher: raw output exceeded ${(maxMemBytes / 1024 / 1024).toFixed(1)}MB (${(totalBytes / 1024 / 1024).toFixed(1)}MB total); omitted ${omittedMemBytes} middle bytes from in-memory buffer${rawLogPath ? `, full raw log: ${rawLogPath}` : ''}]`;
+    gapNotice = `[oneshot-patcher: raw output exceeded ${(maxMemBytes / 1024 / 1024).toFixed(1)}MB (${(totalBytes / 1024 / 1024).toFixed(1)}MB total); omitted ${omittedMemBytes} middle bytes from in-memory buffer${rawLogPath ? `, full raw log: ${rawLogPath}` : ''}]`;
     combined = `${headText}\n${gapNotice}\n${tailText}`;
   }
 
@@ -327,7 +327,7 @@ async function run() {
         const ts = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
         const id = crypto.randomBytes(2).toString('hex');
         rawLogPath = path.join(logsDir, `cmd_${ts}_${id}.log`);
-        fs.writeFileSync(rawLogPath, combined, 'utf8');
+        fs.writeFileSync(rawLogPath, combined, {encoding:'utf8',flag:'wx',mode:0o600});
       } catch {
         rawLogPath = '';
       }
@@ -336,9 +336,7 @@ async function run() {
     if (rawLogPath && !outText.includes(rawLogPath)) {
       outText = outText.replace(/\]\n/, `, full raw log: ${rawLogPath}]\n`);
     }
-    if (truncatedMem) {
-      outText += `\n[oneshot-patcher: raw output exceeded ${(maxMemBytes / 1024 / 1024).toFixed(1)}MB (${(totalBytes / 1024 / 1024).toFixed(1)}MB); omitted ${omittedMemBytes} middle bytes${rawLogPath ? `; see full raw log: ${rawLogPath}` : ''}]`;
-    }
+    if (truncatedMem && !outText.includes(gapNotice)) outText += `\n${gapNotice}`;
     await writeStreamAll(process.stdout, outText.endsWith('\n') ? outText : `${outText}\n`);
     if (logsDir) {
       pruneOldEntries(logsDir, { maxCount: 100, maxAgeMs: 7 * 86400_000 });

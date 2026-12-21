@@ -6,6 +6,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {verifyReplica} from './verify.mjs';
+import {runnerSkipReason} from './replica-runner.mjs';
 import {packContext} from '../server/lib/packer.mjs';
 import {lineHash2} from '../server/lib/hashline.mjs';
 import {sha256Buffer as sha} from '../server/lib/paths.mjs';
@@ -17,9 +18,8 @@ const success = `import test from 'node:test';
 import assert from 'node:assert/strict';
 import {n} from './lib/n.mjs';
 test('value', () => assert.equal(n,2));`;
-const supportsRunner = ['--permission','--allow-net','--disable-sigusr1','--no-addons']
-  .every(f => process.allowedNodeEnvironmentFlags.has(f));
-const live = supportsRunner ? test : test.skip;
+const supportsRunner = !runnerSkipReason;
+const live = (name,fn)=>test(name,{skip:runnerSkipReason},fn);
 const before = filepath => sha(fs.readFileSync(filepath));
 
 function snapshot(root) {
@@ -145,7 +145,9 @@ test('V05b hard links are rejected on filesystems supporting them', async t => {
   const original = add('regular.txt','ok');
   try { fs.linkSync(path.join(workspace,'regular.txt'),path.join(workspace,'hard.txt')); }
   catch (err) {
-    if (['EACCES','EPERM','ENOTSUP'].includes(err.code)) return t.skip(`link: ${err.code}`);
+    if (process.env.ONESHOT_REQUIRE_HARDLINKS !== '1' && ['EACCES','EPERM','ENOTSUP'].includes(err.code)) {
+      return t.skip(`link: ${err.code}`);
+    }
     throw err;
   }
   plan.support = [{...original,path:'hard.txt'}];

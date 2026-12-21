@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import {spawnSync} from 'node:child_process';
 import {bind} from './bind.mjs';
 import {planWithTests} from './verify.mjs';
 import {runFlow} from './flow.mjs';
+import {runnerSkipReason} from './replica-runner.mjs';
 import {mergeRepair} from './repair.mjs';
 import {editorConfig} from './host-config.mjs';
 import {packContext} from '../server/lib/packer.mjs';
@@ -30,6 +32,24 @@ async function setup(t){
   const resume=()=>packContext({...opts,mode:'resume',bundle_id:source.id});
   return {file,base,plan,reply,resume,opts,source,workspace};
 }
+
+test('local plan CLI validates public hints and timeout before pinning',async t=>{
+  const {source}=await setup(t);
+  const run=(...args)=>spawnSync(process.execPath,[path.join(import.meta.dirname,'flow.mjs'),'plan',
+    path.join(source.data,'plan.json'),'x.test.mjs',...args],{encoding:'utf8'});
+  const r=run('--hint','expected result is two','--timeout','3500');
+  assert.equal(r.status,0,r.stderr);
+  const {file}=JSON.parse(r.stdout);
+  const bytes=fs.readFileSync(file);
+  assert.equal(path.basename(file),`tests-${sha(bytes)}.json`);
+  const out=JSON.parse(bytes);
+  assert.equal(out.timeoutMs,3500);
+  assert.equal(out.tests[0].public_hint,'expected result is two');
+  for (const args of [['--timeout','99'],['--hint','a\nb'],['--hint','a','--hint','b'],['--other']]) {
+    assert.equal(run(...args).status,1);
+  }
+  assert.deepEqual(fs.readFileSync(file),bytes);
+});
 
 test('editor previews are fixed, headless by default, distinct from strict and never mutate profiles',async t=>{
   const {workspace,source}=await setup(t);
@@ -64,7 +84,7 @@ test('syntax repair delta is read-only, idempotent, integrity tracked; a file de
   fs.appendFileSync(chain.deltas[0].path,'tamper');await assert.rejects(f.resume());
 });
 test('test failure -> native delta -> revised approval -> pass -> explicit local apply and rollback',{
-  skip:!process.allowedNodeEnvironmentFlags.has('--allow-net')},async t=>{
+  skip:runnerSkipReason},async t=>{
   const f=await setup(t);
   const run=n=>runFlow(f.plan,f.reply(n),{apply:true,reviewed:sha(f.reply(n))});
   const bad=await run(3);assert.equal(bad.action,'REPAIR_TEST');assert.ok(bad.delta_id);

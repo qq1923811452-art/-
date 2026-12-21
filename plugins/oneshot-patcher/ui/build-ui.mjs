@@ -154,6 +154,13 @@ const html = `<!doctype html>
 </body>
 </html>`;
 
-fs.mkdirSync(outDir, { recursive: true });
-fs.writeFileSync(outHtmlPath, html, 'utf8');
-console.log(`Built self-contained MCP App HTML: ${outHtmlPath} (${(Buffer.byteLength(html) / 1024).toFixed(1)} KB)`);
+if (process.argv.includes('--check')) {
+  if (!fs.existsSync(outHtmlPath) || fs.readFileSync(outHtmlPath,'utf8').replaceAll('\r\n','\n') !== html) {
+    throw new Error('Stale or missing Packer UI. Run npm run build:ui and include the generated HTML.');
+  }
+  console.log('Packer UI matches sources.');
+} else {
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(outHtmlPath, html, 'utf8');
+  console.log(`Built self-contained MCP App HTML: ${outHtmlPath} (${(Buffer.byteLength(html) / 1024).toFixed(1)} KB)`);
+}

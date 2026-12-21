@@ -5,9 +5,10 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import test from 'node:test';
 import {packContext} from '../server/lib/packer.mjs';
-import {applyPatchBatch,rollbackPatch} from '../server/lib/applier.mjs';
+import {applyPatchBatch,preflightRawBatch,rollbackPatch} from '../server/lib/applier.mjs';
 import {lineHash2} from '../server/lib/hashline.mjs';
 import {preflight} from './raw.mjs';
+import {readFile as readBoundFile} from './bound-file.mjs';
 
 const source=['export const n = 1;', '// text ]]> here', '// last'];
 const [a,b,c]=source.map((s,i)=>`${i+1}:${lineHash2(s)}`);
@@ -67,6 +68,60 @@ test('U02 preserve literal control line and a single empty replacement line',asy
   const r=await f.run(f.wrap(`@@REPLACE ${a}\nconst s = \`\n@@@@END\n\`;\n@@END\n@@REPLACE ${b}\n\n@@END`));
   assert.deepEqual(r.edits[0].hunks.map(h=>h.replacement),['const s = `\n@@END\n`;\n','\n']);
   f.clean();
+});
+test('U02b literal indented @@ lines require escaping and retain whitespace',async t=>{
+  const f=await fixture(t);
+  const body='const s = `\n  \t@@@@END\n  @@@@@@x\n`;';
+  const r=await f.run(f.wrap(`@@REPLACE ${a}\n${body}\n@@END`));
+  assert.equal(r.edits[0].hunks[0].replacement,'const s = `\n  \t@@END\n  @@@@x\n`;\n');
+  await assert.rejects(f.run(f.wrap(`@@REPLACE ${a}\n${body.replace('@@@@END','@@END')}\n@@END`)),/control/);
+  f.clean();
+});
+test('U02c preflight refuses oversized sliced input before source decoding',async t=>{
+  const f=await fixture(t,{slices:{'a.js':[[1,2]]}});
+  fs.appendFileSync(f.file,Buffer.alloc(2*1024*1024));
+  await assert.rejects(f.run(),/Verification rejected/);
+  assert.ok(!fs.existsSync(path.join(f.local.data,'snapshots')));
+});
+test('U02d bounded reads reject post-read replacement and unsafe inode rounding',async t=>{
+  const f=await fixture(t);
+  const stat=fs.fstatSync;
+  const fake=t.mock.method(fs,'fstatSync',(fd,opts)=>{
+    const st=stat(fd,opts);
+    assert.equal(typeof st.ino,'bigint');
+    st.ino+=1n;
+    return st;
+  });
+  assert.throws(()=>readBoundFile(f.xml,4*1024*1024),/Verification rejected/);
+  fake.mock.restore();
+  const read=fs.readSync;
+  let changed=false;
+  t.mock.method(fs,'readSync',function(...args){
+    const n=read(...args);
+    if (!changed) {
+      changed=true;
+      fs.renameSync(f.xml,f.xml+'.old');
+      fs.copyFileSync(f.xml+'.old',f.xml);
+    }
+    return n;
+  });
+  assert.throws(()=>readBoundFile(f.xml,4*1024*1024),/Verification rejected/);
+});
+test('U02e oversized bundle is refused by the locked resume read before XML parsing',async t=>{
+  const f=await fixture(t);
+  fs.truncateSync(f.xml,4*1024*1024+1);
+  await assert.rejects(f.run(),/Verification rejected/);
+  f.clean();
+});
+test('U02f locked Raw dry run checks pin and bounds full targets independently of the adapter',async t=>{
+  const f=await fixture(t);
+  const args={...f.opts,...await f.run(),dry_run:false};
+  await assert.rejects(preflightRawBatch(args,'0'.repeat(64)),/Pinned Raw bundle/);
+  assert.equal((await preflightRawBatch(args,f.local.pin)).status,'DRY_RUN_OK');
+  f.clean();
+  fs.truncateSync(f.file,2*1024*1024+1);
+  await assert.rejects(f.run(),/Verification rejected/);
+  assert.ok(!fs.existsSync(path.join(f.local.data,'snapshots')));
 });
 test('U03 reject truncated, fenced, extraneous, malformed and empty blocks',async t=>{
   const f=await fixture(t);
@@ -144,7 +199,7 @@ test('U10 bad UTF-8, oversize, bare CR, NUL',async t=>{
 });
 test('U11 CLI emits a single dry-run JSON only on success',async t=>{
   const f=await fixture(t),{workspace,data,id,pin}=f.local, response=path.join(data,'reply.txt');
-  const invoke=()=>spawnSync(process.execPath,['raw.mjs',workspace,data,id,pin,response],{encoding:'utf8'});
+  const invoke=()=>spawnSync(process.execPath,[path.join(import.meta.dirname,'raw.mjs'),workspace,data,id,pin,response],{encoding:'utf8'});
   fs.writeFileSync(response,f.raw);
   const ok=invoke();
   assert.equal(ok.status,0,ok.stderr);

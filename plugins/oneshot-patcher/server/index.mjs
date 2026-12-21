@@ -19,6 +19,19 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 export const PACKER_APP_URI = 'ui://oneshot-patcher/packer.html';
 
+const writeRoot = z.string().regex(/\S/).optional();
+const hunkFields = {
+  diff: z.string().optional(),
+  start_anchor: z.string().optional(),
+  end_anchor: z.string().optional(),
+  after_anchor: z.string().optional(),
+  insert_at_top: z.boolean().optional(),
+  search: z.string().optional(),
+  replace: z.string().optional(),
+  replacement: z.string().optional(),
+  start_line: z.number().int().optional(),
+};
+
 function readPackerHtml() {
   const overridePath = process.env.ONESHOT_APP_HTML;
   const htmlPath = overridePath && fs.existsSync(overridePath)
@@ -105,10 +118,10 @@ export function createOneShotServer() {
       title: 'Apply Patch Batch (0-Token Atomic Engine)',
       description:
         'Deterministically applies multi-file Selective Hashline or 4-tier fuzzy SEARCH/REPLACE patches with SHA-256 optimistic locking, shadow snapshot, in-memory Tree-sitter syntax pre-check, and atomic write.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         bundle_id: z.string().optional(),
         delta_id: z.string().trim().min(1).optional(),
-        workspace_root: z.string().optional(),
+        workspace_root: writeRoot,
         format: z.enum(['selective_hashline', 'search_replace']).optional(),
         dry_run: z.boolean().optional(),
         atomic_all: z.boolean().optional(),
@@ -116,25 +129,22 @@ export function createOneShotServer() {
         strict_syntax_check: z.boolean().optional(),
         allow_partial_on_syntax_error: z.boolean().optional(),
         edits: z.array(
-          z.object({
+          z.strictObject({
             path: z.string(),
             expected_sha256: z.string().optional(),
             delta_id: z.string().trim().min(1).optional(),
             format: z.enum(['selective_hashline', 'search_replace']).optional(),
             action: z.enum(['modify', 'create', 'delete']).optional(),
+            create_file: z.boolean().optional(),
+            delete_file: z.boolean().optional(),
             content: z.string().optional(),
             overwrite: z.boolean().optional(),
-            diff: z.string().optional(),
-            hunks: z.array(z.record(z.string(), z.unknown())).optional(),
-            start_anchor: z.string().optional(),
-            end_anchor: z.string().optional(),
-            after_anchor: z.string().optional(),
-            insert_at_top: z.boolean().optional(),
-            search: z.string().optional(),
-            replace: z.string().optional(),
-            replacement: z.string().optional(),
-            start_line: z.number().int().optional(),
-          }),
+            hunks: z.array(z.strictObject(hunkFields)).optional(),
+            ...hunkFields,
+          }).refine(e => !(e.create_file && e.delete_file) &&
+            (!e.action || e.create_file === undefined || e.create_file === (e.action === 'create')) &&
+            (!e.action || e.delete_file === undefined || e.delete_file === (e.action === 'delete')),
+            'Conflicting file actions'),
         ),
       }),
     },
@@ -154,15 +164,16 @@ export function createOneShotServer() {
       title: 'Rollback Patch Snapshot',
       description:
         'Atomically restores all files modified, created, or deleted by a batch_id from its shadow snapshot. Verifies post-patch SHA-256 unless force: true, and always verifies backup integrity.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         batch_id: z.string(),
+        workspace_root: writeRoot,
         force: z.boolean().optional(),
       }),
     },
     async (args) => {
       try {
         const result = await rollbackPatch(process.env.ONESHOT_WORKSPACE_POLICY === 'fixed'
-          ? {...args, workspace_root: resolveWorkspaceRoot()} : args);
+          ? {...args, workspace_root: resolveWorkspaceRoot(args.workspace_root)} : args);
         return jsonToolResult(result);
       } catch (err) {
         return errorToolResult(err);
@@ -215,6 +226,7 @@ export function createOneShotServer() {
         });
         const payload = {
           workspace_root: workspaceRoot,
+          workspace_policy: process.env.ONESHOT_WORKSPACE_POLICY || 'dynamic',
           requested_workspace_root: requestedWorkspaceRoot,
           requested_query: requestedQuery,
           plugin_data_dir: dataDir,
@@ -272,7 +284,7 @@ export function createOneShotServer() {
           max_discover: args?.max_discover || 200,
           skip_repo_map: true,
         });
-        return jsonToolResult(discovery);
+        return jsonToolResult({...discovery, workspace_policy: process.env.ONESHOT_WORKSPACE_POLICY || 'dynamic'});
       } catch (err) {
         return errorToolResult(err);
       }
@@ -348,9 +360,9 @@ export function createOneShotServer() {
     {
       title: 'Rollback Snapshot (App Only)',
       description: 'Rolls back a snapshot batch directly from the OneShot Packer UI, enforcing workspace ownership.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         batch_id: z.string(),
-        workspace_root: z.string().optional(),
+        workspace_root: writeRoot,
         force: z.boolean().optional(),
       }),
       _meta: { ui: { visibility: ['app'] } },

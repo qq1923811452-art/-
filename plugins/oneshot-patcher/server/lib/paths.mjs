@@ -168,6 +168,16 @@ export function sameWorkspaceRoot(a, b) {
     : ra === rb;
 }
 
+// Call on canonical paths. Also block common Android aliases in Linux guests.
+export function isPrivateStoragePath(dir) {
+  if (process.platform === 'android') return !/^\/(?:storage|sdcard|mnt)(?:\/|$)/.test(dir);
+  return !/^\/(?:sdcard|storage|mnt\/(?:sdcard|runtime|user|media_rw|pass_through|installer|androidwritable))(?:\/|$)/.test(dir);
+}
+
+export function disjointRoots(a, b) {
+  return !isInsideRoot(a, b) && !isInsideRoot(b, a);
+}
+
 function isInsideRoot(root, target) {
   const cmpRoot = process.platform === 'win32' ? root.toLowerCase() : root;
   const cmpCand = process.platform === 'win32' ? target.toLowerCase() : target;
@@ -406,6 +416,25 @@ function safeCleanupCreatedExclusiveFile(targetPath, { createdStat, expectedBuf,
   }
 }
 
+const LINK_UNAVAILABLE = new Set(['EPERM','EACCES','EXDEV','ENOTSUP','ENOSYS','EROFS']);
+
+// An Android directory may forbid links even when other directories on that device allow
+// them. Probe with no payload, never the destination, before staging a large local artifact.
+function canLinkHere(tmpPath) {
+  const probe = `${tmpPath}.probe`;
+  writeTempFileClosed(tmpPath, Buffer.alloc(0), 0o600);
+  try {
+    fs.linkSync(tmpPath,probe);
+  } catch (err) {
+    if (LINK_UNAVAILABLE.has(err.code)) return false;
+    throw err;
+  } finally {
+    fs.unlinkSync(tmpPath);
+  }
+  fs.unlinkSync(probe);
+  return true;
+}
+
 export function atomicWriteBuffer(
   targetPath,
   data,
@@ -427,29 +456,23 @@ export function atomicWriteBuffer(
 
     // Strategy 1 (preferred): stage complete file in same-dir temp file, fchmod + close cleanly,
     // verify beforePublish right before linkSync, then publish atomically without overwriting.
-    writeTempFileClosed(tmpPath, buf, mode);
-
-    let linkUnsupported = false;
-    try {
-      if (typeof beforePublish === 'function') {
-        beforePublish();
-      }
-      fs.linkSync(tmpPath, targetPath);
-      try { fs.unlinkSync(tmpPath); } catch {}
-      return;
-    } catch (linkErr) {
-      try { fs.unlinkSync(tmpPath); } catch {}
-      if (
-        linkErr &&
-        ['EPERM', 'EACCES', 'EXDEV', 'ENOTSUP', 'ENOSYS', 'EROFS'].includes(linkErr.code)
-      ) {
-        linkUnsupported = true;
-      } else {
-        throw linkErr;
+    const probe = process.platform === 'android' && !beforePublish && buf.length >= 64 * 1024;
+    if (!probe || canLinkHere(tmpPath)) {
+      writeTempFileClosed(tmpPath, buf, mode);
+      try {
+        if (typeof beforePublish === 'function') beforePublish();
+        try {
+          fs.linkSync(tmpPath, targetPath);
+          return;
+        } catch (err) {
+          if (!LINK_UNAVAILABLE.has(err.code)) throw err;
+        }
+      } finally {
+        try { fs.unlinkSync(tmpPath); } catch {}
       }
     }
 
-    if (linkUnsupported) {
+    {
       // Strategy 2 (fallback when hard links are blocked, e.g. Android SELinux/FUSE):
       // O_CREAT | O_EXCL ('wx'), verifying beforePublish right before open, recording (dev, ino),
       // setting exact mode via fchmodSync BEFORE closing fd (D10), and verifying identity on cleanup (C12).

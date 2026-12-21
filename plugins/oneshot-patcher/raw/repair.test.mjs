@@ -11,8 +11,8 @@ import {lineHash2} from '../server/lib/hashline.mjs';
 import {packContext} from '../server/lib/packer.mjs';
 import {sha256Buffer as sha} from '../server/lib/paths.mjs';
 
-const live = ['--permission','--allow-net','--disable-sigusr1','--no-addons']
-  .every(f => process.allowedNodeEnvironmentFlags.has(f)) ? test : test.skip;
+import {runnerSkipReason} from './replica-runner.mjs';
+const live = (name,fn)=>test(name,{skip:runnerSkipReason},fn);
 const src = ['export const side = 1;', '// early', '// HIDDEN_3', '// ]]> visible',
   'export const n = 1;', '// end', '// HIDDEN_7', '// final'];
 const anchor = n => `${n}:${lineHash2(src[n-1])}`;
@@ -267,7 +267,7 @@ live('D15 two slots may be fixed together, preserving an insertion and escaped l
   const f = await setup(t);
   const reply = f.input(insert+'\n'+replace('export const n = 4;'));
   const {ticket_id:id} = await prepareRepair(f.plan,reply,sha(reply));
-  const extra = 'const text = `\n@@@@DONE\n`;\n';
+  const extra = 'const text = `\n@@@@DONE\n  \t@@@@END\n`;\n';
   const correction = Buffer.from(`@@REPAIR ${id}\n@@FIX 0:1\n${correct}\n@@END\n@@FIX 0:0\n${extra}@@END\n@@DONE\n`);
   const result = await mergeRepair(f.plan,reply,id,correction);
   assert.equal(result.action,'REVIEW');

@@ -93,13 +93,14 @@ function isPidAlive(pid) {
 function readLockInfo(lockPath) {
   let st;
   try {
-    st = fs.statSync(lockPath);
+    st = fs.lstatSync(lockPath);
   } catch (err) {
     if (err?.code === 'ENOENT') return { exists: false };
     return { exists: true, unparseable: true, ageMs: 0 };
   }
 
   const ageMs = Math.max(0, Date.now() - st.mtimeMs);
+  if (!st.isFile()) return {exists:true,unparseable:true,ageMs:0};
   let raw = '';
   try {
     raw = fs.readFileSync(lockPath, 'utf8').trim();
@@ -107,7 +108,7 @@ function readLockInfo(lockPath) {
     return { exists: true, unparseable: true, ageMs };
   }
   if (!raw) {
-    return { exists: true, unparseable: true, ageMs };
+    return { exists: true, unparseable: true, empty:st.size === 0, ageMs };
   }
 
   try {
@@ -121,12 +122,11 @@ function readLockInfo(lockPath) {
   }
 }
 
-function isLockReclaimable(state, staleMs) {
+function isLockReclaimable(state, staleMs, emptyGrace = staleMs) {
   if (!state.exists) return false;
   if (state.unparseable) {
-    // Conservative grace period for empty or half-written lockfiles:
-    // never reap fresh empty/partial locks while creator is still writing its payload.
-    return state.ageMs >= staleMs;
+    // A zero-byte open interrupted before publication is distinct from a corrupt record.
+    return state.ageMs >= (state.empty ? Math.min(staleMs,emptyGrace) : staleMs);
   }
   // A live process holding a valid lock MUST NEVER be evicted merely due to age.
   if (state.info.pid === process.pid) return false;
@@ -135,7 +135,7 @@ function isLockReclaimable(state, staleMs) {
 
 function tryCleanupStaleLockfile(lockPath, staleMs) {
   const first = readLockInfo(lockPath);
-  if (!isLockReclaimable(first, staleMs)) return false;
+  if (!isLockReclaimable(first, staleMs, 3000)) return false;
 
   const reapPath = `${lockPath}.reap`;
   const reapToken = `reap-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
@@ -167,8 +167,9 @@ function tryCleanupStaleLockfile(lockPath, staleMs) {
 
   try {
     // Re-read inside .reap mutex so concurrent contenders never unlink a fresh live winner's lock
+    if (readLockInfo(reapPath).info?.token !== reapToken) return false;
     const second = readLockInfo(lockPath);
-    if (!isLockReclaimable(second, staleMs)) return false;
+    if (!isLockReclaimable(second, staleMs, 3000)) return false;
     if (!first.unparseable && !second.unparseable && second.info.token !== first.info.token) {
       return false;
     }
@@ -181,7 +182,7 @@ function tryCleanupStaleLockfile(lockPath, staleMs) {
   } finally {
     try {
       const cur = readLockInfo(reapPath);
-      if (!cur.exists || (!cur.unparseable && cur.info.token === reapToken)) {
+      if (cur.info?.token === reapToken) {
         fs.unlinkSync(reapPath);
       }
     } catch {}
@@ -211,6 +212,18 @@ async function acquireFileLock(lockDir, key, { deadline, timeoutMs = 15000, stal
       fd = null;
       fs.closeSync(fdToClose);
 
+      // A suspended creator can finish writing to an already unlinked descriptor.
+      // Let any in-flight stale check finish, then prove we still own the public name.
+      while (fs.existsSync(`${lockPath}.reap`)) {
+        const reap = readLockInfo(`${lockPath}.reap`);
+        if (!reap.exists || isLockReclaimable(reap, Math.min(staleMs,5000))) break;
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock (${key})`);
+        await new Promise(resolve => setTimeout(resolve,15));
+      }
+      if (readLockInfo(lockPath).info?.token !== token) {
+        throw new Error('Lock ownership changed during publication');
+      }
+
       let released = false;
       return () => {
         if (released) return;
@@ -227,7 +240,9 @@ async function acquireFileLock(lockDir, key, { deadline, timeoutMs = 15000, stal
         try { fs.closeSync(fd); } catch {}
       }
       if (createdByUs) {
-        try { fs.unlinkSync(lockPath); } catch {}
+        try {
+          if (readLockInfo(lockPath).info?.token === token) fs.unlinkSync(lockPath);
+        } catch {}
       }
       if (err?.code !== 'EEXIST') {
         throw err;

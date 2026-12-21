@@ -57,18 +57,17 @@ export function resolveRipgrepBinary() {
 
 function buildGlobArgs(include = [], exclude = []) {
   const args = [];
+  // Last matching glob wins. Project includes must not override exclusions.
+  for (const pat of include || []) {
+    if (typeof pat === 'string' && pat.trim()) args.push('--glob', pat.trim());
+  }
   for (const dir of DEFAULT_EXCLUDE_DIRS) {
-    args.push('--glob', `!${dir}/**`);
+    args.push('--glob', `!**/${dir}/**`);
   }
   for (const sg of SECRET_NEGATIVE_GLOBS) {
     args.push('--glob', sg);
   }
   args.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map');
-  for (const pat of include || []) {
-    if (typeof pat === 'string' && pat.trim()) {
-      args.push('--glob', pat.trim());
-    }
-  }
   for (const pat of exclude || []) {
     if (typeof pat === 'string' && pat.trim()) {
       const trimmed = pat.trim();

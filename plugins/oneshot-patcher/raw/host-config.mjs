@@ -3,7 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {isMainModule} from '../server/lib/paths.mjs';
+import {disjointRoots,isMainModule} from '../server/lib/paths.mjs';
 import {loadBinding,privatePath} from './strict.mjs';
 
 const entry = fileURLToPath(new URL('./strict.mjs',import.meta.url));
@@ -19,12 +19,12 @@ export function editorConfig(host,workspace,data,...flags) {
   if (![workspace,data].every(p=>path.isAbsolute(p) && fs.statSync(p).isDirectory())) throw new Error('Expected directories');
   workspace = fs.realpathSync(workspace);
   data = fs.realpathSync(data);
-  const outside = rel => path.isAbsolute(rel) || rel === '..' || rel.startsWith('..'+path.sep);
-  if (!privatePath(data) || !outside(path.relative(workspace,data)) || !outside(path.relative(data,workspace))) {
+  const tmp = fs.realpathSync(os.tmpdir());
+  if (!privatePath(data) || !privatePath(tmp) || !fs.statSync(tmp).isDirectory() || !disjointRoots(workspace,data)) {
     throw new Error('Use a separate private data directory');
   }
   return preview(host,'oneshot_editor',fileURLToPath(new URL('../server/index.mjs',import.meta.url)),
-    [],os.tmpdir(),{PLUGIN_DATA_DIR:data,ONESHOT_WORKSPACE_ROOT:workspace,
+    [],tmp,{PLUGIN_DATA_DIR:data,ONESHOT_WORKSPACE_ROOT:workspace,
       ONESHOT_WORKSPACE_POLICY:'fixed',ONESHOT_UI_MODE:flags.length ? 'enabled' : 'disabled'});
 }
 

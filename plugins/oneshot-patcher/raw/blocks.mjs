@@ -7,6 +7,9 @@ const owners = {
   javascript: ['function_declaration', 'generator_function_declaration', 'method_definition', 'arrow_function'],
   kotlin: ['function_declaration'],
   java: ['method_declaration', 'constructor_declaration'],
+  c_sharp: ['method_declaration', 'constructor_declaration'],
+  c: ['function_definition'],
+  cpp: ['function_definition'],
   python: ['function_definition'],
 };
 owners.typescript = owners.tsx = owners.javascript;
@@ -19,10 +22,11 @@ function declaration(node) {
         statement?.type !== 'lexical_declaration' || statement.namedChildCount !== 1) return null;
     node = statement;
   } else if (!node.namedChildren.some(n =>
-    ['statement_block','block','function_body','constructor_body'].includes(n.type))) {
+    ['statement_block','block','function_body','constructor_body','compound_statement'].includes(n.type))) {
     return null;
   }
   if (['export_statement','decorated_definition'].includes(node.parent?.type)) return node.parent;
+  if (node.parent?.type === 'template_declaration') return null;
   return node;
 }
 

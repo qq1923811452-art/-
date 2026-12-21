@@ -9,6 +9,7 @@ const app = new App({ name: 'OneShot Packer', version: '1.1.0' }, {});
 const state = {
   tab: 'packer',
   workspaceRoot: '',
+  fixedWorkspace: false,
   activeWorkspaceRoot: '',
   activeWorkspaceKey: '',
   workspaceGen: 0,
@@ -57,7 +58,8 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function nonBlankRoot(ws) {
@@ -264,6 +266,7 @@ async function scanWorkspace() {
         state.appliedHistorySeq = 0;
       }
       state.workspaceRoot = resolvedRoot;
+      if (data.workspace_policy === 'fixed') state.fixedWorkspace = true;
       state.activeWorkspaceRoot = resolvedRoot;
       state.activeWorkspaceKey = resolvedKey;
       state.candidates = data.candidates || [];
@@ -543,7 +546,7 @@ function render() {
       ${state.tab === 'packer' ? `
       <section class="controls">
         <div class="row">
-          <input id="inp-root" type="text" placeholder="Workspace root path..." value="${esc(state.workspaceRoot)}" />
+          <input id="inp-root" type="text" placeholder="Workspace root path..." value="${esc(state.workspaceRoot)}" ${state.fixedWorkspace ? 'readonly title="Fixed workspace"' : ''} />
           <button id="btn-scan" class="btn secondary" ${state.busy ? 'disabled' : ''}>Scan</button>
         </div>
         <div class="row">
@@ -682,7 +685,7 @@ function render() {
   });
 
   const inpRoot = document.getElementById('inp-root');
-  if (inpRoot) {
+  if (inpRoot && !state.fixedWorkspace) {
     inpRoot.onchange = () => {
       const next = inpRoot.value.trim().length > 0 ? inpRoot.value : '';
       state.workspaceRoot = next;
@@ -801,6 +804,7 @@ function hydrateFromResult(data) {
     (hostHistorySeq === state.historySeq && hostHistorySeq >= state.appliedHistorySeq);
 
   if (incomingRootRaw) {
+    if (data.workspace_policy === 'fixed') state.fixedWorkspace = true;
     state.workspaceRoot = incomingRootRaw;
     state.activeWorkspaceRoot = incomingRootRaw;
     state.activeWorkspaceKey = incomingRootKey;

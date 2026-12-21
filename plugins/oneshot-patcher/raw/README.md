@@ -1,4 +1,4 @@
-# OneShot Raw 31-34
+# OneShot Raw adapter
 
 Local preflight adapter for replies to a pinned native Hashline main bundle.
 The original raw CLI, replica preflight and full editor MCP remain available.
@@ -16,7 +16,7 @@ Unpack into a private working directory. From the adapter root, with Node
 
 ```sh
 npm ci --prefix .. --ignore-scripts --no-audit --no-fund
-node --test --test-reporter=spec --test-concurrency=1 raw.test.mjs slices.test.mjs receipt.test.mjs replica.test.mjs verify.test.mjs repair.test.mjs blocks.test.mjs strict.test.mjs flow.test.mjs usage.test.mjs
+npm --prefix .. run test:raw
 node raw.mjs "$WORKSPACE" "$PRIVATE_DATA" "$BUNDLE_ID" "$PINNED_XML_SHA256" "$REPLY"
 ```
 
@@ -25,6 +25,14 @@ either from the reply or recompute the trusted pin from a returned file.
 Keep the original workspace and the private bundle data. An exported XML
 alone is not an active workspace binding. The reviewed-test profile also
 needs Node permission features; Node 22+ by itself is not sufficient.
+Use `npm --prefix .. run check:runner` with the same runtime as the
+workflow. It lists missing flags and exits nonzero if any are absent.
+`--permission`, `--disable-sigusr1`, `--no-addons` and recognition of
+`--allow-net` are required. The last one is **not** passed to workers.
+Missing capabilities give `TEST_UNAVAILABLE` and skip the live profile
+tests with a reason, never an unrestricted run. The probe checks flags,
+not OS isolation or successful execution. Run `npm test` in the plugin
+root to check the committed UI and run both editor and Raw suites.
 
 ## Fixed editor or staging-only verifier
 
@@ -80,6 +88,9 @@ segments before sharing. Omit `:symbol` to authorize the whole file. Do not mix
 full and symbol targets for the same file. Setup rejects warnings, missing
 files, redactions and downgraded targets. It does not run tests or write
 project files. Existing trusted replica plans also work.
+Optionally insert `--token-budget 45000` before the first target to set
+both the pack target and the soft warning threshold. The server hard cap
+still applies. `PACK_WARNINGS` is a refusal, not permission to drop a file.
 
 Choose **one** preview. `stdio` emits a launch object, `dsh` a Cordis
 patch array (JSON flow syntax is YAML), `codnexture` a TOML section, and
@@ -122,8 +133,11 @@ original raw bytes remain the basis for test approval; a repaired proposal
 uses the explicit range and needs new review.
 
 Supported: JS/TS/TSX function declarations, methods and single-binding
-lexical arrows; Kotlin functions, Java methods/constructors and Python
-functions. Include any export or decorator owned by the AST declaration.
+lexical arrows; Kotlin and Python functions; Java and C# methods/constructors
+with block bodies; C and C++ function definitions with compound statements.
+Use an explicit range for template declarations and expression-bodied
+C# members. Header grammar selection for `.h` uses C++ source hints.
+Include any export or decorator owned by the AST declaration.
 The original must parse cleanly. An unknown language, ambiguous same-line
 declarations, partial lines, trailing comments and hidden or split spans
 are refused. No brace counting, symbol guessing or text fallback. Use
@@ -137,7 +151,7 @@ project-relative test and support paths. Inspect the resulting test plan,
 the full inputs and exact reply. Never let an agent supply an approval.
 
 ```sh
-node flow.mjs plan "$TRUSTED_PLAN" test/value.test.mjs --support lib/helper.mjs
+node flow.mjs plan "$TRUSTED_PLAN" test/value.test.mjs --hint "Keep negative inputs unchanged" --timeout 10000 --support lib/helper.mjs
 # TEST_PLAN is the absolute local file just printed. Omit --support if unused.
 node flow.mjs run "$TEST_PLAN" "$REPLY"
 # Optional: run approved tests without committing.
@@ -147,6 +161,12 @@ node flow.mjs merge "$TEST_PLAN" "$REPLY" "$LOCAL_TICKET_ID" "$FIX"
 # Explicit commit; this runs approved tests again. Use the new bytes and approval.
 node flow.mjs apply "$TEST_PLAN" "$FINAL_REPLY" --reviewed "$FINAL_REVIEWED_SHA256"
 ```
+
+Both plan flags are optional. `--hint` applies to the preceding test and
+can be shared in a repair delta; use only public text (one line, up to
+256 characters). `--timeout` sets the total test budget in milliseconds
+(100-60000). Put both before `--support`. Regenerate the plan rather than
+editing the pinned file.
 
 Each command is a separate local decision, not a script to approve every
 reply. Without review, `run` stops at staging or a repair request. A repair
@@ -295,7 +315,9 @@ not proof of review. Review the tests, support files, all target files
 3. Only with explicit approval, run each listed `.test.mjs` in order in a
    fresh permission-limited Node process. The profile supports self-contained
    `node:test` files and read-only fixtures. No shell, npm, external packages,
-   filesystem write grant, inherited host environment, child or network grant.
+   filesystem write grant, child or network grant. The worker environment
+   sets `HOME` and `TMPDIR` to the replica and only forwards `SystemRoot`
+   on Windows when present.
    There is no unrestricted fallback when runtime protections are missing.
 4. Recheck the source binding and hashes before returning the receipt. The
    replica, its data and snapshots are removed on normal completion or error.
@@ -312,7 +334,8 @@ links, blocked credential filenames and detected secret material are rejected.
 This is defense in depth, **not a sandbox for untrusted code**, proof that
 secrets are absent, or independent attestation of test results. Reviewed
 JavaScript shares a process with the test reporter. Use a separate OS-level
-isolation boundary to run untrusted code.
+isolation boundary to run untrusted code. Use a patched runtime and do not
+share an OS account with privileged services.
 
 The CLI emits one JSON receipt. Exit 0 is reserved for `PASS`, 2 is
 `STAGED_ONLY` (already discarded, tests not run), 1 covers all other outcomes.
@@ -358,7 +381,10 @@ snapshot across both trees. Repack after changes.
 ## Reply format and original raw CLI
 
 The input is the plain code block content (no Markdown fences), UTF-8 up to
-2 MiB. The following placeholders are illustrative, not executable anchors:
+2 MiB. Raw preflight requires regular, single-link inputs. Edited sources
+are limited to 2 MiB each; bundle metadata and each XML to 4 MiB each.
+Keep private directories stable during verification. The following
+placeholders are illustrative, not executable anchors:
 
 ```text
 @@BEGIN <bundle_id>
@@ -382,8 +408,9 @@ complete replacement declaration
 Prefer `@@AFTER` for pure insertions; do not echo the anchor line. The
 anchor and its successor are reserved against other edits. Use one anchor
 for one changed line. Keep independent ranges disjoint. A delete has no
-body. A literal line starting with `@@`
-must begin with `@@@@` in the body. A blank line is not a deletion.
+body. Escape a literal `@@` prefix as `@@@@` after any leading spaces
+or tabs, in both initial and repair bodies. Indentation is preserved.
+A blank line is not a deletion.
 
 The CLI prints only a dry-run JSON request on success; failures return a
 nonzero exit status. It never commits. Inspect the diff and submit the
@@ -419,7 +446,8 @@ Only verified, pinned main bundles without file deltas and with unredacted
 Hashline targets are supported. The adapter rejects skeletons, unknown
 paths, overlapping grants, hidden anchors and spans crossing slice gaps.
 An after-insertion needs a visible successor in the same segment or real
-EOF. Ambiguous encodings, mixed line endings and tail deletions that would
+EOF. A single UTF-8 BOM is preserved, including when editing line one.
+Repeated BOMs, mixed line endings and tail deletions that would
 strip a hidden line ending are refused for slices. There is no create,
 whole-file delete, search/replace, guessed anchor or fuzzy fallback.
 

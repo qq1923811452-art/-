@@ -6,6 +6,38 @@ import path from 'node:path';
 import { loadBundleMeta, packContext } from '../server/lib/packer.mjs';
 import { sha256Buffer, sha256Text } from '../server/lib/paths.mjs';
 import { foldToSkeleton } from '../server/lib/treesitter.mjs';
+import Parser from 'web-tree-sitter';
+
+test('transient initialization and language failures retry; concurrent requests share a load',async t=>{
+  const {loadLanguage}=await import('../server/lib/treesitter.mjs?transient');
+  const init=t.mock.method(Parser,'init',async()=>{throw new Error('transient')});
+  assert.equal(await loadLanguage('javascript'),null);
+  init.mock.restore();
+  await Parser.init();
+  const load=Parser.Language.load;
+  let count=0;
+  t.mock.method(Parser.Language,'load',async function(...args){
+    if (++count===1) throw new Error('transient language');
+    return load.apply(this,args);
+  });
+  assert.equal(await loadLanguage('javascript'),null);
+  const [a,b]=await Promise.all([loadLanguage('javascript'),loadLanguage('javascript')]);
+  assert.ok(a);
+  assert.equal(a,b);
+  assert.equal(count,2);
+});
+
+test('parallel parsing replaces a failed parser before its next use',async ()=>{
+  const {parseSource,checkSyntaxDiff}=await import('../server/lib/treesitter.mjs?pool');
+  const warm=await parseSource('let x=1;', 'a.js');
+  warm.tree.delete();
+  // An invalid input type makes the first parse throw before entering WASM.
+  const [first,second]=await Promise.all([
+    parseSource(null,'a.js'),checkSyntaxDiff('let x=1;','let x=3;','a.js')
+  ]);
+  assert.equal(first,null);
+  assert.equal(second.status,'ok');
+});
 
 function makeTempEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oneshot-packer-ws-'));

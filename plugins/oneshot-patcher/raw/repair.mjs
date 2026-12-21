@@ -76,7 +76,7 @@ function applyBodies(fix, delta, edits) {
     const rows = [];
     while (i < lines.length && lines[i] !== '@@END') {
       let row = lines[i++];
-      if (row.startsWith('@@@@')) row = row.slice(2);
+      if (/^[ \t]*@@@@/.test(row)) row = row.replace(/^([ \t]*)@@/,'$1');
       else check(!row.trimStart().startsWith('@@'));
       rows.push(row);
     }
@@ -100,7 +100,7 @@ function serializeReply(id,edits) {
         continue;
       }
       out.push(h.after_anchor ? `@@AFTER ${h.after_anchor}` : `@@REPLACE ${range}`);
-      out.push(h.replacement.slice(0,-1).replace(/^@@/gm,'@@@@'),'@@END');
+      out.push(h.replacement.slice(0,-1).replace(/^([ \t]*)@@/gm,'$1@@@@'),'@@END');
     }
   }
   out.push('@@DONE','');

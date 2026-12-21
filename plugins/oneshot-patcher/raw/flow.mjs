@@ -10,6 +10,33 @@ import {applyReviewedBatch} from '../server/lib/applier.mjs';
 const check = ok => { if (!ok) throw new Error('Invalid local workflow'); };
 const decode = b => new TextDecoder('utf-8',{fatal:true}).decode(b);
 
+async function buildPlan(source,args) {
+  const tests=[],support=[],hints=[];
+  let timeoutMs, inSupport=false;
+  for (let i=0;i<args.length;i++) {
+    const arg=args[i];
+    if (arg==='--support') {
+      check(!inSupport && tests.length && i+1<args.length);
+      inSupport=true;
+    } else if (arg==='--timeout') {
+      check(!inSupport && timeoutMs===undefined && /^\d+$/.test(args[i+1]));
+      timeoutMs=Number(args[++i]);
+    } else if (arg==='--hint') {
+      check(!inSupport && tests.length && hints[tests.length-1]===undefined &&
+        args[i+1]?.trim() && !args[i+1].startsWith('--'));
+      hints[tests.length-1]=args[++i];
+    } else {
+      check(!arg.startsWith('--'));
+      (inSupport?support:tests).push(arg);
+    }
+  }
+  const pinned=await planWithTests(source,tests,support);
+  if (timeoutMs!==undefined) pinned.timeoutMs=timeoutMs;
+  hints.forEach((text,i)=>{pinned.tests[i].public_hint=text;});
+  localPlan(pinned);
+  return pinned;
+}
+
 export async function runFlow(input, bytes, {reviewed, apply=false}={}) {
   check(Buffer.isBuffer(bytes) && bytes.length <= 2*1024*1024 && typeof apply === 'boolean');
   const reply = Buffer.from(bytes);
@@ -42,8 +69,7 @@ if (isMainModule(import.meta.url)) {
     const plan = JSON.parse(decode(readFile(file,128*1024)));
     let result;
     if (mode === 'plan') {
-      const sep = args.indexOf('--support');
-      const pinned = await planWithTests(plan.source,sep<0?args:args.slice(0,sep),sep<0?[]:args.slice(sep+1));
+      const pinned = await buildPlan(plan.source,args);
       const body = JSON.stringify(pinned,null,2)+'\n';
       const dest = path.join(pinned.source.data,`tests-${sha(body)}.json`);
       try { atomicWriteBuffer(dest,body,{mode:0o600,exclusive:true}); }

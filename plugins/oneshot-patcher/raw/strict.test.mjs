@@ -143,12 +143,15 @@ test('S07 local setup produces a fresh usable plan and refuses partial/ambiguous
   const {workspace} = f.source, parent = path.dirname(f.plan);
   const out = await bind(workspace,parent,'value.js:n');
   assert.match(fs.readFileSync(out.bundle,'utf8'),/ranges="/);
+  const budgeted=await bind(workspace,parent,'--token-budget','12000','value.js:n');
+  assert.match(fs.readFileSync(budgeted.bundle,'utf8'),/token_budget="12000"/);
   const preview = await hostConfig('stdio',out.plan);
   assert.equal(preview.args.at(-1),sha(fs.readFileSync(out.plan)));
   if (process.platform !== 'win32') assert.equal(fs.statSync(out.plan).mode & 0o777,0o600);
   const before = fs.readdirSync(parent);
   for (const specs of [['value.js','missing.js'],['value.js:n','value.js'],['value.js:none_here'],
-    ['value.js:11-24'],['../value.js'],['value.js','value.js:no_such']]) {
+    ['value.js:11-24'],['../value.js'],['value.js','value.js:no_such'],
+    ['--token-budget','invalid','value.js'],['--token-budget','10','value.js']]) {
     await assert.rejects(bind(workspace,parent,...specs));
   }
   await assert.rejects(bind(workspace,workspace,'value.js'));

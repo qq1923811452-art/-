@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {readFile as readBoundFile} from './bound-file.mjs';
 import {
   assertNotSymlinkTarget,
   atomicWriteBuffer,
@@ -46,13 +47,20 @@ import { assertVisibleEdits, readMainGrants } from './visible-grants.mjs';
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 const DELTA_ID_RE = /^(bnd_\d{14}_[0-9a-f]{6})-delta-(\d+)$/;
-const REVIEW = Symbol('local reviewed commit');
+const RAW = Symbol('pinned local workflow');
+const RAW_BUNDLE_LIMIT = 4 * 1024 * 1024;
+
+// Repeat bounded reads inside the editor locks, including for unsliced targets.
+export function preflightRawBatch(params, pin) {
+  if (!params.bundle_id || !pin) throw new Error('Missing Raw binding');
+  return applyPatchBatch({...params, dry_run:true, [RAW]:{pin}});
+}
 
 // Only the local workflow can supply this additional guard, never MCP arguments.
 export function applyReviewedBatch(dry,pin,recheck) {
   if (!dry.bundle_id || !dry.dry_run || !dry.atomic_all || !dry.strict_syntax_check ||
       dry.skip_syntax_check || typeof recheck !== 'function') throw new Error('Invalid reviewed dry run');
-  return applyPatchBatch({...dry,dry_run:false,[REVIEW]:{pin,recheck}});
+  return applyPatchBatch({...dry,dry_run:false,[RAW]:{pin,recheck}});
 }
 
 const UNSETTLED_MANIFEST_STATUSES = new Set([
@@ -836,6 +844,7 @@ export async function applyPatchBatch(params = {}) {
   if (bundleId) {
     const preBound = validateBundleMainBinding({
       bundleId,
+      maxBytes: params[RAW] ? RAW_BUNDLE_LIMIT : undefined,
       pluginDataDir,
       workspaceRoot: explicitWorkspaceRoot || null,
       requireWorkspaceOwnership: false,
@@ -917,6 +926,7 @@ async function applyPatchBatchLocked({
   if (bundleId) {
     const lockedBound = validateBundleMainBinding({
       bundleId,
+      maxBytes: params[RAW] ? RAW_BUNDLE_LIMIT : undefined,
       pluginDataDir,
       workspaceRoot: explicitWorkspaceRoot || null,
       requireWorkspaceOwnership: false,
@@ -930,6 +940,10 @@ async function applyPatchBatchLocked({
       );
     }
     bundleMeta = lockedBound.meta;
+    if (params[RAW] && (!lockedBound.isIntegrityTracked || bundleMeta.bundle_xml_sha256 !== params[RAW].pin)) {
+      throw new Error(params.dry_run ? 'Pinned Raw bundle changed before staging' :
+        'Reviewed inputs or syntax coverage changed before commit');
+    }
     if (lockedBound.isIntegrityTracked) {
       slicedGrants = readMainGrants(lockedBound.mainXmlText, workspaceRoot, { slicesOnly: true });
     }
@@ -1013,7 +1027,8 @@ async function applyPatchBatchLocked({
     }
 
     const existsOnDisk = lstat !== null;
-    const originalBuf = existsOnDisk ? fs.readFileSync(abs) : null;
+    const originalBuf = !existsOnDisk ? null :
+      params[RAW] ? readBoundFile(abs, 2 * 1024 * 1024) : fs.readFileSync(abs);
     const originalMode = existsOnDisk ? (lstat.mode & 0o777) : null;
     const actualSha = originalBuf !== null ? sha256Buffer(originalBuf) : null;
 
@@ -1598,14 +1613,15 @@ async function applyPatchBatchLocked({
     };
   }
 
-  if (params[REVIEW]) {
-    const chain = validateBundleChainLocked({bundleId,pluginDataDir,workspaceRoot,requireWorkspaceOwnership:true});
-    if (!chain.isIntegrityTracked || chain.mainXmlSha256 !== params[REVIEW].pin ||
+  if (params[RAW]) {
+    const chain = validateBundleChainLocked({bundleId,pluginDataDir,workspaceRoot,
+      requireWorkspaceOwnership:true,maxBytes:RAW_BUNDLE_LIMIT});
+    if (!chain.isIntegrityTracked || chain.mainXmlSha256 !== params[RAW].pin ||
         chain.deltaPointers.some(d=>!d.repair_ticket) || syntaxChecks.length !== groupedByFile.size ||
         preparedPlans.length !== groupedByFile.size || syntaxChecks.some(row=>row.status !== 'ok')) {
       throw new Error('Reviewed inputs or syntax coverage changed before commit');
     }
-    params[REVIEW].recheck();
+    params[RAW].recheck();
   }
   const recheckConflicts = [];
   for (const plan of preparedPlans) {

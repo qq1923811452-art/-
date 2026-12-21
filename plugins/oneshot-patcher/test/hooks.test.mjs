@@ -35,12 +35,26 @@ test('compressCommandOutput passes short output through untouched and compresses
   assert.match(comp.text, /full raw log: \/tmp\/raw\.log/);
 });
 
+test('build progress with diagnostic names does not hide actual errors or retain noise',()=>{
+  const noise=['> Task :core-error:compileKotlin UP-TO-DATE','Compiling error_handler.cpp','Downloading expected-1.0.jar'];
+  const lines=[...Array(40).fill(noise).flat(),'Compiling foo.cpp error: missing header','detail'];
+  const r=compressCommandOutput(lines.join('\n'),{exitCode:1});
+  assert.ok(r.compressed);
+  assert.match(r.text,/error: missing header\ndetail/);
+  for (const line of noise) assert.ok(!r.text.includes(line));
+});
+
 test('PreToolUse hook wraps noisy test/build commands without overriding decision and skips non-test/chained cmds', () => {
   const wrapped = evaluatePreToolUseHook({
     toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
   });
   assert.ok(wrapped.overwrite?.CommandLine?.includes('run-compact.mjs'));
   assert.equal('decision' in wrapped, false);
+  for (const CommandLine of ['npm --prefix "my app" test','pnpm --filter foo test','node --test-concurrency=1 --test']) {
+    const result=evaluatePreToolUseHook({toolCall:{name:'run_command',args:{CommandLine}}});
+    assert.match(result.overwrite.CommandLine,/run-compact\.mjs/);
+    if (process.platform==='android') assert.match(result.overwrite.CommandLine,/^\/system\/bin\/linker64 /);
+  }
 
   const gradleWrap = evaluatePreToolUseHook({
     toolCall: { name: 'run_command', args: { CommandLine: '.\\gradlew.bat testDebugUnitTest' } },

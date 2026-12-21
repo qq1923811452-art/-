@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createRequire} from 'node:module';
-import {isMainModule,sha256Buffer} from '../server/lib/paths.mjs';
+import {isMainModule,isPrivateStoragePath as privatePath,sha256Buffer} from '../server/lib/paths.mjs';
 import {localPlan,checkedRetryGrants,readFile,verifyReplica} from './verify.mjs';
 
 const sdk = createRequire(new URL('../package.json',import.meta.url));
@@ -11,9 +11,9 @@ const {StdioServerTransport} = sdk('@modelcontextprotocol/sdk/server/stdio.js');
 const {ListToolsRequestSchema,CallToolRequestSchema} = sdk('@modelcontextprotocol/sdk/types.js');
 const check = ok => { if (!ok) throw new Error('Invalid strict configuration'); };
 const shareFlag = '--share-context';
-export const privatePath = dir => !/^\/(?:sdcard|storage\/(?:emulated|self)|mnt\/(?:sdcard|runtime|user))(?:\/|$)/.test(dir);
+export {privatePath};
 const identity = dir => {
-  const st = fs.lstatSync(dir);
+  const st = fs.lstatSync(dir,{bigint:true});
   check(st.isDirectory() && fs.realpathSync(dir) === dir);
   return `${st.dev}:${st.ino}`;
 };
@@ -65,7 +65,7 @@ export async function strictServer(file,pin,...flags) {
   check(typeof pin === 'string' && (!flags.length || (flags.length === 1 && flags[0] === shareFlag)));
   const {plan,recheck} = await loadBinding(file,pin);
   const share = flags.includes(shareFlag);
-  const server = new Server({name:'oneshot-strict',version:'1.0.0'},{capabilities:{tools:{}}});
+  const server = new Server({name:'oneshot-strict',version:'1.1.0'},{capabilities:{tools:{}}});
   const tools = [{
     name:'verify_reply',
     description:'Stage a raw @@BEGIN ... @@DONE reply against the pinned bundle. @@BLOCK line:hh replaces one fully visible function. No source commit or tests.',

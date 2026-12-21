@@ -88,6 +88,8 @@ test('B05 ambiguous siblings, partial lines, broken source, unsupported grammars
     ['function a() {} // keep'], ['/* keep */ function a() {}'],
     ['function a() {}\nconst broken = ;'], ['function a() {}','file.txt'],
     ['declare function a(): void;','file.ts'], ['const a = () => 2, b = 1;'],
+    ['int run();','a.h'], ['int run() { return 1; } // keep','a.cpp'],
+    ['int run() { return 1; } int other;','a.c'],
   ]) {
     const f = await fixture(t,text.split('\n'),undefined,rel);
     await assert.rejects(f.run(block(f.key(1))),/expected one visible function/);
@@ -98,6 +100,11 @@ test('B06 Kotlin annotation, Java method, TS class method and decorated Python u
   for (const [rel,text,first,last] of [
     ['A.kt','@Test\ninternal fun run() {\n    println(1)\n}',1,4],
     ['A.java','class A {\n  int run() {\n    return 1;\n  }\n}',2,4],
+    ['A.cs','class A {\n  public int Run() {\n    return 1;\n  }\n}',2,4],
+    ['A.cs','class A {\n  public A() { int x = 1; }\n}',2,2],
+    ['a.c','int run(void) {\n  return 1;\n}',1,3],
+    ['a.h','namespace A {\nint run() {\n  return 1;\n}\n}',2,4],
+    ['a.cpp','int run() {\n  return 1;\n}',1,3],
     ['A.ts','class A {\n  run(): number {\n    return 1;\n  }\n}',2,4],
     ['a.py','@trace\ndef run():\n    return 1',1,3],
     ['a.mjs','export function f() { return "\u{1f340}1"; }',1,1],

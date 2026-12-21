@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {buildDependencyGraphAndRepoMap as build,clearAstCache} from '../server/lib/treesitter.mjs';
+import {isPrivateStoragePath} from '../server/lib/paths.mjs';
 
 function setup(t){
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'graph-')));
@@ -42,10 +43,31 @@ test('Git dirty transitions are optional hints, not a source of authority',async
   assert.equal((await run()).stats.git_changes,3);
   git('add','a.js','b.js','c.js');
   git('-c','user.name=local','-c','user.email=local@example.invalid','commit','-qm','fixture');
-  assert.equal((await run()).stats.git_changes,0);
+  const clean=await run();
+  assert.equal(clean.stats.git_changes,0);
+  assert.equal(clean.stats.edges_reused,3);
+  assert.equal(clean.stats.ranks_reused,true);
   f.write('b.js','export function renamed(){}');
   const graph=await run();assert.equal(graph.stats.git_changes,1);assert.equal(graph.stats.edges_reused,2);
   assert.match(graph.formatRepoMap().text,/renamed/);
+});
+test('cache roots are disjoint, missing private stores work and pruning spares unrelated files',async t=>{
+  const f=setup(t);
+  for (const cacheDir of [path.dirname(f.ws),path.join(f.ws,'nested')]) {
+    await f.run({cacheDir});
+    assert.equal(fs.existsSync(path.join(cacheDir,'repo-cache')),false);
+  }
+  assert.equal(fs.existsSync(path.join(f.ws,'nested')),false);
+  assert.equal(isPrivateStoragePath('/mnt/runtime/default'),false);
+  assert.equal(isPrivateStoragePath('/storage/emulated/0'),false);
+  assert.equal(isPrivateStoragePath('/mnt/c/private'),process.platform!=='android');
+  fs.rmdirSync(f.cacheDir);
+  await f.run();
+  for (let i=0;i<22;i++) fs.writeFileSync(path.join(f.cache,String(i).padStart(64,'0')+'.json'),'{}');
+  fs.writeFileSync(path.join(f.cache,'keep.json'),'other');
+  await f.run({maxAnalyzeFiles:2});
+  assert.equal(fs.readdirSync(f.cache).length,21);
+  assert.equal(fs.readFileSync(path.join(f.cache,'keep.json'),'utf8'),'other');
 });
 test('a cache does not change the candidate order or budget, or trust a redirected store',async t=>{
   const f=setup(t);

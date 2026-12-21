@@ -135,10 +135,12 @@ export function assertVisibleEdits(file, hunks, originalBuf) {
   }
   if (!file.sliced) return;
   requireOk(Buffer.isBuffer(originalBuf) && sha256Buffer(originalBuf) === file.sha, 'STALE_CONFLICT: slice snapshot changed');
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(originalBuf);
+  // Consume exactly one optional BOM, as the writer restores it separately.
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(originalBuf);
+  requireOk(!text.startsWith('\uFEFF'), 'Repeated BOM in sliced file');
   // The existing writer joins the entire file with one EOL. Refuse hidden byte changes.
-  requireOk(!text.startsWith('\uFEFF') && !/\r(?!\n)/.test(text) &&
-    !(text.includes('\r\n') && /(?<!\r)\n/.test(text)), 'Unsupported BOM or mixed line endings in sliced file');
+  requireOk(!/\r(?!\n)/.test(text) &&
+    !(text.includes('\r\n') && /(?<!\r)\n/.test(text)), 'Unsupported or mixed line endings in sliced file');
   const rows = text.replace(/\r\n/g, '\n').split('\n');
   if (rows.at(-1) === '') rows.pop();
   requireOk(rows.length === file.count, 'Slice source length mismatch');

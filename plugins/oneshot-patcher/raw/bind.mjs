@@ -9,6 +9,13 @@ import {privatePath} from './strict.mjs';
 const check = ok => { if (!ok) throw new Error('Cannot bind all requested targets'); };
 
 export async function bind(workspace,privateParent,...targets) {
+  let tokenBudget;
+  if (targets[0]==='--token-budget') {
+    targets.shift();
+    const value=targets.shift();
+    check(/^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)));
+    tokenBudget=Number(value);
+  }
   check(path.isAbsolute(workspace) && path.isAbsolute(privateParent) && targets.length && targets.length<=128);
   workspace = fs.realpathSync(workspace);
   privateParent = fs.realpathSync(privateParent);
@@ -26,8 +33,9 @@ export async function bind(workspace,privateParent,...targets) {
   const data = fs.mkdtempSync(path.join(privateParent,'oneshot-'));
   try {
     const p = await packContext({mode:'pack',workspace_root:workspace,plugin_data_dir:data,
+      token_budget:tokenBudget,soft_warn_tokens:tokenBudget,
       targets,format:'selective_hashline',auto_deps:false,skip_repo_map:true});
-    check(!p.warnings.length);
+    if (p.warnings.length) throw new Error('PACK_WARNINGS');
     const source = {workspace,data,id:p.bundle_id,pin:p.bundle_xml_sha256};
     const grants = await checkedRetryGrants(localPlan({source}));
     check(grants.size === requested.size);
@@ -43,8 +51,10 @@ export async function bind(workspace,privateParent,...targets) {
 
 if (isMainModule(import.meta.url)) {
   try { console.log(JSON.stringify(await bind(...process.argv.slice(2)))); }
-  catch {
-    console.error('Binding failed. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT path[:symbol] ...');
+  catch (err) {
+    const reason = err.message==='PACK_WARNINGS' ? 'PACK_WARNINGS' :
+      err.message?.startsWith('Bundle exceeds hard token cap') ? 'HARD_CAP' : 'INVALID_BINDING';
+    console.error(`${reason}. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT [--token-budget N] path[:symbol] ...`);
     process.exitCode = 1;
   }
 }

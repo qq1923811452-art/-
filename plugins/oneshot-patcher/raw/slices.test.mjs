@@ -55,6 +55,20 @@ test('Y01 two visible edits and a read-only outline, CRLF/BOM, raw CDATA, exact 
   assert.equal(read(f.file),source);
   assert.equal(read(f.p.bundle_path),f.xml);
 });
+test('Y01b first-line edit keeps exactly one BOM, CRLF and hidden bytes through rollback',async t=>{
+  const source='\ufeff'+rows.join('\r\n')+'\r\n';
+  const f=await fixture(t,{source,ranges:[[1,3]]});
+  const args=await f.run(hunk(1,1,'// changed'));
+  f.clean();
+  const r=await applyPatchBatch({...f.opts,...args,dry_run:false});
+  assert.equal(r.status,'SUCCESS');
+  assert.deepEqual(fs.readFileSync(f.file),Buffer.from(source.replace(rows[0],'// changed')));
+  assert.equal((await rollbackPatch({...f.opts,batch_id:r.batch_id})).status,'RESTORED');
+  assert.deepEqual(fs.readFileSync(f.file),Buffer.from(source));
+  const bad=await fixture(t,{source:'\ufeff'+source,ranges:[[9,13]]});
+  await assert.rejects(bad.run(hunk(10,10)),/BOM/);
+  bad.clean();
+});
 test('Y02 refuse replacement or deletion across a hidden gap even with two real anchors',async t=>{
   const f=await fixture(t);
   for(const s of [hunk(12,30),`@@DELETE ${anchor(13)} ${anchor(29)}`]) await assert.rejects(f.run(s),/slice boundary/);
@@ -101,7 +115,7 @@ test('Y07 hidden save before preflight and between preflight and commit must fai
   assert.equal(read(f.file),changed);
 });
 test('Y08 escaped names, readonly repo map and outline preceding files',async t=>{
-  const name='a & "b"<c>.js';
+  const name=process.platform==='win32' ? "a & 'b'.js" : 'a & "b"<c>.js';
   const f=await fixture(t,{name,map:true});
   assert.match(f.xml,/<repo_map>/);
   assert.match(f.xml,/<outline /);

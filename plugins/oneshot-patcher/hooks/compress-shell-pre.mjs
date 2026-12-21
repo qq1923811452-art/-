@@ -14,9 +14,9 @@ const LEADING_ENV_VARS = '(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s]+\\s+)*';
 
 const VERBOSE_BUILD_TEST_CMD = new RegExp(
   `^\\s*${LEADING_ENV_VARS}(?:` +
-    `(?:npm|pnpm|yarn|bun)(?:\\.cmd)?\\s+(?:test|exec\\b|run\\s+(?:test|build|check|lint|typecheck)\\b)|` +
+    `(?:npm|pnpm|yarn|bun)(?:\\.cmd)?\\s+(?:--(?:prefix|filter)(?:=|\\s+)(?:"[^"]+"|'[^']+'|\\S+)\\s+)?(?:test\\b|exec\\b|run\\s+(?:test|build|check|lint|typecheck)\\b)|` +
     `(?:npx(?:\\.cmd)?\\s+)?(?:vitest|jest|tsc|eslint|playwright)\\b|` +
-    `node(?:\\.exe)?\\s+--test\\b|` +
+    `node(?:\\.exe)?\\s+(?:--test-concurrency=\\d+\\s+)?--test(?=\\s|$)|` +
     `(?:pytest|python(?:3)?\\s+-m\\s+(?:pytest|unittest)|(?:uv|poetry)\\s+run\\s+pytest)\\b|` +
     `(?:\\.[\\\\/])?gradlew(?:\\.bat)?\\b|gradle\\b|` +
     `cargo\\s+(?:test|check|build|clippy)\\b|` +
@@ -44,7 +44,11 @@ export function evaluatePreToolUseHook(payload, { disableCompress = false } = {}
 
   const b64 = Buffer.from(cmd, 'utf8').toString('base64');
   const escapedRunner = RUN_COMPACT_SCRIPT.replace(/"/g, '\\"');
-  const wrapped = `node "${escapedRunner}" --b64 ${b64}`;
+  const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+  const launcher = process.platform === 'android'
+    ? `/system/bin/linker64 ${quote(process.execPath)} ${quote(RUN_COMPACT_SCRIPT)}`
+    : `node "${escapedRunner}"`;
+  const wrapped = `${launcher} --b64 ${b64}`;
   return {
     overwrite: {
       CommandLine: wrapped,

@@ -299,7 +299,9 @@ export function applyHashlineEdits(source, edits, { redactedSource = null } = {}
     return { ok: false, content: source, failures, appliedCount: 0, appliedSpans: [], strippedPrefixCount };
   }
 
-  const sortedAsc = [...ops].sort((a, b) => a.startIdx - b.startIdx || a.idx - b.idx);
+  // Insertions at a replacement's left edge consume no source lines. Splice in exact reverse.
+  const sortedAsc = [...ops].sort((a, b) =>
+    a.startIdx - b.startIdx || a.deleteCount - b.deleteCount || a.idx - b.idx);
   for (let i = 1; i < sortedAsc.length; i++) {
     const prev = sortedAsc[i - 1];
     const curr = sortedAsc[i];
@@ -325,8 +327,8 @@ export function applyHashlineEdits(source, edits, { redactedSource = null } = {}
   }));
 
   const nextLines = [...lines];
-  const sortedDesc = [...ops].sort((a, b) => b.startIdx - a.startIdx || b.idx - a.idx);
-  for (const op of sortedDesc) {
+  for (let i = sortedAsc.length - 1; i >= 0; i--) {
+    const op = sortedAsc[i];
     nextLines.splice(op.startIdx, op.deleteCount, ...op.repLines);
   }
 

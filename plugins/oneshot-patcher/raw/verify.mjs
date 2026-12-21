@@ -8,9 +8,9 @@ export {readFile};
 import {preflightReplica} from './raw.mjs';
 import {runReviewedTests} from './replica-runner.mjs';
 import {applyPatchBatch} from '../server/lib/applier.mjs';
-import {packContext} from '../server/lib/packer.mjs';
+import {packContext,resumeRawBundle} from '../server/lib/packer.mjs';
 import {readMainGrants} from '../server/lib/visible-grants.mjs';
-import {assertNotSymlinkTarget, isMainModule, resolveInsideWorkspace, sha256Buffer} from '../server/lib/paths.mjs';
+import {assertNotSymlinkTarget, isMainModule, isPrivateStoragePath, resolveInsideWorkspace, sha256Buffer} from '../server/lib/paths.mjs';
 import {isBlockedSecretFile, redactSecrets} from '../server/lib/secrets.mjs';
 
 const MiB = 1024 * 1024;
@@ -58,9 +58,7 @@ export function localPlan(input, reply, approval) {
   const {workspace, data} = source;
   check(!inside(workspace,data) && !inside(data,workspace) && !inside(workspace,tmp) && !inside(data,tmp));
   check(![data,tmp].some(dir => dir.includes('${PLUGIN_DATA}')));
-  if (process.platform === 'android') {
-    check(![data,tmp].some(dir => /^\/(?:storage|sdcard|mnt)(?:\/|$)/.test(dir)));
-  }
+  check([data,tmp].every(isPrivateStoragePath));
   return {source, tests, support, timeoutMs, tmp};
 }
 
@@ -73,7 +71,7 @@ function readTextFile(root, rel) {
 }
 
 async function pinnedGrants(source) {
-  const current = await packContext({mode:'resume', workspace_root:source.workspace,
+  const current = await resumeRawBundle({workspace_root:source.workspace,
     plugin_data_dir:source.data, bundle_id:source.id});
   check(current.integrity_status === 'verified' && current.bundle.xml_sha256 === source.pin &&
     current.deltas.every(d => d.repair_ticket) && current.edit_format === 'selective_hashline');

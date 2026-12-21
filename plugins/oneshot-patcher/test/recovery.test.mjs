@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {withLocks} from '../server/lib/locks.mjs';
 import {scanRecovery,rollbackPatch,applyPatchBatch} from '../server/lib/applier.mjs';
 
 function setup(t){
@@ -17,6 +19,44 @@ function setup(t){
   });
   return {workspace_root,plugin_data_dir,edits};
 }
+test('only abandoned zero-byte locks get short grace; fresh, partial and live owners survive',async t=>{
+  const {plugin_data_dir:pluginDataDir}=setup(t);
+  const dir=path.join(pluginDataDir,'locks');
+  fs.mkdirSync(dir,{recursive:true});
+  const lock=path.join(dir,createHash('sha256').update('test').digest('hex').slice(0,32)+'.lock');
+  const run=()=>withLocks(['test'],()=>true,{pluginDataDir,timeoutMs:80});
+  const age=seconds=>{const d=new Date(Date.now()-seconds*1000);fs.utimesSync(lock,d,d);};
+  fs.writeFileSync(lock,'');
+  await assert.rejects(run(),/Timed out/);
+  age(5);
+  assert.equal(await run(),true);
+  fs.writeFileSync(lock,'{"pid":');
+  age(5);
+  await assert.rejects(run(),/Timed out/);
+  fs.writeFileSync(lock,JSON.stringify({pid:process.pid,token:'live'}));
+  age(120);
+  await assert.rejects(run(),/Timed out/);
+  assert.equal(JSON.parse(fs.readFileSync(lock)).token,'live');
+});
+
+test('a resumed creator never runs or unlinks the winner after losing its lock name',async t=>{
+  const {plugin_data_dir:pluginDataDir}=setup(t);
+  const write=fs.writeFileSync;
+  let ran=false, file;
+  const open=fs.openSync;
+  t.mock.method(fs,'openSync',function(p,...rest){
+    const fd=open(p,...rest);
+    if (!file && typeof p==='string' && p.endsWith('.lock')) {
+      file=p;
+      fs.unlinkSync(p);
+      write(p,JSON.stringify({pid:process.pid,token:'winner'}));
+    }
+    return fd;
+  });
+  await assert.rejects(withLocks(['paused'],()=>{ ran=true; },{pluginDataDir}),/ownership changed/);
+  assert.equal(ran,false);
+  assert.equal(JSON.parse(fs.readFileSync(file)).token,'winner');
+});
 function crash(t,when){
   const args=setup(t);
   const code=`import fs from 'node:fs';import {applyPatchBatch} from './server/lib/applier.mjs';
@@ -40,6 +80,11 @@ test('SIGKILL after first rename: inspect is read-only, recheck rejects manual c
   assert.equal(scan().pending[0].status,'COMMITTING');
   assert.equal((await invoke('inspect')).restore_count,1); assert.match(read(),/2/);
   fs.writeFileSync(file,'manual');
+  const inspect=spawnSync(process.execPath,[path.resolve(import.meta.dirname,'../server/recover.mjs'),'inspect',
+    args.workspace_root,args.plugin_data_dir,scan().pending[0].batch_id],{encoding:'utf8'});
+  assert.equal(inspect.status,2,inspect.stderr);
+  assert.deepEqual(JSON.parse(inspect.stdout).details,[{path:'a.js',category:'UNEXPECTED_STATE'}]);
+  assert.ok(!inspect.stdout.includes(args.workspace_root) && !inspect.stdout.includes('manual'));
   assert.equal((await invoke('recover')).status,'MODIFIED_SINCE_BATCH');assert.equal(read(),'manual');
   fs.writeFileSync(file,'const x=2;\n');
   assert.equal((await invoke('recover')).status,'RESTORED');assert.equal(read(),'const x=1;\n');

@@ -10,12 +10,36 @@ import { applyPatchBatch, rollbackPatch } from '../server/lib/applier.mjs';
 import { applyHashlineEdits, lineHash2 } from '../server/lib/hashline.mjs';
 import { applySearchReplaceEdits, parseSearchReplaceBlocks } from '../server/lib/fuzzy-patch.mjs';
 import { compressCommandOutput } from '../server/lib/compact-log.mjs';
-import { buildDependencyGraphAndRepoMap } from '../server/lib/treesitter.mjs';
-import { globToRegExp } from '../server/lib/ripgrep.mjs';
-import { sha256Text } from '../server/lib/paths.mjs';
+import { analyzeFileAst, buildDependencyGraphAndRepoMap, checkSyntaxDiff } from '../server/lib/treesitter.mjs';
+import { globToRegExp, listWorkspaceFiles } from '../server/lib/ripgrep.mjs';
+import { atomicWriteBuffer, sha256Text } from '../server/lib/paths.mjs';
+import {redactSecrets} from '../server/lib/secrets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUN_COMPACT = path.resolve(__dirname, '..', 'hooks', 'run-compact.mjs');
+
+test('Hashline boundary insertions precede replacements regardless of hunk order',()=>{
+  const src='a\nb\n', a=`1:${lineHash2('a')}`, b=`2:${lineHash2('b')}`;
+  for (const [where,start_anchor,expected] of [
+    [{after_anchor:a},b,'a\nx\ny\nz\n'],[{insert_at_top:true},a,'x\ny\nz\nb\n']
+  ]) {
+    const inserts=['x','y'].map(replacement=>({...where,replacement}));
+    const change={start_anchor,replacement:'z'};
+    for(const edits of [[...inserts,change],[change,...inserts]]) {
+      assert.equal(applyHashlineEdits(src,edits).content,expected);
+    }
+  }
+  assert.equal(applyHashlineEdits(src,[{start_anchor:a,end_anchor:b,replacement:'z'},
+    {after_anchor:a,replacement:'x'}]).ok,false);
+});
+
+test('SEARCH preserves explicit final blank lines but rejects a truly empty search',()=>{
+  const run=rows=>applySearchReplaceEdits('a\r\n\r\nb\r\n',[{diff:
+    ['<<<<<<< SEARCH',...rows,'=======','x','>>>>>>> REPLACE'].join('\r\n')}]);
+  assert.equal(run(['a','']).content,'x\r\nb\r\n');
+  assert.equal(run(['']).content,'a\r\nx\r\nb\r\n');
+  assert.equal(run([]).ok,false);
+});
 
 function makeTempEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oneshot-reg-ws-'));
@@ -29,6 +53,27 @@ function makeTempEnv() {
     },
   };
 }
+
+test('exclusive writes never retry a denied publish guard; blocked Android links stage no large payload',t=>{
+  const f=makeTempEnv();
+  t.after(f.cleanup);
+  const file=path.join(f.root,'out');
+  const bytes=Buffer.alloc(128*1024,1);
+  const deny=()=>Object.assign(new Error('denied'),{code:'EACCES'});
+  let calls=0;
+  assert.throws(()=>atomicWriteBuffer(file,bytes,{exclusive:true,beforePublish(){
+    if (++calls===1) throw deny();
+  }}),/denied/);
+  assert.equal(calls,1);
+  assert.deepEqual(fs.readdirSync(f.root),[]);
+  const sizes=[];
+  t.mock.method(fs,'linkSync',p=>{sizes.push(fs.statSync(p).size);throw deny();});
+  atomicWriteBuffer(file,bytes,{exclusive:true});
+  assert.deepEqual(sizes,[process.platform==='android'?0:bytes.length]);
+  assert.deepEqual(fs.readFileSync(file),bytes);
+  assert.throws(()=>atomicWriteBuffer(file,'other',{exclusive:true}),{code:'EEXIST'});
+  assert.deepEqual(fs.readdirSync(f.root),['out']);
+});
 
 test('applier groups multiple entries targeting the same file without silent overwrite', async () => {
   const env = makeTempEnv();
@@ -50,6 +95,17 @@ test('applier groups multiple entries targeting the same file without silent ove
   } finally {
     env.cleanup();
   }
+});
+
+test('PGP blocks and unquoted config secrets are redacted without shifting source lines',()=>{
+  const marker='Z'.repeat(20);
+  const rows=['-----BEGIN PGP PRIVATE KEY BLOCK-----',marker,'-----END PGP PRIVATE KEY BLOCK-----',
+    `service.apiKey=${marker}`,`  client_secret: ${marker} # hidden`,'password: ${SECRET_FROM_ENV}'];
+  const out=redactSecrets(rows.join('\r\n'));
+  assert.deepEqual([...out.redactedLines],[1,2,3,4,5]);
+  assert.equal(out.text.split('\r\n').length,rows.length);
+  assert.ok(!out.text.includes(marker));
+  assert.ok(out.text.endsWith(rows.at(-1)));
 });
 
 test('multiline private key redaction preserves line numbers & blocks placeholder write-back', async () => {
@@ -223,6 +279,31 @@ test('compact-log properly compresses verbose pytest PASSED and cargo ok logs', 
   assert.match(rsComp.text, /core::math::overflow \.\.\. FAILED/);
 });
 
+test('C++ header diff chooses one grammar; C comments and strings do not select C++',async()=>{
+  const c='/* class Sample {}; */\n// template<T>\nconst char *s="ns::x";\nint x;\n';
+  const cpp='namespace Core { template<class T> class Box { T value; }; }\n';
+  assert.equal((await analyzeFileAst(c,'x.h')).language,'c');
+  const added=await checkSyntaxDiff(c,c+cpp,'x.h');
+  assert.equal(added.language,'cpp');
+  assert.equal(added.status,'ok');
+  assert.equal((await checkSyntaxDiff(cpp,c,'x.h')).language,'cpp');
+  assert.equal((await checkSyntaxDiff(cpp,cpp+'class X {','x.h')).status,'syntax_error');
+  assert.deepEqual((await analyzeFileAst('using A.B;\nglobal using static C.D;\nusing Foo = global::E.F;','A.cs')).imports,
+    ['A.B','C.D','E.F']);
+});
+
+test('broad includes cannot restore nested build products or minified scripts',async t=>{
+  const f=makeTempEnv();
+  t.after(f.cleanup);
+  for (const file of ['ok.js','a.min.js','build/b.js','src/build/b.js','src/node_modules/n.js']) {
+    const abs=path.join(f.root,file);
+    fs.mkdirSync(path.dirname(abs),{recursive:true});
+    fs.writeFileSync(abs,'ok');
+  }
+  const r=await listWorkspaceFiles(f.root,{include:['**/*.js']});
+  assert.deepEqual(r.files,['ok.js']);
+});
+
 test('C++ header and Rust crate:: imports resolve properly in dependency graph', async () => {
   const env = makeTempEnv();
   try {
@@ -339,11 +420,12 @@ test('run-compact.mjs preserves UTF-8 boundaries and tail errors above 12MB and 
     });
     assert.equal(bigRes.status, 1, bigRes.stderr);
     assert.match(bigRes.stdout, /FATAL_TAIL_MARKER: build failed/);
-    assert.match(bigRes.stdout, /omitted \d+ middle bytes/);
+    assert.equal(bigRes.stdout.match(/omitted \d+ middle bytes/g)?.length,1);
     assert.equal(bigRes.stdout.includes('\uFFFD'), false, 'Must not contain broken UTF-8 replacement chars');
     const logMatch = bigRes.stdout.match(/full raw log:\s*([^\s,\]]+)/);
     assert.ok(logMatch && fs.existsSync(logMatch[1]), 'Full raw log file must exist on disk');
     assert.ok(fs.statSync(logMatch[1]).size > 12 * 1024 * 1024, 'Raw log must hold complete >12MB output');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(logMatch[1]).mode & 0o077,0);
 
     // 2. ~1 MB single-line output flushes end marker completely before exit
     const oneLineScript = "process.stdout.write('START_MARKER_' + 'a'.repeat(1024 * 1024) + '_END_MARKER\\n');";

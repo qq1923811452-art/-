@@ -125,19 +125,31 @@ function resolveWasmsDir() {
     const pkgPath = require.resolve('tree-sitter-wasms/package.json');
     wasmsOutDir = path.join(path.dirname(pkgPath), 'out');
   } catch {
-    wasmsOutDir = '';
+    return '';
   }
   return wasmsOutDir;
 }
 
-export function detectLanguage(filePath) {
+function looksLikeCppHeader(text) {
+  // Do not switch grammars for example declarations inside comments or strings.
+  const code = String(text ?? '').replace(
+    /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\r\n])*"|(?:'(?:\\.|[^'\\\r\n])*')/g,
+    token => token === '"C"' ? token : ' ');
+  return /\b(?:namespace\b\s*(?:\w+|\{)|class\s+\w+|template\s*<|extern\s*"C")|\w::\w/.test(code);
+}
+
+export function detectLanguage(filePath, source) {
   const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (ext === '.h' && looksLikeCppHeader(source)) return 'cpp';
   return EXT_TO_LANG[ext] || null;
 }
 
 async function ensureParserInit() {
   if (!initPromise) {
-    initPromise = Parser.init();
+    initPromise = Parser.init().catch(err => {
+      initPromise = null;
+      throw err;
+    });
   }
   await initPromise;
 }
@@ -147,38 +159,34 @@ export async function loadLanguage(langName) {
   if (languageCache.has(langName)) return languageCache.get(langName);
 
   const dir = resolveWasmsDir();
-  if (!dir) {
-    languageCache.set(langName, null);
-    return null;
-  }
+  if (!dir) return null;
   const wasmPath = path.join(dir, `tree-sitter-${langName}.wasm`);
-  if (!fs.existsSync(wasmPath)) {
-    languageCache.set(langName, null);
+  if (!fs.existsSync(wasmPath)) return null;
+  const loading = ensureParserInit().then(() => Parser.Language.load(wasmPath)).catch(() => {
+    languageCache.delete(langName);
     return null;
-  }
-  try {
-    await ensureParserInit();
-    const lang = await Parser.Language.load(wasmPath);
-    languageCache.set(langName, lang);
-    return lang;
-  } catch {
-    languageCache.set(langName, null);
-    return null;
-  }
+  });
+  languageCache.set(langName, loading);
+  return loading;
 }
 
-async function getPooledParser(langName) {
-  if (!langName) return null;
-  if (parserPool.has(langName)) return parserPool.get(langName);
-  const lang = await loadLanguage(langName);
+function discardParser(langName, parser) {
+  if (parserPool.get(langName) === parser) parserPool.delete(langName);
+  try { parser?.delete(); } catch {}
+}
+
+// Acquire synchronously after loading: a concurrent parse failure can discard the pool entry.
+function getPooledParser(langName, lang) {
   if (!lang) return null;
+  if (parserPool.has(langName)) return parserPool.get(langName);
+  let parser;
   try {
-    const parser = new Parser();
+    parser = new Parser();
     parser.setLanguage(lang);
     parserPool.set(langName, parser);
     return parser;
   } catch {
-    parserPool.delete(langName);
+    discardParser(langName, parser);
     return null;
   }
 }
@@ -186,15 +194,15 @@ async function getPooledParser(langName) {
 const NOOP_PARSER_HANDLE = { delete() {} };
 
 export async function parseSource(source, filePath) {
-  const langName = detectLanguage(filePath);
+  const langName = detectLanguage(filePath, source);
   if (!langName) return null;
-  const parser = await getPooledParser(langName);
+  const parser = getPooledParser(langName, await loadLanguage(langName));
   if (!parser) return null;
   try {
     const tree = parser.parse(source);
     return { tree, langName, parser: NOOP_PARSER_HANDLE };
   } catch {
-    parserPool.delete(langName);
+    discardParser(langName, parser);
     return null;
   }
 }
@@ -390,6 +398,8 @@ function extractRustUsePaths(nodeText) {
  *   mistaken for a module import, while exported declarations/expressions are traversed to catch
  *   nested `require()` and dynamic `import()` calls.
  */
+const CSHARP_USING = /^[ \t]*(?:global\s+)?using\s+(?:static\s+|\w+\s*=\s*)?(?:global::)?([\w.]+)\s*;/m;
+
 function extractImportsFromAst(rootNode, langName) {
   const imports = new Set();
 
@@ -511,7 +521,7 @@ function extractImportsFromAst(rootNode, langName) {
       }
     } else if (langName === 'c_sharp') {
       if (t === 'using_directive') {
-        const m = node.text.match(/^\s*using\s+(?:static\s+)?([A-Za-z0-9_.]+)/);
+        const m = node.text.match(CSHARP_USING);
         if (m) imports.add(m[1]);
         return;
       }
@@ -560,7 +570,7 @@ function extractImportsByRegex(source, langName) {
       imports.add(m[1]);
     }
   } else if (langName === 'c_sharp') {
-    for (const m of lf.matchAll(/^\s*using\s+(?:static\s+)?([A-Za-z0-9_.]+)\s*;/gm)) {
+    for (const m of lf.matchAll(new RegExp(CSHARP_USING.source,'gm'))) {
       imports.add(m[1]);
     }
   } else if (langName === 'go') {
@@ -622,7 +632,7 @@ function loadTsPathAliases(workspaceRoot) {
 
 export async function analyzeFileAst(source, filePath) {
   const lf = normalizeToLf(source);
-  const langName = detectLanguage(filePath);
+  const langName = detectLanguage(filePath, lf);
   const packageName = extractPackageName(lf, langName);
   const symbols = [];
   let imports = null;
@@ -674,7 +684,7 @@ export async function buildDependencyGraphAndRepoMap(
   relFiles,
   { maxAnalyzeFiles = 350, seedFiles = [], cacheDir, gitHints = false } = {},
 ) {
-  const cache = graphCache(workspaceRoot,cacheDir,maxAnalyzeFiles,gitHints);
+  const cache = await graphCache(workspaceRoot,cacheDir,maxAnalyzeFiles,gitHints);
   const fileSet = new Set(relFiles);
   const analyses = new Map();
   const sourceCache = new Map();
@@ -1076,11 +1086,13 @@ function collectSyntaxErrors(rootNode, source, redactedSource) {
 }
 
 export async function checkSyntaxDiff(originalSource, newSource, filePath) {
-  const langName = detectLanguage(filePath);
+  // Compare both trees in the same grammar, even when this edit adds the first C++ construct.
+  let langName = detectLanguage(filePath, newSource);
+  if (langName === 'c') langName = detectLanguage(filePath, originalSource);
   if (!langName) {
     return { checked: false, status: 'unsupported_language', language: null, ok: true, introducedErrors: [] };
   }
-  const parser = await getPooledParser(langName);
+  const parser = getPooledParser(langName, await loadLanguage(langName));
   if (!parser) {
     return { checked: false, status: 'parser_unavailable', language: langName, ok: true, introducedErrors: [] };
   }
@@ -1134,7 +1146,7 @@ export async function checkSyntaxDiff(originalSource, newSource, filePath) {
       introducedErrors: outwardErrors,
     };
   } catch (err) {
-    parserPool.delete(langName);
+    discardParser(langName, parser);
     return {
       checked: false,
       status: 'parse_error',

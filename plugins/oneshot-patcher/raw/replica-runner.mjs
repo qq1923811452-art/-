@@ -2,10 +2,22 @@ import {spawn} from 'node:child_process';
 import {performance} from 'node:perf_hooks';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {isMainModule} from '../server/lib/paths.mjs';
 
 const worker = fileURLToPath(new URL('./replica-worker.mjs', import.meta.url));
 const countFields = ['tests', 'passed', 'failed', 'skipped', 'cancelled', 'todo'];
 const positive = n => Number.isSafeInteger(n) && n > 0;
+
+// Detect support for denying network access; never grant --allow-net to a worker.
+const required = ['--permission','--allow-net','--disable-sigusr1','--no-addons'];
+const missingRunnerFlags = () => required.filter(f => !process.allowedNodeEnvironmentFlags.has(f));
+const missing = missingRunnerFlags();
+export const runnerSkipReason = missing.length ? `Node lacks ${missing.join(', ')}` : false;
+
+if (isMainModule(import.meta.url)) {
+  console.log(JSON.stringify({node:process.version,missing_flags:missing}));
+  if (missing.length) process.exitCode = 1;
+}
 
 function readReport(bytes, exit) {
   const crash = {status:'TEST_CRASH'};
@@ -28,13 +40,15 @@ function runOne(workspace, file, timeout) {
   return new Promise(resolve => {
     // Android app-private executables are started through the system linker.
     const android = process.platform === 'android';
+    const env = {HOME:workspace, TMPDIR:workspace};
+    if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
     const child = spawn(android ? '/system/bin/linker64' : process.execPath, [
       ...(android ? [process.execPath] : []),
       '--permission', '--disable-sigusr1', '--no-addons', '--max-old-space-size=128',
       `--allow-fs-read=${worker}`, `--allow-fs-read=${workspace}`,
       worker, path.join(workspace, file),
     ], {
-      cwd:workspace, env:{HOME:workspace, TMPDIR:workspace}, shell:false,
+      cwd:workspace, env, shell:false,
       stdio:['ignore', 'pipe', 'pipe', 'pipe'], windowsHide:true,
     });
     let stop, total = 0, size = 0;
@@ -66,8 +80,7 @@ function runOne(workspace, file, timeout) {
 }
 
 export async function runReviewedTests(workspace, tests, timeoutMs) {
-  const flags = ['--permission', '--allow-net', '--disable-sigusr1', '--no-addons'];
-  if (!flags.every(f => process.allowedNodeEnvironmentFlags.has(f)) ||
+  if (missingRunnerFlags().length ||
       /[*,]/.test(worker + workspace) || !tests.length) return {status:'TEST_UNAVAILABLE'};
   const until = performance.now() + timeoutMs;
   let passed = 0;

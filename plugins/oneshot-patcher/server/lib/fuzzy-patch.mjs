@@ -3,6 +3,9 @@ import { redactSecrets } from './secrets.mjs';
 
 const MAX_CHAR_LEVENSHTEIN_LEN = 3500;
 
+// The matcher consumes one terminal newline. Keep a real final blank row on either side.
+const blockText = rows => rows.join('\n') + (rows.at(-1) === '' ? '\n' : '');
+
 /**
  * Strict deterministic line-state-machine parser for SEARCH/REPLACE blocks.
  * Supports empty REPLACE blocks (explicit deletion), intentional blank-line replacements,
@@ -53,18 +56,9 @@ export function parseSearchReplaceBlocks(rawText) {
             if (searchLines[0] === '-------') searchLines.shift();
           }
         }
-        let replaceText;
-        if (replaceLines.length === 0) {
-          replaceText = '';
-        } else if (replaceLines[replaceLines.length - 1] === '') {
-          // Preserve explicit trailing blank line across newline-stripping split
-          replaceText = replaceLines.join('\n') + '\n';
-        } else {
-          replaceText = replaceLines.join('\n');
-        }
         blocks.push({
-          search: searchLines.join('\n'),
-          replace: replaceText,
+          search: blockText(searchLines),
+          replace: blockText(replaceLines),
           start_line: startLine,
         });
         state = 'IDLE';
