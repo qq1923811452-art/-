@@ -1,0 +1,13 @@
+{
+  "name": "oneshot-patcher",
+  "displayName": "OneShot Patcher",
+  "version": "1.0.0",
+  "description": "Hybrid 3-stage token-saving workflow: 0-token ripgrep + Tree-sitter context packing, single-turn flagship patching (Selective Hashline / 4-tier fuzzy SEARCH-REPLACE), atomic snapshots & rollback, shell log compression, and an interactive side-pane Packer UI.",
+  "author": "wu",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/oneshot-patch 用三段式省流流程帮我重构当前仓库的指定模块",
+    "打开 OneShot Packer 侧栏面板挑选文件并查看 Token 预算",
+    "用 oneshot-patcher 对当前项目做一次 0-Token 依赖发现与 Repo Map 扫描"
+  ]
+}

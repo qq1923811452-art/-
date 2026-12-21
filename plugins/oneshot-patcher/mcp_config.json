@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "packer": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/index.mjs"],
+      "env": {
+        "PLUGIN_DATA_DIR": "${PLUGIN_DATA}",
+        "DEFAULT_TOKEN_BUDGET": "35000",
+        "SOFT_WARN_TOKENS": "50000",
+        "HARD_CAP_TOKENS": "85000"
+      }
+    }
+  }
+}

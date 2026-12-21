@@ -1,0 +1,27 @@
+{
+  "name": "oneshot-patcher",
+  "version": "1.0.0",
+  "description": "Hybrid 3-stage token-saving plugin for Google Antigravity: 0-token deterministic + flash context packing, single-turn flagship patching, atomic rollback, log compression, and side-pane MCP App.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:ui": "node ui/build-ui.mjs",
+    "start": "node server/index.mjs",
+    "test": "node --test test/packer.test.mjs test/applier.test.mjs test/hooks.test.mjs test/mcp-protocol.test.mjs test/real-repo.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@vscode/ripgrep": "^1.15.14",
+    "ignore": "^7.0.5",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.24.7",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.2"
+  }
+}
