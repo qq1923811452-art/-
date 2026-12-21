@@ -405,6 +405,8 @@ async function rollbackBatch(batchId, force = false, expectedConfirmation = null
     const data = getStructured(res);
     if (data?.error) {
       state.statusText = `Rollback error: ${data.error}`;
+    } else if (data?.status === 'MODIFIED_SINCE_BATCH' && data?.interrupted) {
+      state.statusText = 'Interrupted transaction: inspect manually. No force recovery.';
     } else if (data?.status === 'MODIFIED_SINCE_BATCH') {
       state.pendingForceRollback = {
         batchId,
@@ -434,61 +436,56 @@ async function rollbackBatch(batchId, force = false, expectedConfirmation = null
   }
 }
 
-async function attachPointerContext(bundle) {
-  if (!bundle) return;
-  const reqGen = state.workspaceGen;
-  const manifest = JSON.stringify({
-    bundle_id: bundle.bundle_id,
-    bundle_path: bundle.bundle_path,
-    edit_format: bundle.edit_format,
-    token_count: bundle.token_count,
-    target_files: bundle.target_files,
-    skeleton_files: bundle.skeleton_files,
-  });
+// A late resume must not publish an old workspace or win over a newer click.
+let pointerSeq = 0;
+let publishing = Promise.resolve();
+async function publishPointer(bundle, send) {
+  if (!bundle || !nonBlankRoot(state.workspaceRoot) || state.packBusy) return;
+  const seq = ++pointerSeq;
+  const {workspaceGen, workspaceRoot, packSeq, taskPrompt} = state;
+  const id = bundle.bundle_id;
+  const current = () => seq === pointerSeq && workspaceGen === state.workspaceGen &&
+    workspaceRoot === state.workspaceRoot && packSeq === state.packSeq && (!send || taskPrompt === state.taskPrompt);
   try {
-    await app.updateModelContext({
-      content: [
-        {
-          type: 'text',
-          text: `Pre-packed OneShot Bundle Pointer:\n${manifest}`,
-          _meta: {
-            'com.google.antigravity/ui': {
-              label: `OneShot ${bundle.bundle_id} (${bundle.token_count} tok)`,
-            },
-          },
-        },
-      ],
-    });
-    if (reqGen !== state.workspaceGen) return;
-    state.statusText = `Attached ${bundle.bundle_id} pointer to next chat message.`;
+    const result = await app.callServerTool({name:'pack_context', arguments:{
+      mode:'resume', bundle_id:id, workspace_root:workspaceRoot,
+    }});
+    if (!current()) return;
+    const chain = getStructured(result);
+    if (result?.isError || chain?.mode !== 'resume' || chain.bundle_id !== id ||
+        chain.integrity_status !== 'verified' || !chain.bundle?.path || !Array.isArray(chain.deltas)) {
+      throw new Error('Cannot verify bundle chain. Repack before sharing.');
+    }
+    const {bundle_id, bundle:main, deltas, total_token_count, context_fingerprint} = chain;
+    const pointer = JSON.stringify({bundle_id, bundle_path:main.path, bundle:main, deltas,
+      total_token_count, context_fingerprint});
+    const text = `Resume and check this pointer before editing. Read main then deltas in order; ` +
+      `use each file format in edits[].format, not the root default.\n${pointer}`;
+    const publish = async () => {
+      if (!current()) return;
+      if (send) {
+        const goal = taskPrompt.trim() || 'Implement the requested changes using this bundle.';
+        await app.sendMessage({role:'user', content:[{type:'text', text:`/oneshot-patch ${goal}\n\n${text}`}]});
+      } else {
+        await app.updateModelContext({content:[{type:'text', text, _meta:{
+          'com.google.antigravity/ui':{label:`OneShot ${id} (${total_token_count} tok)`},
+        }}]});
+      }
+    };
+    const job = publishing.then(publish);
+    publishing = job.catch(() => {});
+    await job;
+    if (!current()) return;
+    state.statusText = `${send ? 'Sent' : 'Attached'} ${id} + ${deltas.length} delta(s).`;
   } catch (err) {
-    if (reqGen !== state.workspaceGen) return;
-    state.statusText = `Attach failed: ${err?.message || err}`;
+    if (!current()) return;
+    state.statusText = `Resume failed: ${err?.message || err}`;
   }
   render();
 }
 
-async function sendOneShotPrompt(bundle) {
-  if (!bundle) return;
-  const reqGen = state.workspaceGen;
-  const goal = state.taskPrompt.trim() || 'Implement the requested changes cleanly using the pre-packed bundle.';
-  const text =
-    `/oneshot-patch ${goal}\n\n` +
-    `Use pre-packed bundle_id="${bundle.bundle_id}" at "${bundle.bundle_path}" ` +
-    `(edit_format="${bundle.edit_format}", ~${bundle.token_count} tokens). Skip Stage 1 discovery and read bundle_path in ONE read_file call.`;
-  try {
-    await app.sendMessage({
-      role: 'user',
-      content: [{ type: 'text', text }],
-    });
-    if (reqGen !== state.workspaceGen) return;
-    state.statusText = `Sent /oneshot-patch task with ${bundle.bundle_id}.`;
-  } catch (err) {
-    if (reqGen !== state.workspaceGen) return;
-    state.statusText = `Send failed: ${err?.message || err}`;
-  }
-  render();
-}
+const attachPointerContext = bundle => publishPointer(bundle, false);
+const sendOneShotPrompt = bundle => publishPointer(bundle, true);
 
 function toggleTier(filePath, targetTier) {
   if (targetTier === 1) {
@@ -641,6 +638,7 @@ function render() {
           </div>
         ` : ''}
 
+        <div class="status">${esc(state.statusText)}</div>
         <h4>Recent Bundles (${state.recentBundles.length})</h4>
         ${state.recentBundles.length === 0 ? '<div class="empty">No bundles built yet.</div>' : state.recentBundles.map((b) => `
           <div class="hist-row">
@@ -656,10 +654,12 @@ function render() {
         ${state.recentBatches.length === 0 ? '<div class="empty">No patch snapshots yet.</div>' : state.recentBatches.map((s) => `
           <div class="hist-row">
             <div>
-              <strong>${esc(s.batch_id)}</strong> ${s.rolled_back ? '<span class="pill">Restored</span>' : ''}
+              <strong>${esc(s.batch_id)}</strong> ${esc(s.status || '')} ${s.rolled_back ? '<span class="pill">Restored</span>' : ''}
               <div class="file-sub">${(s.files || []).length} file(s) · ${esc((s.created_at || '').slice(0, 19).replace('T', ' '))}</div>
             </div>
-            <button class="btn danger-outline btn-rollback" data-batch="${esc(s.batch_id)}" ${state.busy ? 'disabled' : ''}>Rollback</button>
+            ${['PREPARED','COMMITTING','ROLLING_BACK','RECOVERY_REQUIRED'].includes(s.status)
+              ? '<span class="pill">Inspect locally before recovery</span>'
+              : `<button class="btn danger-outline btn-rollback" data-batch="${esc(s.batch_id)}" ${state.busy || s.rolled_back ? 'disabled' : ''}>Rollback</button>`}
           </div>
         `).join('')}
       </section>

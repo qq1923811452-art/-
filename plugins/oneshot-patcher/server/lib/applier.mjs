@@ -34,11 +34,26 @@ import {
 import { applyHashlineEdits, buildHashlineWindow, lineHash2 } from './hashline.mjs';
 import { applySearchReplaceEdits, buildLocalWindow } from './fuzzy-patch.mjs';
 import { checkSyntaxDiff } from './treesitter.mjs';
-import { getRecordedDeltaHash, loadBundleMeta, resolveBundleHashState } from './packer.mjs';
+import {
+  getRecordedDeltaHash,
+  loadBundleMeta,
+  resolveBundleHashState,
+  validateBundleChainLocked,
+  validateBundleMainBinding,
+} from './packer.mjs';
+import { assertVisibleEdits, readMainGrants } from './visible-grants.mjs';
 
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 const DELTA_ID_RE = /^(bnd_\d{14}_[0-9a-f]{6})-delta-(\d+)$/;
+const REVIEW = Symbol('local reviewed commit');
+
+// Only the local workflow can supply this additional guard, never MCP arguments.
+export function applyReviewedBatch(dry,pin,recheck) {
+  if (!dry.bundle_id || !dry.dry_run || !dry.atomic_all || !dry.strict_syntax_check ||
+      dry.skip_syntax_check || typeof recheck !== 'function') throw new Error('Invalid reviewed dry run');
+  return applyPatchBatch({...dry,dry_run:false,[REVIEW]:{pin,recheck}});
+}
 
 const UNSETTLED_MANIFEST_STATUSES = new Set([
   'PREPARED',
@@ -128,16 +143,46 @@ function splitDisplayLines(text) {
   return hasTrailing ? lf.slice(0, -1).split('\n') : (lf.length === 0 ? [] : lf.split('\n'));
 }
 
+function readSnapshot(dir, id) {
+  const file = path.join(dir, 'manifest.json');
+  if (!fs.lstatSync(path.dirname(dir)).isDirectory() || !fs.lstatSync(dir).isDirectory() ||
+      !fs.lstatSync(file).isFile()) throw new Error('Invalid snapshot path');
+  const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (m.batch_id !== id || typeof m.workspace_root !== 'string' || !path.isAbsolute(m.workspace_root)) {
+    throw new Error('Invalid snapshot binding');
+  }
+  return m;
+}
+
+// Advisory only. An active writer may still own the batch lock at scan time.
+export function scanRecovery(pluginDataDir, workspaceRoot = resolveWorkspaceRoot()) {
+  const dir = path.join(resolvePluginDataDir(pluginDataDir), 'snapshots');
+  const pending = [];
+  let unreadable = 0;
+  if (fs.existsSync(dir)) {
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error('Invalid snapshots directory');
+    for (const id of fs.readdirSync(dir)) {
+      if (!id.startsWith('bat_')) continue;
+      try {
+        if (validateBatchId(id) !== id) throw new Error();
+        const m = readSnapshot(path.join(dir, id), id);
+        if (UNSETTLED_MANIFEST_STATUSES.has(m.status) && sameWorkspaceRoot(workspaceRoot, m.workspace_root)) {
+          pending.push({batch_id: id, status: m.status, action: 'INSPECT_UNDER_LOCK'});
+        }
+      } catch { unreadable++; }
+    }
+  }
+  return {pending, unreadable};
+}
+
 export function listRecentBatches(pluginDataDir = '', limit = 25, { workspaceRoot = '' } = {}) {
   const dir = getSnapshotsDir(pluginDataDir);
   const rawFilterRoot = workspaceRoot === undefined || workspaceRoot === null ? '' : String(workspaceRoot);
   const filterRoot = rawFilterRoot.trim().length > 0 ? rawFilterRoot : '';
   const entries = [];
   for (const name of fs.readdirSync(dir)) {
-    const manifestPath = path.join(dir, name, 'manifest.json');
-    if (!fs.existsSync(manifestPath)) continue;
     try {
-      const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const m = readSnapshot(path.join(dir, name), name);
       if (filterRoot && (!m?.workspace_root || !sameWorkspaceRoot(m.workspace_root, filterRoot))) {
         continue;
       }
@@ -744,7 +789,6 @@ export async function applyPatchBatch(params = {}) {
 
   let bundleId = null;
   let deltaId = null;
-  let preMeta = null;
 
   if (rawDeltaId) {
     const parsedDelta = validateDeltaId(rawDeltaId);
@@ -787,18 +831,22 @@ export async function applyPatchBatch(params = {}) {
       : '';
   const explicitWorkspaceRoot = rawExplicitWorkspace.trim().length > 0 ? rawExplicitWorkspace : '';
 
+  // H02: Bind permanently to canonical physical workspace root (preferring bundle's validated bound root)
+  let workspaceRoot;
   if (bundleId) {
-    preMeta = loadBundleMeta(bundleId, pluginDataDir);
-    if (!preMeta) {
-      throw new Error(`Bundle not found: ${bundleId}`);
-    }
-    if (explicitWorkspaceRoot && preMeta.workspace_root && !sameWorkspaceRoot(explicitWorkspaceRoot, preMeta.workspace_root)) {
-      throw new Error(`Bundle ${bundleId} does not belong to workspace "${explicitWorkspaceRoot}"`);
-    }
+    const preBound = validateBundleMainBinding({
+      bundleId,
+      pluginDataDir,
+      workspaceRoot: explicitWorkspaceRoot || null,
+      requireWorkspaceOwnership: false,
+      checkExplicitWorkspace: Boolean(explicitWorkspaceRoot),
+      allowMissingLegacyXml: true,
+      notFoundMessage: `Bundle not found: ${bundleId}`,
+    });
+    workspaceRoot = preBound.canonicalWorkspaceRoot;
+  } else {
+    workspaceRoot = resolveCanonicalWorkspaceRoot(explicitWorkspaceRoot);
   }
-
-  // H02: Bind permanently to canonical physical workspace root (preferring bundle's bound root when present)
-  const workspaceRoot = resolveCanonicalWorkspaceRoot(preMeta?.workspace_root || explicitWorkspaceRoot);
   if (rawFileEdits.length === 0) {
     return {
       status: 'NO_OP',
@@ -806,6 +854,7 @@ export async function applyPatchBatch(params = {}) {
       applied_files: [],
       failed_hunks: [],
       syntax_errors: [],
+      syntax_checks: [],
       stale_conflicts: [],
     };
   }
@@ -833,7 +882,8 @@ export async function applyPatchBatch(params = {}) {
     lockKeys.push(makeFileLockKey(abs));
   }
 
-  return await withLocks(
+  const syntaxChecks = [];
+  const batchResult = await withLocks(
     lockKeys,
     () => applyPatchBatchLocked({
       params,
@@ -842,10 +892,13 @@ export async function applyPatchBatch(params = {}) {
       deltaId,
       batchId: preallocatedBatchId,
       workspaceRoot,
+      explicitWorkspaceRoot,
       groupedByFile,
+      syntaxChecks,
     }),
     { pluginDataDir },
   );
+  return { ...batchResult, syntax_checks: syntaxChecks };
 }
 
 async function applyPatchBatchLocked({
@@ -855,14 +908,31 @@ async function applyPatchBatchLocked({
   deltaId,
   batchId: preallocatedBatchId,
   workspaceRoot,
+  explicitWorkspaceRoot,
   groupedByFile,
+  syntaxChecks,
 }) {
-  const bundleMeta = bundleId ? loadBundleMeta(bundleId, pluginDataDir) : null;
-  if (bundleId && !bundleMeta) {
-    throw new Error(`Bundle not found: ${bundleId}`);
-  }
-  if (bundleId && bundleMeta.workspace_root && !sameWorkspaceRoot(workspaceRoot, bundleMeta.workspace_root)) {
-    throw new Error(`Bundle ${bundleId} does not belong to workspace "${workspaceRoot}"`);
+  let bundleMeta = null;
+  let slicedGrants = null;
+  if (bundleId) {
+    const lockedBound = validateBundleMainBinding({
+      bundleId,
+      pluginDataDir,
+      workspaceRoot: explicitWorkspaceRoot || null,
+      requireWorkspaceOwnership: false,
+      checkExplicitWorkspace: Boolean(explicitWorkspaceRoot),
+      allowMissingLegacyXml: true,
+      notFoundMessage: `Bundle not found: ${bundleId}`,
+    });
+    if (!sameWorkspaceRoot(workspaceRoot, lockedBound.canonicalWorkspaceRoot)) {
+      throw new Error(
+        `Bundle ${bundleId} workspace binding changed before lock acquisition ("${workspaceRoot}" vs "${lockedBound.canonicalWorkspaceRoot}")`,
+      );
+    }
+    bundleMeta = lockedBound.meta;
+    if (lockedBound.isIntegrityTracked) {
+      slicedGrants = readMainGrants(lockedBound.mainXmlText, workspaceRoot, { slicesOnly: true });
+    }
   }
 
   const deltasById = new Map();
@@ -891,6 +961,7 @@ async function applyPatchBatchLocked({
   const allowPartialOnSyntaxError = params.allow_partial_on_syntax_error === true;
 
   const staleConflicts = [];
+  // Only a hunk-aware check can supply hunk_index; zero is a real first hunk.
   const failedHunks = [];
   const syntaxErrors = [];
   const unchangedFiles = [];
@@ -903,7 +974,6 @@ async function applyPatchBatchLocked({
       failedHunks.push({
         path: rel,
         entry_index: entries[0]._entryIndex,
-        hunk_index: 0,
         file_discarded: true,
         affected_entry_indices: affectedEntryIndices,
         reason: `Refusing to modify protected secret file: ${rel}`,
@@ -917,7 +987,6 @@ async function applyPatchBatchLocked({
       failedHunks.push({
         path: rel,
         entry_index: entries[0]._entryIndex,
-        hunk_index: 0,
         file_discarded: true,
         affected_entry_indices: affectedEntryIndices,
         reason: symErr.message,
@@ -936,7 +1005,6 @@ async function applyPatchBatchLocked({
       failedHunks.push({
         path: rel,
         entry_index: entries[0]._entryIndex,
-        hunk_index: 0,
         file_discarded: true,
         affected_entry_indices: affectedEntryIndices,
         reason: `Target path exists and is not a regular file: ${rel}`,
@@ -954,7 +1022,6 @@ async function applyPatchBatchLocked({
       failedHunks.push({
         path: rel,
         entry_index: invalidActionEntry._entryIndex,
-        hunk_index: 0,
         file_discarded: true,
         affected_entry_indices: affectedEntryIndices,
         reason: `Unknown action "${String(invalidActionEntry.action)}" for ${rel}`,
@@ -1062,6 +1129,60 @@ async function applyPatchBatchLocked({
       continue;
     }
 
+    const sliceGrant = slicedGrants?.get(rel) ?? null;
+    if (sliceGrant) {
+      if (actualSha !== sliceGrant.sha) {
+        staleConflicts.push({
+          path: rel,
+          expected_sha256: sliceGrant.sha,
+          actual_sha256: actualSha,
+          reason: existsOnDisk
+            ? 'File modified on disk since sliced bundle snapshot; repack before editing.'
+            : 'Expected sliced file was deleted on disk; repack before editing.',
+        });
+        continue;
+      }
+
+      if (fileDeltaEntry) {
+        const deltaEntry = entries.find((e) => typeof e.delta_id === 'string' && e.delta_id.trim()) || entries[0];
+        failedHunks.push({
+          path: rel,
+          entry_index: deltaEntry._entryIndex,
+          file_discarded: true,
+          affected_entry_indices: affectedEntryIndices,
+          reason: `Sliced file "${rel}" cannot be modified via a delta; request a fresh pack.`,
+        });
+        continue;
+      }
+
+      const disallowedEntry = entries.find(
+        (e) =>
+          entryAction(e) !== 'modify' ||
+          Boolean(e.overwrite) ||
+          (e.format || defaultFormat) !== 'selective_hashline',
+      );
+      if (disallowedEntry) {
+        const disallowedAction = entryAction(disallowedEntry);
+        const disallowedFormat = disallowedEntry.format || defaultFormat;
+        let reason;
+        if (disallowedAction !== 'modify') {
+          reason = `Sliced file "${rel}" only allows "modify" entries (got "${disallowedAction}").`;
+        } else if (Boolean(disallowedEntry.overwrite)) {
+          reason = `Sliced file "${rel}" does not allow overwrite.`;
+        } else {
+          reason = `Sliced file "${rel}" only allows selective_hashline edits (got "${disallowedFormat}").`;
+        }
+        failedHunks.push({
+          path: rel,
+          entry_index: disallowedEntry._entryIndex,
+          file_discarded: true,
+          affected_entry_indices: affectedEntryIndices,
+          reason,
+        });
+        continue;
+      }
+    }
+
     if (entries.length === 1 && entryAction(entries[0]) === 'delete') {
       if (!existsOnDisk) {
         staleConflicts.push({
@@ -1096,7 +1217,6 @@ async function applyPatchBatchLocked({
           failedHunks.push({
             path: rel,
             entry_index: entries[0]._entryIndex,
-            hunk_index: 0,
             file_discarded: true,
             affected_entry_indices: affectedEntryIndices,
             reason: `Refusing text edit on binary file: ${rel}`,
@@ -1108,7 +1228,6 @@ async function applyPatchBatchLocked({
           failedHunks.push({
             path: rel,
             entry_index: entries[0]._entryIndex,
-            hunk_index: 0,
             file_discarded: true,
             affected_entry_indices: affectedEntryIndices,
             reason: `Refusing text edit on non-UTF-8 file: ${rel}`,
@@ -1141,7 +1260,6 @@ async function applyPatchBatchLocked({
         failedHunks.push({
           path: rel,
           entry_index: entries[0]._entryIndex,
-          hunk_index: 0,
           file_discarded: true,
           affected_entry_indices: affectedEntryIndices,
           reason: `Target file not found on disk: ${rel}`,
@@ -1153,7 +1271,7 @@ async function applyPatchBatchLocked({
       for (const entry of entries) {
         const ex = extractEntryHunks(entry, entry._entryIndex);
         if (!ex.ok) {
-          extractErr = { entry_index: entry._entryIndex, hunk_index: 0, reason: ex.reason };
+          extractErr = { entry_index: entry._entryIndex, reason: ex.reason };
           break;
         }
         mergedHunks.push(...ex.hunks);
@@ -1172,6 +1290,25 @@ async function applyPatchBatchLocked({
           }),
         );
         continue;
+      }
+
+      if (sliceGrant) {
+        try {
+          assertVisibleEdits(sliceGrant, mergedHunks, originalBuf);
+        } catch (grantErr) {
+          // File-wide failures (e.g. mixed EOL) have no responsible hunk.
+          const badHunk = mergedHunks[grantErr?.hunkOffset];
+          failedHunks.push({
+            path: rel,
+            ...(Number.isInteger(badHunk?._entryIndex)
+              ? { entry_index: badHunk._entryIndex, hunk_index: badHunk._hunkIndex }
+              : {}),
+            file_discarded: true,
+            affected_entry_indices: affectedEntryIndices,
+            reason: grantErr?.message || 'Edit violates visible slice restrictions.',
+          });
+          continue;
+        }
       }
 
       const applyRes = firstFormat === 'selective_hashline'
@@ -1222,7 +1359,6 @@ async function applyPatchBatchLocked({
             failedHunks.push({
               path: rel,
               entry_index: entry._entryIndex,
-              hunk_index: 0,
               file_discarded: true,
               affected_entry_indices: affectedEntryIndices,
               reason: 'Missing required "content" string for action: "create" (pass explicit "" for an empty file).',
@@ -1257,7 +1393,6 @@ async function applyPatchBatchLocked({
           failedHunks.push({
             path: rel,
             entry_index: entry._entryIndex,
-            hunk_index: 0,
             file_discarded: true,
             affected_entry_indices: affectedEntryIndices,
             reason: `Target file not found on disk: ${rel}`,
@@ -1274,7 +1409,7 @@ async function applyPatchBatchLocked({
         if (!ex.ok) {
           failedHunks.push(
             ...buildSanitizedDiskFailures({
-              failures: [{ entry_index: entry._entryIndex, hunk_index: 0, reason: ex.reason }],
+              failures: [{ entry_index: entry._entryIndex, reason: ex.reason }],
               rel,
               entries,
               format: fmt,
@@ -1327,7 +1462,6 @@ async function applyPatchBatchLocked({
       failedHunks.push({
         path: rel,
         entry_index: entries[0]._entryIndex,
-        hunk_index: 0,
         file_discarded: true,
         affected_entry_indices: affectedEntryIndices,
         reason: 'Refusing to write [REDACTED_*] secret placeholder back to disk; keep secret lines unmodified or replace with an environment variable.',
@@ -1335,13 +1469,21 @@ async function applyPatchBatchLocked({
       continue;
     }
 
+    if (skipSyntaxCheck && workingText !== null) {
+      syntaxChecks.push({ path: rel, status: 'skipped' });
+    }
     if (!skipSyntaxCheck && workingText !== null) {
       const syn = await checkSyntaxDiff(originalText ?? '', workingText, rel);
+      syntaxChecks.push({ path: rel, status: syn.status });
       if (syn.checked && !syn.ok) {
         syntaxErrors.push({
           path: rel,
           language: syn.language,
-          errors: redactSyntaxErrorsFromSource(syn.introducedErrors, workingText, secretFragments),
+          // New line positions cannot be mapped safely to original visible slices.
+          errors: sliceGrant
+            ? syn.introducedErrors.map(({ type, nodeType, line, column, spanLines }) =>
+                ({ type, nodeType, line, column, spanLines, snippet: '' }))
+            : redactSyntaxErrorsFromSource(syn.introducedErrors, workingText, secretFragments),
         });
         continue;
       }
@@ -1350,10 +1492,9 @@ async function applyPatchBatchLocked({
           path: rel,
           language: syn.language,
           errors: [{
+            // An internal parser failure has no source coordinates.
             type: 'PARSER_ERROR',
-            line: 1,
-            column: 1,
-            snippet: scrubKnownSecrets(syn.error || 'Tree-sitter parse failure', secretFragments),
+            snippet: sliceGrant ? '' : scrubKnownSecrets(syn.error || 'Tree-sitter parse failure', secretFragments),
           }],
         });
         continue;
@@ -1457,6 +1598,15 @@ async function applyPatchBatchLocked({
     };
   }
 
+  if (params[REVIEW]) {
+    const chain = validateBundleChainLocked({bundleId,pluginDataDir,workspaceRoot,requireWorkspaceOwnership:true});
+    if (!chain.isIntegrityTracked || chain.mainXmlSha256 !== params[REVIEW].pin ||
+        chain.deltaPointers.some(d=>!d.repair_ticket) || syntaxChecks.length !== groupedByFile.size ||
+        preparedPlans.length !== groupedByFile.size || syntaxChecks.some(row=>row.status !== 'ok')) {
+      throw new Error('Reviewed inputs or syntax coverage changed before commit');
+    }
+    params[REVIEW].recheck();
+  }
   const recheckConflicts = [];
   for (const plan of preparedPlans) {
     const conflict = verifyPlanPreconditionSync(workspaceRoot, plan);
@@ -1862,7 +2012,9 @@ function isAtAfterState(entry, existsNow, currentBuf, currentMode) {
   }
   if (!existsNow || !currentBuf || !entry.after_sha256) return false;
   if (sha256Buffer(currentBuf) !== entry.after_sha256) return false;
-  if (process.platform !== 'win32' && Number.isInteger(entry.after_mode) && currentMode !== entry.after_mode) {
+  // A crash just after rename may precede recording after_mode. Edits preserve the prior mode.
+  const expectedMode = entry.after_mode ?? (entry.existed_before ? entry.before_mode : null);
+  if (process.platform !== 'win32' && Number.isInteger(expectedMode) && currentMode !== expectedMode) {
     return false;
   }
   return true;
@@ -1875,6 +2027,9 @@ export async function rollbackPatch(params = {}) {
   const rawBatchId = String(params.batch_id || '').trim();
   if (!rawBatchId) throw new Error('batch_id is required for rollback_patch');
   const batchId = validateBatchId(rawBatchId);
+  const recovery = params.recovery;
+  if (recovery !== undefined && !['inspect', 'recover'].includes(recovery)) throw new Error('Invalid recovery mode');
+  if (recovery && (!params.workspace_root || params.force)) throw new Error('Recovery requires a workspace and forbids force');
   const force = params.force === true;
   const pluginDataDir = resolvePluginDataDir(params.plugin_data_dir);
 
@@ -1893,9 +2048,23 @@ export async function rollbackPatch(params = {}) {
           : '';
       const explicitWorkspaceRoot = rawExplicitWorkspace.trim().length > 0 ? rawExplicitWorkspace : '';
 
-      const initialManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const initialManifest = readSnapshot(snapDir, batchId);
+      if (path.relative(initialManifest.workspace_root,resolveCanonicalWorkspaceRoot(initialManifest.workspace_root)) !== '') {
+        throw new Error('Snapshot workspace has been redirected');
+      }
+      if (recovery && !UNSETTLED_MANIFEST_STATUSES.has(initialManifest.status) && initialManifest.status !== 'ROLLED_BACK') {
+        throw new Error('Not an interrupted batch');
+      }
       if (explicitWorkspaceRoot && (!initialManifest.workspace_root || !sameWorkspaceRoot(explicitWorkspaceRoot, initialManifest.workspace_root))) {
         throw new Error(`Snapshot batch ${batchId} does not belong to workspace "${explicitWorkspaceRoot}"`);
+      }
+      if (recovery && initialManifest.status === 'PREPARED') {
+        if (![initialManifest.committed_files,initialManifest.reverted_files].every(a=>Array.isArray(a) && !a.length) ||
+            initialManifest.in_progress_file !== null) throw new Error('Ambiguous prepared state');
+        if (recovery === 'inspect') return {status:'NO_WRITES', batch_id:batchId};
+        atomicWriteJson(manifestPath, {...initialManifest, status:'ROLLED_BACK', rolled_back:true,
+          rolled_back_at:new Date().toISOString(), recovery_action:'DISCARD_PREPARED'});
+        return {status:'RESTORED', batch_id:batchId, restored_files:[], removed_created_files:[]};
       }
       const initialScope = selectRollbackScope(initialManifest, batchId);
 
@@ -1928,7 +2097,10 @@ export async function rollbackPatch(params = {}) {
       return await withLocks(
         subLockKeys,
         async () => {
-          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const manifest = readSnapshot(snapDir, batchId);
+          if (recovery && JSON.stringify(initialManifest) !== JSON.stringify(manifest)) {
+            throw new Error('Snapshot changed during recovery');
+          }
           if (explicitWorkspaceRoot && (!manifest.workspace_root || !sameWorkspaceRoot(explicitWorkspaceRoot, manifest.workspace_root))) {
             throw new Error(`Snapshot batch ${batchId} does not belong to workspace "${explicitWorkspaceRoot}"`);
           }
@@ -1962,6 +2134,17 @@ export async function rollbackPatch(params = {}) {
           }
 
           for (const entry of scope.entries) {
+            if (recovery) {
+              const digest = v=>typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+              if (typeof entry.existed_before !== 'boolean' ||
+                  (entry.existed_before && (!digest(entry.before_sha256) || !isSafeBackupName(entry.backup_file))) ||
+                  (entry.action !== 'delete' && !digest(entry.after_sha256)) ||
+                  (!entry.existed_before && (entry.action !== 'create' || entry.before_sha256 != null || entry.backup_file != null)) ||
+                  (process.platform !== 'win32' && !Number.isInteger(entry.existed_before ? entry.before_mode : entry.after_mode) &&
+                    (entry.existed_before || scope.committedSet.has(entry.path)))) {
+                throw new Error('Incomplete interrupted snapshot; inspect manually');
+              }
+            }
             const abs = resolveInsideWorkspace(workspaceRoot, entry.path);
             assertNotSymlinkTarget(workspaceRoot, abs);
 
@@ -2076,7 +2259,8 @@ export async function rollbackPatch(params = {}) {
                 throw new Error(`Invalid backup reference in snapshot ${batchId}: ${String(entry.backup_file)}`);
               }
               const bakPath = path.join(snapDir, 'files', entry.backup_file);
-              if (!fs.existsSync(bakPath)) {
+              if (!fs.lstatSync(path.dirname(bakPath), {throwIfNoEntry:false})?.isDirectory() ||
+                  !fs.lstatSync(bakPath, {throwIfNoEntry:false})?.isFile()) {
                 throw new Error(`Missing backup file in snapshot ${batchId}: ${entry.backup_file}`);
               }
               bakBuf = fs.readFileSync(bakPath);
@@ -2100,12 +2284,20 @@ export async function rollbackPatch(params = {}) {
               conflicts,
               restored_files: [],
               removed_created_files: [],
+              ...(scope.interruptedMode ? { interrupted: true } : {}),
               hint: scope.interruptedMode
                 ? 'Interrupted batch contains files whose ownership or state cannot be confirmed; inspect manually.'
                 : 'Pass force: true to overwrite post-patch changes.',
             };
           }
 
+          if (recovery && keptExternalConflicts.length) {
+            return {status:'MODIFIED_SINCE_BATCH', batch_id:batchId, conflicts:keptExternalConflicts};
+          }
+          if (recovery === 'inspect') {
+            return {status:'RECOVERABLE', batch_id:batchId, restore_count:validatedOps.length,
+              already_restored:verifiedRevertedSet.size};
+          }
           if (validatedOps.length === 0) {
             if (keptExternalConflicts.length > 0) {
               return {

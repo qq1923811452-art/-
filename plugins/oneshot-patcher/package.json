@@ -10,7 +10,7 @@
   "scripts": {
     "build:ui": "node ui/build-ui.mjs",
     "start": "node server/index.mjs",
-    "test": "node --test --test-concurrency=1 test/packer.test.mjs test/applier.test.mjs test/hooks.test.mjs test/mcp-protocol.test.mjs test/regression.test.mjs test/real-repo.test.mjs"
+    "test": "node --test --test-concurrency=1 test/packer.test.mjs test/applier.test.mjs test/hooks.test.mjs test/mcp-protocol.test.mjs test/regression.test.mjs test/host.test.mjs test/recovery.test.mjs test/graph.test.mjs test/real-repo.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",

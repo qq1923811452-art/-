@@ -107,7 +107,33 @@ export function resolvePluginDataDir(explicitDir = '') {
   return fallback;
 }
 
+// A fixed editor pins a physical directory at process startup, not just a default path.
+function pinWorkspace() {
+  const policy = process.env.ONESHOT_WORKSPACE_POLICY || 'dynamic';
+  if (policy === 'dynamic') return null;
+  const root = process.env.ONESHOT_WORKSPACE_ROOT;
+  if (policy !== 'fixed' || !root || !path.isAbsolute(root)) {
+    throw new Error('Fixed workspace requires an absolute ONESHOT_WORKSPACE_ROOT and a valid policy');
+  }
+  const real = fs.realpathSync(root);
+  const st = fs.statSync(real, { bigint: true });
+  if (!st.isDirectory()) throw new Error('Fixed workspace must be a directory');
+  return { real, dev: st.dev, ino: st.ino };
+}
+
+const fixed = pinWorkspace();
+
+function checkWorkspace(request) {
+  const real = fs.realpathSync(request);
+  const st = fs.statSync(real, { bigint: true });
+  if (path.relative(fixed.real, real) || !st.isDirectory() || st.dev !== fixed.dev || st.ino !== fixed.ino) {
+    throw new Error('Request is outside the fixed physical workspace or the directory was replaced');
+  }
+  return fixed.real;
+}
+
 export function resolveWorkspaceRoot(explicitRoot = '') {
+  if (fixed) return checkWorkspace(explicitRoot?.trim() ? explicitRoot : fixed.real);
   const candidates = [explicitRoot, process.env.ONESHOT_WORKSPACE_ROOT, process.cwd()];
   for (const raw of candidates) {
     if (raw === undefined || raw === null) continue;
@@ -131,6 +157,10 @@ export function sameWorkspaceRoot(a, b) {
   const sa = a === undefined || a === null ? '' : String(a);
   const sb = b === undefined || b === null ? '' : String(b);
   if (sa.trim().length === 0 || sb.trim().length === 0) return false;
+  // Filtering mixed history must skip (not resolve or adopt) foreign entries.
+  if (fixed) {
+    try { return checkWorkspace(sa) === checkWorkspace(sb); } catch { return false; }
+  }
   const ra = resolveCanonicalWorkspaceRoot(sa);
   const rb = resolveCanonicalWorkspaceRoot(sb);
   return process.platform === 'win32'
@@ -225,6 +255,7 @@ export function toPosixRel(workspaceRoot, absOrRelPath) {
 }
 
 export function resolveInsideWorkspace(workspaceRoot, filePath) {
+  if (fixed) checkWorkspace(workspaceRoot);
   const absRoot = path.resolve(workspaceRoot);
   const realRoot = safeRealpath(absRoot);
 
@@ -267,6 +298,7 @@ export function resolveInsideWorkspace(workspaceRoot, filePath) {
  * or followed unexpectedly.
  */
 export function assertNotSymlinkTarget(workspaceRoot, absTarget) {
+  if (fixed) checkWorkspace(workspaceRoot);
   const realRoot = safeRealpath(path.resolve(workspaceRoot));
   const rel = path.relative(realRoot, absTarget);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {

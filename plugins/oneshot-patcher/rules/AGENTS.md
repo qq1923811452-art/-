@@ -1,5 +1,12 @@
 # OneShot Patcher
 
-Only active when running `/oneshot-patch` or reading an `<oneshot_bundle>`:
-- Never guess folded `<file tier="skeleton">` bodies; expand via `pack_context(append_to_bundle_id=..., need_files=[...])` (append-only to keep KV cache).
-- Pass `bundle_id` to `apply_patch_batch`; on `PARTIAL_FAIL`, delegate only `failed_hunks` to `patch-fixer`.
+Only for OneShot work:
+
+- Discover the active editor or strict verifier. Never cross from staging to writing.
+- On attach, restart or compression, resume by ID and workspace only. Require
+  a verified chain. Read main then ordered deltas; for a retained verified
+  prefix read just its new tail. Missing context or drift requires a repack.
+- Respect each file's format, original lines and visible segments. Skeletons,
+  folded gaps, redactions and repair deltas are not write grants.
+- Report dry run, staging, syntax, tests and commits separately. Never grant
+  approval, force rollback, guess anchors or bypass a refusal with another tool.

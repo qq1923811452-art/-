@@ -75,6 +75,18 @@ test('End-to-end stdio MCP server exposes core tools, app-only UI tools, ui:// r
     assert.equal(packed.edit_format, 'selective_hashline');
 
     const anchor2 = `2:${lineHash2('  return n * n;')}`;
+    const refused = await client.callTool({
+      name: 'apply_patch_batch',
+      arguments: {
+        bundle_id: packed.bundle_id, dry_run: true,
+        edits: [{ path: 'math.js', hunks: [{ start_anchor: anchor2, replacement: '  const a = ;' }] }],
+      },
+    });
+    assert.deepEqual(JSON.parse(refused.content[0].text), refused.structuredContent);
+    assert.equal(refused.structuredContent.status, 'SYNTAX_ERROR');
+    assert.deepEqual(refused.structuredContent.syntax_checks, [{ path: 'math.js', status: 'syntax_error' }]);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), orig);
+
     const applyCall = await client.callTool({
       name: 'apply_patch_batch',
       arguments: {
@@ -89,6 +101,8 @@ test('End-to-end stdio MCP server exposes core tools, app-only UI tools, ui:// r
       },
     });
     const applied = JSON.parse(applyCall.content[0].text);
+    assert.deepEqual(applied, applyCall.structuredContent);
+    assert.deepEqual(applied.syntax_checks, [{ path: 'math.js', status: 'ok' }]);
     assert.equal(applied.status, 'SUCCESS');
     assert.match(fs.readFileSync(targetFile, 'utf8'), /n \* n \* n/);
 

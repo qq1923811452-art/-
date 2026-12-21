@@ -10,7 +10,7 @@ import { normalizeToLf } from '../server/lib/paths.mjs';
 
 const REAL_REPO = String(process.env.ONESHOT_REAL_REPO || '').trim();
 
-test('Real-repo verification on Mistbell Tavern (890-file Kotlin/Android repo, non-destructive)', async (t) => {
+test('Real-repo verification on Mistbell Tavern (Kotlin/Android, non-destructive)', async (t) => {
   if (!REAL_REPO || !fs.existsSync(REAL_REPO)) {
     t.skip(
       REAL_REPO

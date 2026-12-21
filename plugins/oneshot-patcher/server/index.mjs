@@ -11,7 +11,7 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import { listSavedBundles, packContext } from './lib/packer.mjs';
-import { applyPatchBatch, listRecentBatches, rollbackPatch } from './lib/applier.mjs';
+import { applyPatchBatch, listRecentBatches, rollbackPatch, scanRecovery } from './lib/applier.mjs';
 import { isMainModule, resolvePluginDataDir, resolveWorkspaceRoot } from './lib/paths.mjs';
 import { redactErrorMessage } from './lib/secrets.mjs';
 
@@ -47,9 +47,11 @@ function errorToolResult(err) {
 }
 
 export function createOneShotServer() {
+  const ui = process.env.ONESHOT_UI_MODE || 'enabled';
+  if (!['disabled','enabled'].includes(ui)) throw new Error('Invalid ONESHOT_UI_MODE');
   const server = new McpServer(
     { name: 'oneshot-patcher', version: '1.1.0' },
-    { capabilities: { tools: {}, resources: {} } },
+    { capabilities: ui === 'disabled' ? { tools: {} } : { tools: {}, resources: {} } },
   );
 
   // ===========================================================================
@@ -61,9 +63,10 @@ export function createOneShotServer() {
     {
       title: 'Pack Context (0-Token Engine)',
       description:
-        '0-token context engine: discover candidate files via ripgrep + PageRank repo map, pack tiered XML bundle (Tier 1 full/Hashline + Tier 2 Tree-sitter skeletons) to disk, or append immutable delta files.',
-      inputSchema: z.object({
-        mode: z.enum(['discover', 'pack', 'append_delta']).optional(),
+        '0-token context engine: discover candidate files via ripgrep + PageRank repo map, pack tiered XML bundle (Tier 1 full/Hashline + Tier 2 Tree-sitter skeletons) to disk, append immutable delta files, or resume and verify an existing local bundle/delta chain (read-only).',
+      inputSchema: z.strictObject({
+        mode: z.enum(['discover', 'pack', 'append_delta', 'resume']).optional(),
+        bundle_id: z.string().optional(),
         workspace_root: z.string().optional(),
         query: z.string().optional(),
         queries: z.array(z.string()).optional(),
@@ -158,7 +161,8 @@ export function createOneShotServer() {
     },
     async (args) => {
       try {
-        const result = await rollbackPatch(args || {});
+        const result = await rollbackPatch(process.env.ONESHOT_WORKSPACE_POLICY === 'fixed'
+          ? {...args, workspace_root: resolveWorkspaceRoot()} : args);
         return jsonToolResult(result);
       } catch (err) {
         return errorToolResult(err);
@@ -166,6 +170,7 @@ export function createOneShotServer() {
     },
   );
 
+  if (ui === 'disabled') return server;
   // ===========================================================================
   // INTERACTIVE MCP APP ENTRYPOINT (Side Pane & Global Sidebar)
   // ===========================================================================
@@ -401,6 +406,13 @@ export function createOneShotServer() {
 }
 
 if (isMainModule(import.meta.url)) {
+  try {
+    const {pending, unreadable} = scanRecovery();
+    if (pending.length || unreadable) console.error(JSON.stringify({
+      event:'oneshot_recovery', pending:pending.slice(0,20), total:pending.length,
+      unreadable, hint:'Inspect with recover.mjs before recovery. No files restored.',
+    }));
+  } catch { console.error('OneShot snapshot scan unavailable; inspect private state manually.'); }
   const server = createOneShotServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);

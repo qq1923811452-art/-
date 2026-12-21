@@ -17,6 +17,7 @@ import {
   resolveWorkspaceRoot,
   sameWorkspaceRoot,
   sha256Buffer,
+  sha256Text,
   toPosixRel,
   validateBundleId,
 } from './paths.mjs';
@@ -25,6 +26,7 @@ import { isBlockedSecretFile, redactSecrets } from './secrets.mjs';
 import { listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches } from './ripgrep.mjs';
 import { encodeSelectiveHashline, encodeSelectiveHashlineLines } from './hashline.mjs';
 import {
+  analyzeFileAst,
   buildDependencyGraphAndRepoMap,
   detectLanguage,
   findSymbolLineRange,
@@ -36,6 +38,11 @@ const DEFAULT_SOFT_WARN_TOKENS = Number(process.env.SOFT_WARN_TOKENS || 50000);
 const DEFAULT_SERVER_HARD_CAP_TOKENS = 85000;
 const HASHLINE_MAX_TARGET_LINES = Number(process.env.HASHLINE_MAX_TARGET_LINES || 2000);
 const DEFAULT_MAX_SOURCE_FILE_BYTES = 4 * 1024 * 1024; // 4 MB safety guard against huge generated files
+const INTEGRITY_VERSION = 1;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const RESUME_ALLOWED_PARAMS = new Set(['mode', 'bundle_id', 'workspace_root', 'plugin_data_dir']);
+const REPAIR = Symbol('local repair');
+const SUPPORTED_EDIT_FORMATS = new Set(['selective_hashline', 'search_replace']);
 
 function resolveServerHardCapTokens() {
   const envCap = Number(process.env.HARD_CAP_TOKENS);
@@ -320,14 +327,76 @@ function sliceTextByRanges(text, ranges) {
   return out;
 }
 
-function countEffectiveLines(file, ranges) {
-  if (!ranges || ranges.length === 0) return file.lineCount;
+function countSlicedLines(sliced) {
   let total = 0;
-  for (const rawRange of ranges) {
-    const norm = normalizeExplicitRange(rawRange, file.lineCount);
-    if (norm) total += norm[1] - norm[0] + 1;
+  for (const seg of sliced) {
+    total += seg.lines.length;
   }
-  return total > 0 ? total : file.lineCount;
+  return total;
+}
+
+function mergeLineRanges(ranges) {
+  if (!Array.isArray(ranges) || ranges.length === 0) return [];
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [[sorted[0][0], sorted[0][1]]];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i];
+    const last = merged[merged.length - 1];
+    if (s <= last[1] + 1) {
+      last[1] = Math.max(last[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  return merged;
+}
+
+function resolveEditableFileFormat(formatMode, shownLineCount, fallbackFormat = 'selective_hashline') {
+  if (formatMode === 'auto') {
+    return shownLineCount > HASHLINE_MAX_TARGET_LINES ? 'search_replace' : 'selective_hashline';
+  }
+  if (isSupportedEditFormat(formatMode)) {
+    return formatMode;
+  }
+  return isSupportedEditFormat(fallbackFormat) ? fallbackFormat : 'selective_hashline';
+}
+
+function summarizeEditableFormats(formatsIterable, fallbackFormat = 'selective_hashline') {
+  const seen = new Set();
+  for (const fmt of formatsIterable) {
+    if (isSupportedEditFormat(fmt)) {
+      seen.add(fmt);
+    }
+  }
+  if (seen.size === 0) {
+    return {
+      editFormat: isSupportedEditFormat(fallbackFormat) ? fallbackFormat : 'selective_hashline',
+      mixed: false,
+    };
+  }
+  if (seen.size === 1) {
+    return {
+      editFormat: [...seen][0],
+      mixed: false,
+    };
+  }
+  return {
+    editFormat: 'search_replace',
+    mixed: true,
+  };
+}
+
+function summarizeRenderedTargetFormats(renderedTargets, fallbackFormat = 'selective_hashline') {
+  return summarizeEditableFormats(
+    renderedTargets
+      .filter((item) => item.tier === 'editable')
+      .map((item) => item.editFormat),
+    fallbackFormat,
+  );
+}
+
+function buildMixedFormatWarning(scope = 'bundle') {
+  return `Mixed editable formats in ${scope} (selective_hashline and search_replace); root edit_format defaults to "search_replace". Specify edits[].format matching each <file> tag's format attribute.`;
 }
 
 /**
@@ -356,8 +425,12 @@ function parseNeedSpec(spec) {
   return { filePath: s, lineRange: null, symbol: null };
 }
 
+function resolveBundlesDirPath(pluginDataDir = '') {
+  return path.resolve(path.join(resolvePluginDataDir(pluginDataDir), 'bundles'));
+}
+
 export function getBundlesDir(pluginDataDir = '') {
-  const dir = path.join(resolvePluginDataDir(pluginDataDir), 'bundles');
+  const dir = resolveBundlesDirPath(pluginDataDir);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -372,6 +445,590 @@ export function loadBundleMeta(bundleId, pluginDataDir = '') {
   const metaPath = path.join(getBundlesDir(pluginDataDir), `${validId}.meta.json`);
   if (!fs.existsSync(metaPath)) return null;
   return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+}
+
+function xmlAttrUnescape(str) {
+  return String(str ?? '').replace(
+    /&(?:#(\d+)|#x([0-9a-fA-F]+)|(quot|apos|lt|gt|amp));/g,
+    (match, dec, hex, named) => {
+      if (dec !== undefined) {
+        const cp = Number(dec);
+        return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (hex !== undefined) {
+        const cp = parseInt(hex, 16);
+        return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (named === 'quot') return '"';
+      if (named === 'apos') return "'";
+      if (named === 'lt') return '<';
+      if (named === 'gt') return '>';
+      if (named === 'amp') return '&';
+      return match;
+    },
+  );
+}
+
+function parseXmlRootStartTag(xmlText, expectedTag, label) {
+  const trimmed = String(xmlText ?? '').trim();
+  const openMatch = trimmed.match(/^<([A-Za-z_][A-Za-z0-9_.:-]*)(\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/);
+  if (!openMatch) {
+    throw new Error(`Invalid XML root element in ${label}: expected <${expectedTag}>`);
+  }
+  const tagName = openMatch[1];
+  if (tagName !== expectedTag) {
+    throw new Error(`Unexpected XML root <${tagName}> in ${label}: expected <${expectedTag}>`);
+  }
+  const rawAttrStr = openMatch[2] || '';
+  if (rawAttrStr.trim().endsWith('/')) {
+    throw new Error(`Invalid self-closing root <${expectedTag}/> in ${label}`);
+  }
+  const closeTag = `</${expectedTag}>`;
+  if (!trimmed.endsWith(closeTag)) {
+    throw new Error(`Truncated or mismatched closing tag in ${label}: expected ${closeTag}`);
+  }
+  const attrs = Object.create(null);
+  const attrRe = /\s+([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let lastIndex = 0;
+  let m;
+  while ((m = attrRe.exec(rawAttrStr)) !== null) {
+    if (rawAttrStr.slice(lastIndex, m.index).trim() !== '') {
+      throw new Error(`Malformed attribute syntax in <${expectedTag}> of ${label}`);
+    }
+    const key = m[1];
+    if (Object.prototype.hasOwnProperty.call(attrs, key)) {
+      throw new Error(`Duplicate attribute "${key}" in <${expectedTag}> of ${label}`);
+    }
+    attrs[key] = xmlAttrUnescape(m[2] !== undefined ? m[2] : m[3]);
+    lastIndex = attrRe.lastIndex;
+  }
+  if (rawAttrStr.slice(lastIndex).trim() !== '') {
+    throw new Error(`Malformed trailing attribute syntax in <${expectedTag}> of ${label}`);
+  }
+  return attrs;
+}
+
+function appendFramedField(chunks, value) {
+  const buf = Buffer.from(String(value), 'utf8');
+  chunks.push(Buffer.from(`${buf.length}:`, 'ascii'));
+  chunks.push(buf);
+  chunks.push(Buffer.from('\n', 'ascii'));
+}
+
+export function computeContextFingerprint({
+  bundleId,
+  bundleXmlSha256,
+  deltas = [],
+  integrityVersion = INTEGRITY_VERSION,
+}) {
+  if (!Number.isSafeInteger(integrityVersion) || integrityVersion < 1) {
+    throw new Error(`Invalid integrity_version: ${integrityVersion}`);
+  }
+  if (typeof bundleId !== 'string' || !bundleId) {
+    throw new Error('Cannot compute context_fingerprint without bundleId');
+  }
+  if (typeof bundleXmlSha256 !== 'string' || !SHA256_HEX_RE.test(bundleXmlSha256)) {
+    throw new Error(`Invalid bundle_xml_sha256 for bundle ${bundleId}`);
+  }
+  if (!Array.isArray(deltas)) {
+    throw new Error(`Invalid deltas array while computing context_fingerprint for ${bundleId}`);
+  }
+
+  const chunks = [];
+  appendFramedField(chunks, 'oneshot-context-fingerprint');
+  appendFramedField(chunks, String(integrityVersion));
+  appendFramedField(chunks, String(deltas.length));
+  appendFramedField(chunks, 'bundle');
+  appendFramedField(chunks, '0');
+  appendFramedField(chunks, bundleId);
+  appendFramedField(chunks, bundleXmlSha256);
+
+  for (let i = 0; i < deltas.length; i++) {
+    const delta = deltas[i];
+    const deltaId = delta?.delta_id;
+    const deltaXmlSha256 = delta?.xml_sha256;
+    if (typeof deltaId !== 'string' || !deltaId) {
+      throw new Error(`Invalid delta_id at index ${i} while computing context_fingerprint for ${bundleId}`);
+    }
+    if (typeof deltaXmlSha256 !== 'string' || !SHA256_HEX_RE.test(deltaXmlSha256)) {
+      throw new Error(`Invalid xml_sha256 for delta ${deltaId}`);
+    }
+    appendFramedField(chunks, 'delta');
+    appendFramedField(chunks, String(i + 1));
+    appendFramedField(chunks, deltaId);
+    appendFramedField(chunks, deltaXmlSha256);
+  }
+
+  return sha256Buffer(Buffer.concat(chunks));
+}
+
+function readRegularNonSymlinkBuffer(
+  filePath,
+  label,
+  { notFoundMessage = '', allowMissing = false } = {},
+) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      if (allowMissing) return null;
+      throw new Error(notFoundMessage || `Missing ${label}: ${filePath}`);
+    }
+    throw new Error(`Unable to stat ${label}: ${err?.message || err}`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for ${label}: ${filePath}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Expected regular file for ${label}: ${filePath}`);
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(filePath, openFlags);
+    const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile()) {
+      throw new Error(`Expected regular file for ${label}: ${filePath}`);
+    }
+    return fs.readFileSync(fd);
+  } catch (err) {
+    if (err && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
+      throw new Error(`Refusing symlink for ${label}: ${filePath}`);
+    }
+    if (err && err.code === 'ENOENT') {
+      if (allowMissing) return null;
+      throw new Error(notFoundMessage || `Missing ${label}: ${filePath}`);
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function validateOrderedDeltaRecords(baseId, rawDeltas) {
+  if (rawDeltas !== undefined && !Array.isArray(rawDeltas)) {
+    throw new Error(`Invalid deltas metadata for bundle ${baseId}: expected an array`);
+  }
+  const existingDeltas = rawDeltas === undefined ? [] : rawDeltas;
+  let lastSeq = 0;
+  if (existingDeltas.length > 0) {
+    const deltaPrefix = `${baseId}-delta-`;
+    for (let i = 0; i < existingDeltas.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(existingDeltas, i)) {
+        throw new Error(`Invalid delta record at index ${i} for bundle ${baseId}`);
+      }
+      const record = existingDeltas[i];
+      if (
+        record === null ||
+        typeof record !== 'object' ||
+        Array.isArray(record) ||
+        !Object.prototype.hasOwnProperty.call(record, 'delta_id') ||
+        typeof record.delta_id !== 'string'
+      ) {
+        throw new Error(`Invalid delta record at index ${i} for bundle ${baseId}`);
+      }
+      const rawDeltaId = record.delta_id;
+      if (!rawDeltaId.startsWith(deltaPrefix)) {
+        throw new Error(`Invalid delta_id "${rawDeltaId}" at index ${i} for bundle ${baseId}`);
+      }
+      const seqStr = rawDeltaId.slice(deltaPrefix.length);
+      if (!/^[1-9][0-9]*$/.test(seqStr)) {
+        throw new Error(`Invalid delta_id "${rawDeltaId}" at index ${i} for bundle ${baseId}`);
+      }
+      const seq = Number(seqStr);
+      if (!Number.isSafeInteger(seq) || seq < 1 || `${deltaPrefix}${seq}` !== rawDeltaId) {
+        throw new Error(`Invalid delta_id "${rawDeltaId}" at index ${i} for bundle ${baseId}`);
+      }
+      if (seq <= lastSeq) {
+        throw new Error(
+          `Out-of-order or duplicate delta_id "${rawDeltaId}" at index ${i} for bundle ${baseId}`,
+        );
+      }
+      lastSeq = seq;
+    }
+  }
+  return { deltas: existingDeltas, lastSeq };
+}
+
+function isSupportedEditFormat(value) {
+  return typeof value === 'string' && SUPPORTED_EDIT_FORMATS.has(value);
+}
+
+function assertValidBoundWorkspaceRoot(rawRoot, label, attrName = 'workspace_root') {
+  if (typeof rawRoot !== 'string' || rawRoot.trim().length === 0) {
+    throw new Error(`Missing or blank ${attrName} in ${label}`);
+  }
+  if (rawRoot.includes('\0') || !path.isAbsolute(rawRoot)) {
+    throw new Error(`Invalid non-absolute ${attrName} "${rawRoot}" in ${label}`);
+  }
+  return rawRoot;
+}
+
+export function validateBundleMainBinding({
+  bundleId,
+  pluginDataDir = '',
+  workspaceRoot = null,
+  requireWorkspaceOwnership = false,
+  checkExplicitWorkspace = false,
+  allowMissingLegacyXml = false,
+  notFoundMessage = '',
+}) {
+  const validId = validateBundleId(bundleId);
+  const missingBundleMsg = notFoundMessage || `Bundle not found for bundle_id="${validId}"`;
+  const bundlesDir = resolveBundlesDirPath(pluginDataDir);
+
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(bundlesDir);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error(missingBundleMsg);
+    }
+    throw new Error(`Unable to stat bundles directory: ${err?.message || err}`);
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory bundles path: ${bundlesDir}`);
+  }
+
+  const metaPath = path.join(bundlesDir, `${validId}.meta.json`);
+  if (path.dirname(metaPath) !== bundlesDir) {
+    throw new Error(`Derived metadata path escapes bundles directory for ${validId}`);
+  }
+  const metaBuf = readRegularNonSymlinkBuffer(metaPath, `bundle metadata for ${validId}`, {
+    notFoundMessage: missingBundleMsg,
+  });
+
+  let meta;
+  try {
+    meta = JSON.parse(metaBuf.toString('utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON metadata for bundle ${validId}: ${err?.message || err}`);
+  }
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+    throw new Error(`Invalid metadata object for bundle ${validId}`);
+  }
+  if (meta.bundle_id !== validId) {
+    throw new Error(
+      `Bundle metadata bundle_id "${meta.bundle_id}" does not match requested bundle_id "${validId}"`,
+    );
+  }
+
+  const metaWorkspaceRoot = assertValidBoundWorkspaceRoot(
+    meta.workspace_root,
+    `metadata for bundle ${validId}`,
+    'workspace_root',
+  );
+
+  if (meta.edit_format !== undefined && !isSupportedEditFormat(meta.edit_format)) {
+    throw new Error(`Invalid edit_format "${String(meta.edit_format)}" in metadata for bundle ${validId}`);
+  }
+
+  const hasIntegrityVersion = meta.integrity_version !== undefined;
+  const hasMainXmlSha = meta.bundle_xml_sha256 !== undefined;
+  const hasFingerprint = meta.context_fingerprint !== undefined;
+  const isIntegrityTracked = hasIntegrityVersion || hasMainXmlSha || hasFingerprint;
+
+  if (isIntegrityTracked) {
+    if (meta.integrity_version !== INTEGRITY_VERSION) {
+      throw new Error(
+        `Invalid or unsupported integrity_version (${String(meta.integrity_version)}) for bundle ${validId}`,
+      );
+    }
+    if (typeof meta.bundle_xml_sha256 !== 'string' || !SHA256_HEX_RE.test(meta.bundle_xml_sha256)) {
+      throw new Error(`Invalid or missing bundle_xml_sha256 for bundle ${validId}`);
+    }
+    if (typeof meta.context_fingerprint !== 'string' || !SHA256_HEX_RE.test(meta.context_fingerprint)) {
+      throw new Error(`Invalid or missing context_fingerprint for bundle ${validId}`);
+    }
+  }
+
+  const hasAnyDeltaXmlDigest =
+    Array.isArray(meta.deltas) &&
+    meta.deltas.some((d) => d && typeof d === 'object' && d.xml_sha256 !== undefined);
+
+  // Derive main XML path strictly from validated ID under bundlesDir (never trust meta paths)
+  const mainXmlPath = path.join(bundlesDir, `${validId}.xml`);
+  if (path.dirname(mainXmlPath) !== bundlesDir) {
+    throw new Error(`Derived bundle XML path escapes bundles directory for ${validId}`);
+  }
+  const allowMissingMainXml =
+    Boolean(allowMissingLegacyXml) && !isIntegrityTracked && !hasAnyDeltaXmlDigest;
+  const mainXmlBuf = readRegularNonSymlinkBuffer(mainXmlPath, `main bundle XML for ${validId}`, {
+    allowMissing: allowMissingMainXml,
+  });
+
+  let mainXmlText = null;
+  let mainAttrs = null;
+  let boundWorkspaceRoot = metaWorkspaceRoot;
+
+  if (mainXmlBuf !== null) {
+    mainXmlText = mainXmlBuf.toString('utf8');
+    mainAttrs = parseXmlRootStartTag(mainXmlText, 'oneshot_bundle', `main bundle XML for ${validId}`);
+    if (mainAttrs.bundle_id !== validId) {
+      throw new Error(
+        `Main bundle XML root bundle_id "${mainAttrs.bundle_id || ''}" does not match "${validId}"`,
+      );
+    }
+    if (
+      meta.edit_format &&
+      mainAttrs.edit_format !== undefined &&
+      meta.edit_format !== mainAttrs.edit_format
+    ) {
+      throw new Error(
+        `Main bundle XML edit_format "${mainAttrs.edit_format}" does not match metadata "${meta.edit_format}" for ${validId}`,
+      );
+    }
+    if (isIntegrityTracked) {
+      const actualMainSha = sha256Buffer(mainXmlBuf);
+      if (actualMainSha !== meta.bundle_xml_sha256) {
+        throw new Error(
+          `Main bundle XML integrity check failed for ${validId}: expected sha256 ${meta.bundle_xml_sha256}, got ${actualMainSha}`,
+        );
+      }
+    }
+    const xmlWorkspaceRoot = assertValidBoundWorkspaceRoot(
+      mainAttrs.workspace,
+      `main bundle XML for ${validId}`,
+      'workspace',
+    );
+    if (!sameWorkspaceRoot(metaWorkspaceRoot, xmlWorkspaceRoot)) {
+      throw new Error(
+        `Bundle ${validId} workspace binding mismatch: metadata workspace_root "${metaWorkspaceRoot}" does not match main XML workspace "${xmlWorkspaceRoot}"`,
+      );
+    }
+    boundWorkspaceRoot = xmlWorkspaceRoot;
+  }
+
+  const canonicalWorkspaceRoot = resolveCanonicalWorkspaceRoot(boundWorkspaceRoot);
+  if (isIntegrityTracked && path.relative(boundWorkspaceRoot,canonicalWorkspaceRoot) !== '') {
+    throw new Error('Canonical bundle workspace moved or redirected; repack from a trusted root');
+  }
+
+  if (requireWorkspaceOwnership) {
+    if (
+      typeof workspaceRoot !== 'string' ||
+      workspaceRoot.trim().length === 0 ||
+      !sameWorkspaceRoot(workspaceRoot, canonicalWorkspaceRoot)
+    ) {
+      throw new Error(`Bundle ${validId} does not belong to workspace "${workspaceRoot}"`);
+    }
+  } else if (checkExplicitWorkspace) {
+    if (!sameWorkspaceRoot(workspaceRoot, canonicalWorkspaceRoot)) {
+      throw new Error(`Bundle ${validId} does not belong to workspace "${workspaceRoot}"`);
+    }
+  }
+
+  const mainEditFormat =
+    meta.edit_format ||
+    (mainAttrs && isSupportedEditFormat(mainAttrs.edit_format)
+      ? mainAttrs.edit_format
+      : 'selective_hashline');
+
+  return {
+    validId,
+    meta,
+    bundlesDir,
+    canonicalWorkspaceRoot,
+    mainXmlPath,
+    mainXmlPresent: mainXmlBuf !== null,
+    mainXmlText,
+    mainAttrs,
+    mainEditFormat,
+    isIntegrityTracked,
+  };
+}
+
+export function validateBundleChainLocked({
+  bundleId,
+  pluginDataDir = '',
+  workspaceRoot = null,
+  requireWorkspaceOwnership = false,
+  checkExplicitWorkspace = false,
+  notFoundMessage = '',
+}) {
+  const main = validateBundleMainBinding({
+    bundleId,
+    pluginDataDir,
+    workspaceRoot,
+    requireWorkspaceOwnership,
+    checkExplicitWorkspace,
+    allowMissingLegacyXml: false,
+    notFoundMessage,
+  });
+  const {
+    validId,
+    meta,
+    bundlesDir,
+    canonicalWorkspaceRoot,
+    mainXmlPath,
+    mainXmlText,
+    mainEditFormat,
+    isIntegrityTracked,
+  } = main;
+
+  const { deltas: existingDeltas, lastSeq } = validateOrderedDeltaRecords(validId, meta.deltas);
+  const mainTokenCount = estimateTokens(mainXmlText);
+  const validationWarnings = [];
+  const deltaPointers = [];
+  let sawLegacyDeltaWithDigest = false;
+
+  for (let i = 0; i < existingDeltas.length; i++) {
+    const record = existingDeltas[i];
+    const deltaId = record.delta_id;
+    const deltaXmlPath = path.join(bundlesDir, `${deltaId}.xml`);
+    if (path.dirname(deltaXmlPath) !== bundlesDir) {
+      throw new Error(`Derived delta XML path escapes bundles directory for ${deltaId}`);
+    }
+    const deltaXmlBuf = readRegularNonSymlinkBuffer(deltaXmlPath, `delta XML ${deltaId}`);
+    const deltaXmlText = deltaXmlBuf.toString('utf8');
+    const deltaAttrs = parseXmlRootStartTag(deltaXmlText, 'oneshot_delta', `delta XML ${deltaId}`);
+    if (deltaAttrs.parent_bundle_id !== validId) {
+      throw new Error(
+        `Delta XML ${deltaId} root parent_bundle_id "${deltaAttrs.parent_bundle_id || ''}" does not match "${validId}"`,
+      );
+    }
+    if (deltaAttrs.delta_id !== deltaId) {
+      throw new Error(
+        `Delta XML ${deltaId} root delta_id "${deltaAttrs.delta_id || ''}" does not match "${deltaId}"`,
+      );
+    }
+
+    let deltaEditFormat = null;
+    if (record.edit_format !== undefined) {
+      if (!isSupportedEditFormat(record.edit_format)) {
+        throw new Error(`Invalid edit_format "${String(record.edit_format)}" in delta metadata for ${deltaId}`);
+      }
+      if (deltaAttrs.edit_format !== undefined && record.edit_format !== deltaAttrs.edit_format) {
+        throw new Error(
+          `Delta XML edit_format "${deltaAttrs.edit_format}" does not match metadata "${record.edit_format}" for ${deltaId}`,
+        );
+      }
+      deltaEditFormat = record.edit_format;
+    } else if (isSupportedEditFormat(deltaAttrs.edit_format)) {
+      deltaEditFormat = deltaAttrs.edit_format;
+    } else {
+      deltaEditFormat = null;
+      if (deltaAttrs.edit_format === undefined || deltaAttrs.edit_format.trim() === '') {
+        validationWarnings.push(
+          `Delta ${deltaId} has no recorded edit_format in metadata and is missing edit_format on its XML root; returning null edit_format.`,
+        );
+      } else {
+        validationWarnings.push(
+          `Delta ${deltaId} has no recorded edit_format in metadata and has unsupported XML root edit_format "${deltaAttrs.edit_format}"; returning null edit_format.`,
+        );
+      }
+    }
+
+    const hasDeltaDigest = record.xml_sha256 !== undefined;
+    if (isIntegrityTracked) {
+      if (!hasDeltaDigest) {
+        throw new Error(`Missing xml_sha256 in metadata for delta ${deltaId}`);
+      }
+      if (typeof record.xml_sha256 !== 'string' || !SHA256_HEX_RE.test(record.xml_sha256)) {
+        throw new Error(`Invalid xml_sha256 in metadata for delta ${deltaId}`);
+      }
+      const actualDeltaSha = sha256Buffer(deltaXmlBuf);
+      if (actualDeltaSha !== record.xml_sha256) {
+        throw new Error(
+          `Delta XML integrity check failed for ${deltaId}: expected sha256 ${record.xml_sha256}, got ${actualDeltaSha}`,
+        );
+      }
+    } else if (hasDeltaDigest) {
+      sawLegacyDeltaWithDigest = true;
+      if (typeof record.xml_sha256 !== 'string' || !SHA256_HEX_RE.test(record.xml_sha256)) {
+        throw new Error(`Invalid xml_sha256 in metadata for delta ${deltaId}`);
+      }
+      const actualDeltaSha = sha256Buffer(deltaXmlBuf);
+      if (actualDeltaSha !== record.xml_sha256) {
+        throw new Error(
+          `Delta XML integrity check failed for ${deltaId}: expected sha256 ${record.xml_sha256}, got ${actualDeltaSha}`,
+        );
+      }
+    } else if (sawLegacyDeltaWithDigest) {
+      throw new Error(
+        `Mixed delta integrity metadata at ${deltaId} for bundle ${validId}: delta without xml_sha256 follows a digest-recorded delta`,
+      );
+    }
+
+    const repair = deltaAttrs.repair_ticket;
+    if (repair !== undefined || record.repair_ticket !== undefined || record.repair_sha256 !== undefined) {
+      const start = deltaXmlText.indexOf('\n') + 1;
+      const head = '  <repair readonly="true"><![CDATA[';
+      const tail = ']]></repair>\n</oneshot_delta>\n';
+      const payload = deltaXmlText.slice(start+head.length,-tail.length).replaceAll(']]]]><![CDATA[>',']]>');
+      if (!isIntegrityTracked || !SHA256_HEX_RE.test(repair || '') || record.repair_ticket !== repair ||
+          !Array.isArray(record.files) || record.files.length || Object.keys(record.file_hashes || {}).length ||
+          !start || !deltaXmlText.startsWith(head,start) || !deltaXmlText.endsWith(tail) ||
+          deltaXmlText.slice(start) !== `  <repair readonly="true">${wrapCdataSafe(payload)}</repair>\n</oneshot_delta>\n` ||
+          !payload.startsWith(`<oneshot_repair_delta parent_bundle_id="${validId}" parent_sha256="${meta.bundle_xml_sha256}" version="1">\n`) ||
+          !payload.includes(`\n@@REPAIR ${repair}\n`) || record.repair_sha256 !== sha256Text(payload)) {
+        throw new Error('Invalid read-only repair delta');
+      }
+    }
+    const deltaTokenCount = estimateTokens(deltaXmlText);
+
+    deltaPointers.push({
+      ...(repair ? {repair_ticket: repair} : {}),
+      delta_id: deltaId,
+      path: deltaXmlPath,
+      edit_format: deltaEditFormat,
+      token_count: deltaTokenCount,
+      xml_sha256: hasDeltaDigest ? record.xml_sha256 : null,
+    });
+  }
+
+  let integrityStatus;
+  let integrityVersion = null;
+  let contextFingerprint = null;
+
+  if (isIntegrityTracked) {
+    const expectedFingerprint = computeContextFingerprint({
+      bundleId: validId,
+      bundleXmlSha256: meta.bundle_xml_sha256,
+      deltas: existingDeltas,
+      integrityVersion: meta.integrity_version,
+    });
+    if (expectedFingerprint !== meta.context_fingerprint) {
+      throw new Error(
+        `Context fingerprint mismatch for bundle ${validId}: expected ${meta.context_fingerprint}, got ${expectedFingerprint}`,
+      );
+    }
+    integrityStatus = 'verified';
+    integrityVersion = meta.integrity_version;
+    contextFingerprint = meta.context_fingerprint;
+  } else {
+    integrityStatus = 'unverified_legacy';
+    validationWarnings.push(
+      sawLegacyDeltaWithDigest
+        ? `Legacy bundle ${validId} lacks original main bundle XML digest and context_fingerprint (unverified legacy chain; only newly recorded delta XML digests were verified).`
+        : `Legacy bundle ${validId} has no recorded XML digests or context_fingerprint (unverified legacy metadata).`,
+    );
+  }
+
+  const totalTokenCount =
+    mainTokenCount + deltaPointers.reduce((acc, d) => acc + d.token_count, 0);
+
+  return {
+    meta,
+    bundlesDir,
+    canonicalWorkspaceRoot,
+    mainXmlPath,
+    mainEditFormat,
+    mainTokenCount,
+    mainXmlSha256: isIntegrityTracked ? meta.bundle_xml_sha256 : null,
+    existingDeltas,
+    lastSeq,
+    deltaPointers,
+    totalTokenCount,
+    isIntegrityTracked,
+    integrityStatus,
+    integrityVersion,
+    contextFingerprint,
+    warnings: validationWarnings,
+  };
 }
 
 export function listSavedBundles(pluginDataDir = '', limit = 30, { workspaceRoot = '' } = {}) {
@@ -398,18 +1055,104 @@ export function listSavedBundles(pluginDataDir = '', limit = 30, { workspaceRoot
   return metas;
 }
 
+const MAX_OUTLINE_ENTRIES = 24;
+
+function isSymbolOutsideRanges(startLine, endLine, ranges) {
+  for (const [rangeStart, rangeEnd] of ranges) {
+    if (startLine <= rangeEnd && endLine >= rangeStart) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function buildSymbolSliceOutline(file, editableRanges) {
+  if (!file || !file.rel || typeof file.safeText !== 'string' || file.lineCount <= 0) {
+    return null;
+  }
+  if (!Array.isArray(editableRanges) || editableRanges.length === 0) {
+    return null;
+  }
+  if (findInvalidXml10Char(file.rel)) {
+    return null;
+  }
+
+  let info;
+  try {
+    info = await analyzeFileAst(file.safeText, file.rel);
+  } catch {
+    return null;
+  }
+  if (!info || !Array.isArray(info.symbols) || info.symbols.length === 0) {
+    return null;
+  }
+
+  const outside = [];
+  for (const sym of info.symbols) {
+    if (!sym || typeof sym !== 'object') continue;
+    const startLine = Number(sym.startLine);
+    const rawEndLine = Number(sym.endLine);
+    if (
+      !Number.isSafeInteger(startLine) ||
+      !Number.isSafeInteger(rawEndLine) ||
+      startLine < 1 ||
+      rawEndLine < startLine ||
+      startLine > file.lineCount ||
+      rawEndLine > file.lineCount + 1
+    ) {
+      continue;
+    }
+    const endLine = Math.min(file.lineCount, rawEndLine);
+    const kind = typeof sym.kind === 'string' ? sym.kind.replace(/\s+/g, ' ').trim() : '';
+    // A computed method's AST name can contain an entire expression, even a function body.
+    const name = sym.name;
+    if (!kind || typeof name !== 'string' || !/^#?[$_\p{ID_Start}][$\p{ID_Continue}]*$/u.test(name)) continue;
+    if (!isSymbolOutsideRanges(startLine, endLine, editableRanges)) continue;
+    const line = `L${startLine}-${endLine} ${kind} ${name}`;
+    if (findInvalidXml10Char(line)) continue;
+    outside.push({ startLine, line });
+  }
+
+  if (outside.length === 0) {
+    return null;
+  }
+
+  outside.sort((a, b) => a.startLine - b.startLine);
+
+  const lines = [];
+  const seen = new Set();
+  for (const entry of outside) {
+    if (seen.has(entry.line)) continue;
+    seen.add(entry.line);
+    lines.push(entry.line);
+    if (lines.length >= MAX_OUTLINE_ENTRIES) break;
+  }
+
+  if (lines.length === 0) {
+    return null;
+  }
+
+  return {
+    path: file.rel,
+    body: lines.join('\n'),
+  };
+}
+
 function buildBundleXml({
   bundleId,
   workspaceRoot,
   editFormat,
+  mixedFormats = false,
   tokenBudget,
   repoMapText,
   renderedTargets,
   renderedSkeletons,
+  renderedOutlines = [],
 }) {
   const xmlFiles = [];
   for (const item of renderedTargets) {
-    const formatAttr = item.tier === 'editable' ? ` format="${xmlAttrEscape(editFormat)}"` : '';
+    const itemFormat = item.editFormat || editFormat;
+    const formatAttr = item.tier === 'editable' ? ` format="${xmlAttrEscape(itemFormat)}"` : '';
     const foldedAttr = item.tier === 'skeleton' ? ` folded_bodies="${item.foldedCount || 0}"` : '';
     const rangeAttr = item.tier === 'editable' ? item.rangeAttr : '';
     const redactedAttr = item.file.redacted ? ` redacted_lines="${item.file.redactedLines.join(',')}"` : '';
@@ -430,9 +1173,22 @@ function buildBundleXml({
     ? `  <repo_map>${wrapCdataSafe(repoMapText)}</repo_map>\n`
     : '';
 
+  const outlineBlock =
+    Array.isArray(renderedOutlines) && renderedOutlines.length > 0
+      ? renderedOutlines
+          .map(
+            (outline) =>
+              `  <outline path="${xmlAttrEscape(outline.path)}" readonly="true">${wrapCdataSafe(outline.body)}</outline>`,
+          )
+          .join('\n') + '\n'
+      : '';
+
+  const mixedAttr = mixedFormats ? ' mixed_formats="true"' : '';
+
   return (
-    `<oneshot_bundle bundle_id="${xmlAttrEscape(bundleId)}" workspace="${xmlAttrEscape(workspaceRoot)}" edit_format="${xmlAttrEscape(editFormat)}" token_budget="${tokenBudget}">\n` +
+    `<oneshot_bundle bundle_id="${xmlAttrEscape(bundleId)}" workspace="${xmlAttrEscape(workspaceRoot)}" edit_format="${xmlAttrEscape(editFormat)}" token_budget="${tokenBudget}"${mixedAttr}>\n` +
     repoMapBlock +
+    outlineBlock +
     `  <files>\n` +
     xmlFiles.join('\n') +
     `\n  </files>\n` +
@@ -450,7 +1206,86 @@ function buildSliceSuggestion(largestRel, totalLines, actualTokens, capTokens) {
   return `Pass explicit slices (e.g. slices: { "${largestRel}": [[1, ${suggestedEnd}]] }) or reduce target files.`;
 }
 
+// Internal entry point only. No MCP field, arbitrary XML path or extra file grant.
+export function appendRepairDelta({workspace, data, id, pin}, ticket, xml) {
+  if (!SHA256_HEX_RE.test(ticket) || !SHA256_HEX_RE.test(pin) || typeof xml !== 'string' ||
+      !xml.startsWith(`<oneshot_repair_delta parent_bundle_id="${id}" parent_sha256="${pin}" version="1">\n`) ||
+      !xml.includes(`\n@@REPAIR ${ticket}\n`) || estimateTokens(xml) > 3500 || redactSecrets(xml).redacted) {
+    throw new Error('Invalid repair context');
+  }
+  return packContext({mode:'append_delta', workspace_root:workspace, plugin_data_dir:data,
+    append_to_bundle_id:id, [REPAIR]:{ticket, xml, pin}});
+}
+
 export async function packContext(params = {}) {
+  const safeParams = params && typeof params === 'object' ? params : {};
+  if (safeParams.mode === 'resume') {
+    const disallowedKeys = Object.keys(safeParams).filter(
+      (k) => safeParams[k] !== undefined && !RESUME_ALLOWED_PARAMS.has(k),
+    );
+    if (disallowedKeys.length > 0) {
+      throw new Error(
+        `Mode "resume" only accepts mode, bundle_id, and optional workspace_root; disallowed parameter(s): ${disallowedKeys.join(', ')}`,
+      );
+    }
+    if (typeof safeParams.bundle_id !== 'string' || !safeParams.bundle_id.trim()) {
+      throw new Error('Mode "resume" requires a valid bundle_id');
+    }
+    if (safeParams.workspace_root !== undefined && typeof safeParams.workspace_root !== 'string') {
+      throw new Error('Mode "resume" requires workspace_root to be a string when provided');
+    }
+    const bundleId = validateBundleId(safeParams.bundle_id);
+    const pluginDataDir = resolvePluginDataDir(safeParams.plugin_data_dir);
+    const hasExplicitResumeWorkspace =
+      typeof safeParams.workspace_root === 'string' && safeParams.workspace_root.trim().length > 0;
+    const requestedWorkspace = hasExplicitResumeWorkspace
+      ? safeParams.workspace_root
+      : resolveCanonicalWorkspaceRoot();
+
+    return await withLocks(
+      [makeBundleLockKey(pluginDataDir, bundleId)],
+      async () => {
+        const validated = validateBundleChainLocked({
+          bundleId,
+          pluginDataDir,
+          workspaceRoot: requestedWorkspace,
+          requireWorkspaceOwnership: true,
+          checkExplicitWorkspace: true,
+          notFoundMessage: `Bundle not found for bundle_id="${bundleId}"`,
+        });
+
+        return {
+          mode: 'resume',
+          bundle_id: bundleId,
+          workspace_root: validated.canonicalWorkspaceRoot,
+          bundle_path: validated.mainXmlPath,
+          edit_format: validated.mainEditFormat,
+          token_count: validated.mainTokenCount,
+          bundle: {
+            bundle_id: bundleId,
+            path: validated.mainXmlPath,
+            edit_format: validated.mainEditFormat,
+            token_count: validated.mainTokenCount,
+            xml_sha256: validated.mainXmlSha256,
+          },
+          deltas: validated.deltaPointers,
+          total_token_count: validated.totalTokenCount,
+          integrity_version: validated.integrityVersion,
+          integrity_status: validated.integrityStatus,
+          context_fingerprint: validated.contextFingerprint,
+          warnings: validated.warnings,
+        };
+      },
+      { pluginDataDir },
+    );
+  }
+
+  if (safeParams.bundle_id !== undefined) {
+    throw new Error(
+      'Parameter "bundle_id" is only supported when mode is "resume" (use "append_to_bundle_id" for append_delta).',
+    );
+  }
+
   const hasExplicitWorkspace =
     params.workspace_root !== undefined &&
     params.workspace_root !== null &&
@@ -465,6 +1300,10 @@ export async function packContext(params = {}) {
   const workspaceRoot = mode === 'discover' ? displayWorkspaceRoot : canonicalWorkspaceRoot;
   const pluginDataDir = resolvePluginDataDir(params.plugin_data_dir);
 
+  const graphOptions = {
+    cacheDir: process.env.ONESHOT_REPO_CACHE === '1' ? pluginDataDir : undefined,
+    gitHints: process.env.ONESHOT_GIT_HINTS === '1',
+  };
   const hardCapTokens = resolveEffectiveHardCapTokens(params.hard_cap_tokens);
   const requestedBudget = Number(params.token_budget) > 0 ? Math.floor(Number(params.token_budget)) : DEFAULT_TOKEN_BUDGET;
   const requestedSoftWarn = Number(params.soft_warn_tokens) > 0 ? Math.floor(Number(params.soft_warn_tokens)) : DEFAULT_SOFT_WARN_TOKENS;
@@ -530,7 +1369,7 @@ export async function packContext(params = {}) {
         allListedFiles = listed.files;
       }
       graph = await buildDependencyGraphAndRepoMap(workspaceRoot, allListedFiles, {
-        maxAnalyzeFiles: 250,
+        ...graphOptions, maxAnalyzeFiles: 250,
         seedFiles: searchRes.files.slice(0, 12),
       });
       repoMap = graph.formatRepoMap({
@@ -574,17 +1413,28 @@ export async function packContext(params = {}) {
     return await withLocks(
       [makeBundleLockKey(pluginDataDir, baseId)],
       async () => {
-        const meta = loadBundleMeta(baseId, pluginDataDir);
-        if (!meta) {
-          throw new Error(`Base bundle not found for append_to_bundle_id="${baseId}"`);
-        }
-
-        // F07 + H02: Verify explicitly provided workspace_root matches parent bundle's canonical root
-        if (hasExplicitWorkspace && meta.workspace_root) {
-          if (!sameWorkspaceRoot(params.workspace_root, meta.workspace_root)) {
-            throw new Error(`Bundle ${baseId} does not belong to workspace "${params.workspace_root}"`);
+        const validated = validateBundleChainLocked({
+          bundleId: baseId,
+          pluginDataDir,
+          workspaceRoot: hasExplicitWorkspace ? params.workspace_root : null,
+          requireWorkspaceOwnership: false,
+          checkExplicitWorkspace: hasExplicitWorkspace,
+          notFoundMessage: `Base bundle not found for append_to_bundle_id="${baseId}"`,
+        });
+        const { meta, bundlesDir, existingDeltas, lastSeq } = validated;
+        const repair = params[REPAIR];
+        if (repair) {
+          if (!validated.isIntegrityTracked || validated.mainXmlSha256 !== repair.pin ||
+              validated.deltaPointers.some(d => !d.repair_ticket)) throw new Error('Repack before repair');
+          const prior = validated.deltaPointers.find(d => d.repair_ticket === repair.ticket);
+          if (prior) {
+            if (sha256Text(repair.xml) !== existingDeltas.find(d => d.delta_id === prior.delta_id).repair_sha256) {
+              throw new Error('Repair ticket conflict');
+            }
+            return {...prior, bundle_path:prior.path, context_fingerprint:validated.contextFingerprint};
           }
         }
+        warnings.push(...validated.warnings);
 
         const effectiveHardCap = resolveEffectiveHardCapTokens(params.hard_cap_tokens, meta.hard_cap_tokens);
         const effectiveSoftWarn = Math.min(
@@ -594,9 +1444,7 @@ export async function packContext(params = {}) {
           effectiveHardCap,
         );
 
-        const baseWorkspace = meta.workspace_root
-          ? resolveCanonicalWorkspaceRoot(meta.workspace_root)
-          : canonicalWorkspaceRoot;
+        const baseWorkspace = validated.canonicalWorkspaceRoot;
         const ig = loadWorkspaceIgnore(baseWorkspace, exclude);
         const explicitDeltaTier =
           params.delta_tier === 'editable' || params.delta_tier === 'skeleton'
@@ -625,10 +1473,17 @@ export async function packContext(params = {}) {
               }))
             : []),
         ];
-        const editFormat = params.format && params.format !== 'auto' ? params.format : meta.edit_format;
+        const inheritedEditFormat = validated.mainEditFormat === 'search_replace' ? 'search_replace' : 'selective_hashline';
+        const formatMode =
+          params.format === 'auto'
+            ? 'auto'
+            : (isSupportedEditFormat(params.format) ? params.format : inheritedEditFormat);
+        const fallbackEditFormat = isSupportedEditFormat(formatMode) ? formatMode : inheritedEditFormat;
 
         const deltaXmlParts = [];
+        if (repair) deltaXmlParts.push(`  <repair readonly="true">${wrapCdataSafe(repair.xml)}</repair>`);
         const addedFiles = [];
+        const emittedEditableFormats = new Set();
         const deltaFileHashes = {};
         const slicesMap = normalizeSlicesMap(baseWorkspace, params.slices);
         let largestAdded = null;
@@ -660,6 +1515,7 @@ export async function packContext(params = {}) {
           let bodyContent = readRes.safeText;
           let rangeAttr = '';
           let foldedAttr = '';
+          let itemEditFormat = null;
           if (ranges && ranges.length > 0) {
             const sliced = sliceTextByRanges(readRes.safeText, ranges);
             if (sliced.length === 0) {
@@ -667,9 +1523,17 @@ export async function packContext(params = {}) {
                 `Requested slice range(s) [${formatRequestedRanges(ranges)}] for "${readRes.rel}" are out of bounds (file has ${readRes.lineCount} line(s)).`,
               );
             }
+            if (itemTier === 'editable') {
+              itemEditFormat = resolveEditableFileFormat(
+                formatMode,
+                countSlicedLines(sliced),
+                fallbackEditFormat,
+              );
+              emittedEditableFormats.add(itemEditFormat);
+            }
             bodyContent = sliced
               .map((seg) =>
-                itemTier === 'editable' && editFormat === 'selective_hashline'
+                itemTier === 'editable' && itemEditFormat === 'selective_hashline'
                   ? encodeSelectiveHashlineLines(seg.lines, seg.startLine)
                   : seg.text,
               )
@@ -679,8 +1543,12 @@ export async function packContext(params = {}) {
             const folded = await foldToSkeleton(readRes.safeText, readRes.rel);
             bodyContent = folded.text;
             foldedAttr = ` folded_bodies="${folded.foldedCount}"`;
-          } else if (editFormat === 'selective_hashline') {
-            bodyContent = encodeSelectiveHashline(readRes.safeText, 1);
+          } else {
+            itemEditFormat = resolveEditableFileFormat(formatMode, readRes.lineCount, fallbackEditFormat);
+            emittedEditableFormats.add(itemEditFormat);
+            if (itemEditFormat === 'selective_hashline') {
+              bodyContent = encodeSelectiveHashline(readRes.safeText, 1);
+            }
           }
 
           const bodyTokens = estimateTokens(bodyContent);
@@ -688,7 +1556,7 @@ export async function packContext(params = {}) {
             largestAdded = { rel: readRes.rel, lineCount: readRes.lineCount, tokens: bodyTokens };
           }
 
-          const formatAttr = itemTier === 'editable' ? ` format="${xmlAttrEscape(editFormat)}"` : '';
+          const formatAttr = itemTier === 'editable' ? ` format="${xmlAttrEscape(itemEditFormat)}"` : '';
           const redactedAttr = readRes.redacted ? ` redacted_lines="${readRes.redactedLines.join(',')}"` : '';
           deltaXmlParts.push(
             `  <file path="${xmlAttrEscape(readRes.rel)}" tier="${itemTier}" sha256="${readRes.sha256}" total_lines="${readRes.lineCount}"${formatAttr}${foldedAttr}${rangeAttr}${redactedAttr}>${wrapCdataSafe(bodyContent)}</file>`,
@@ -696,27 +1564,35 @@ export async function packContext(params = {}) {
           addedFiles.push(readRes.rel);
         }
 
-        const bundlesDir = getBundlesDir(pluginDataDir);
-        const existingDeltas = Array.isArray(meta.deltas) ? meta.deltas : [];
-        let nextSeq = existingDeltas.length + 1;
+        let nextSeq = 1;
+        if (existingDeltas.length > 0) {
+          if (lastSeq >= Number.MAX_SAFE_INTEGER) {
+            throw new Error(`Delta sequence overflow for bundle ${baseId}`);
+          }
+          nextSeq = lastSeq + 1;
+        }
         while (fs.existsSync(path.join(bundlesDir, `${baseId}-delta-${nextSeq}.xml`))) {
+          if (nextSeq >= Number.MAX_SAFE_INTEGER) {
+            throw new Error(`Delta sequence overflow for bundle ${baseId}`);
+          }
           nextSeq++;
         }
 
+        const { editFormat, mixed: mixedFormats } = summarizeEditableFormats(
+          emittedEditableFormats,
+          fallbackEditFormat,
+        );
+        const mixedAttr = mixedFormats ? ' mixed_formats="true"' : '';
         const deltaId = `${baseId}-delta-${nextSeq}`;
         const deltaPath = path.join(bundlesDir, `${deltaId}.xml`);
+        const repairAttr = repair ? ` repair_ticket="${repair.ticket}"` : '';
         const deltaXml =
-          `<oneshot_delta parent_bundle_id="${xmlAttrEscape(baseId)}" delta_id="${xmlAttrEscape(deltaId)}" edit_format="${xmlAttrEscape(editFormat)}">\n` +
+          `<oneshot_delta parent_bundle_id="${xmlAttrEscape(baseId)}" delta_id="${xmlAttrEscape(deltaId)}" edit_format="${xmlAttrEscape(editFormat)}"${mixedAttr}${repairAttr}>\n` +
           deltaXmlParts.join('\n') +
           `\n</oneshot_delta>\n`;
 
         const deltaTokens = estimateTokens(deltaXml);
-        const baseTokens = Number(meta.token_count) || 0;
-        const sumExistingDeltas = existingDeltas.reduce((acc, d) => acc + (Number(d?.token_count) || 0), 0);
-        const currentCumulativeTokens = Math.max(
-          Number(meta.total_token_count) || 0,
-          baseTokens + sumExistingDeltas,
-        );
+        const currentCumulativeTokens = validated.totalTokenCount;
         const nextCumulativeTokens = currentCumulativeTokens + deltaTokens;
 
         if (nextCumulativeTokens > effectiveHardCap) {
@@ -735,6 +1611,10 @@ export async function packContext(params = {}) {
           );
         }
 
+        if (mixedFormats) {
+          warnings.push(buildMixedFormatWarning('delta'));
+        }
+
         // B15 + F02/F03: Resolve legacy/modern baselines safely without promoting uncertain legacy paths
         const { trustedBaselines, uncertainPaths } = resolveBundleHashState(meta);
         const workspaceHashes = {
@@ -748,7 +1628,30 @@ export async function packContext(params = {}) {
         }
 
         assertValidXml10Text(deltaXml, `delta ${deltaId}`);
-        atomicWriteBuffer(deltaPath, deltaXml, { exclusive: true });
+        const deltaXmlBuffer = Buffer.from(deltaXml, 'utf8');
+        const deltaXmlSha256 = sha256Buffer(deltaXmlBuffer);
+        const newDeltaRecord = {
+          ...(repair ? {repair_ticket:repair.ticket, repair_sha256:sha256Text(repair.xml)} : {}),
+          delta_id: deltaId,
+          path: deltaPath,
+          edit_format: editFormat,
+          files: addedFiles,
+          file_hashes: deltaFileHashes,
+          xml_sha256: deltaXmlSha256,
+          token_count: deltaTokens,
+          created_at: new Date().toISOString(),
+        };
+        const nextDeltas = [...existingDeltas, newDeltaRecord];
+        const nextContextFingerprint = validated.isIntegrityTracked
+          ? computeContextFingerprint({
+              bundleId: baseId,
+              bundleXmlSha256: meta.bundle_xml_sha256,
+              deltas: nextDeltas,
+              integrityVersion: meta.integrity_version,
+            })
+          : null;
+
+        atomicWriteBuffer(deltaPath, deltaXmlBuffer, { exclusive: true });
         try {
           meta.schema_version = 2;
           meta.baseline_file_hashes = trustedBaselines;
@@ -759,17 +1662,10 @@ export async function packContext(params = {}) {
           } else {
             delete meta.uncertain_baseline_paths;
           }
-          meta.deltas = [
-            ...existingDeltas,
-            {
-              delta_id: deltaId,
-              path: deltaPath,
-              files: addedFiles,
-              file_hashes: deltaFileHashes,
-              token_count: deltaTokens,
-              created_at: new Date().toISOString(),
-            },
-          ];
+          meta.deltas = nextDeltas;
+          if (validated.isIntegrityTracked) {
+            meta.context_fingerprint = nextContextFingerprint;
+          }
           meta.total_token_count = nextCumulativeTokens;
           atomicWriteJson(path.join(bundlesDir, `${baseId}.meta.json`), meta);
         } catch (metaErr) {
@@ -788,6 +1684,9 @@ export async function packContext(params = {}) {
           token_count: deltaTokens,
           cumulative_token_count: nextCumulativeTokens,
           file_hashes: deltaFileHashes,
+          xml_sha256: deltaXmlSha256,
+          context_fingerprint: nextContextFingerprint,
+          integrity_status: validated.integrityStatus,
           warnings,
         };
       },
@@ -803,15 +1702,43 @@ export async function packContext(params = {}) {
   const rawTargets = Array.isArray(params.targets) ? params.targets : [];
   const rawSkeletons = Array.isArray(params.skeletons) ? params.skeletons : [];
 
+  // Group normalized paths before awaiting lookups so each file has just one source snapshot.
+  const targetEntries = new Map();
+  for (const t of rawTargets) {
+    const spec = parseNeedSpec(t);
+    const literal = resolveInsideWorkspace(workspaceRoot, t);
+    const bySymbol = spec.symbol && !fs.statSync(literal, { throwIfNoEntry: false })?.isFile();
+    const abs = bySymbol ? resolveInsideWorkspace(workspaceRoot, spec.filePath) : literal;
+    let entry = targetEntries.get(abs);
+    if (!entry) {
+      entry = { wholeFile: false, symbols: new Set() };
+      targetEntries.set(abs, entry);
+    }
+    if (bySymbol) entry.symbols.add(spec.symbol);
+    else entry.wholeFile = true;
+  }
+
   const targetFiles = [];
   const targetSeen = new Set();
-  for (const t of rawTargets) {
-    const readRes = readSafeSourceFile(workspaceRoot, t, ig);
+  const symbolSlicedFiles = new Set();
+  for (const [abs, { wholeFile, symbols }] of targetEntries) {
+    const readRes = readSafeSourceFile(workspaceRoot, abs, ig);
     if (!readRes.ok) {
       warnings.push(readRes.warning);
       continue;
     }
-    if (targetSeen.has(readRes.rel)) continue;
+    if (!slicesMap.has(readRes.rel) && !wholeFile) {
+      const ranges = [];
+      for (const symbol of symbols) {
+        const found = await findSymbolLineRange(readRes.safeText, readRes.rel, symbol);
+        const range = normalizeExplicitRange(found, readRes.lineCount);
+        if (range) ranges.push(range);
+        else warnings.push(`Symbol "${symbol}" not found in ${readRes.rel}; skipped.`);
+      }
+      if (!ranges.length) continue;
+      slicesMap.set(readRes.rel, mergeLineRanges(ranges));
+      symbolSlicedFiles.add(readRes.rel);
+    }
     targetSeen.add(readRes.rel);
     if (readRes.redacted) {
       warnings.push(`Redacted secrets in ${readRes.rel} (lines: ${readRes.redactedLines.join(',')})`);
@@ -825,7 +1752,7 @@ export async function packContext(params = {}) {
   if (params.auto_deps !== false || includeRepoMap) {
     const listed = await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 });
     graph = await buildDependencyGraphAndRepoMap(workspaceRoot, listed.files, {
-      maxAnalyzeFiles: 260,
+      ...graphOptions, maxAnalyzeFiles: 260,
       seedFiles: targetFiles.map((f) => f.rel),
     });
     if (params.auto_deps !== false && targetFiles.length > 0) {
@@ -859,17 +1786,8 @@ export async function packContext(params = {}) {
     skeletonFiles.push(readRes);
   }
 
-  const totalTargetLines = targetFiles.reduce(
-    (acc, f) => acc + countEffectiveLines(f, slicesMap.get(f.rel) || null),
-    0,
-  );
-  let editFormat = params.format || 'auto';
-  if (editFormat === 'auto') {
-    editFormat = totalTargetLines > HASHLINE_MAX_TARGET_LINES ? 'search_replace' : 'selective_hashline';
-  }
-  if (editFormat !== 'selective_hashline' && editFormat !== 'search_replace') {
-    editFormat = 'selective_hashline';
-  }
+  const formatMode = params.format || 'auto';
+  const fallbackEditFormat = isSupportedEditFormat(formatMode) ? formatMode : 'selective_hashline';
 
   // Render Tier 1 editable entries (F06: encode sliced logical lines directly so trailing blank lines keep anchors)
   const renderedTargets = [];
@@ -878,6 +1796,8 @@ export async function packContext(params = {}) {
     const ranges = slicesMap.get(f.rel) || null;
     let body;
     let rangeAttr = '';
+    let itemEditFormat;
+    let editableRanges = null;
     if (ranges && ranges.length > 0) {
       const sliced = sliceTextByRanges(f.safeText, ranges);
       if (sliced.length === 0) {
@@ -885,24 +1805,33 @@ export async function packContext(params = {}) {
           `Requested slice range(s) [${formatRequestedRanges(ranges)}] for "${f.rel}" are out of bounds (file has ${f.lineCount} line(s)).`,
         );
       }
+      itemEditFormat = resolveEditableFileFormat(
+        formatMode,
+        countSlicedLines(sliced),
+        fallbackEditFormat,
+      );
       body = sliced
         .map((seg) =>
-          editFormat === 'selective_hashline'
+          itemEditFormat === 'selective_hashline'
             ? encodeSelectiveHashlineLines(seg.lines, seg.startLine)
             : seg.text,
         )
         .join('\n// ... [slice gap] ...\n');
       rangeAttr = ` ranges="${sliced.map((s) => `${s.startLine}-${s.endLine}`).join(',')}"`;
+      editableRanges = sliced.map((s) => [s.startLine, s.endLine]);
     } else {
-      body = editFormat === 'selective_hashline' ? encodeSelectiveHashline(f.safeText, 1) : f.safeText;
+      itemEditFormat = resolveEditableFileFormat(formatMode, f.lineCount, fallbackEditFormat);
+      body = itemEditFormat === 'selective_hashline' ? encodeSelectiveHashline(f.safeText, 1) : f.safeText;
     }
     const tokens = estimateTokens(body);
     rollingTokens += tokens;
     renderedTargets.push({
       file: f,
       tier: 'editable',
+      editFormat: itemEditFormat,
       foldedCount: 0,
       rangeAttr,
+      editableRanges,
       body,
       tokens,
     });
@@ -987,6 +1916,7 @@ export async function packContext(params = {}) {
       if (foldedTokens < item.tokens) {
         rollingTokens -= item.tokens - foldedTokens;
         item.tier = 'skeleton';
+        item.editFormat = null;
         item.foldedCount = folded.foldedCount;
         item.body = folded.text;
         item.tokens = foldedTokens;
@@ -999,15 +1929,22 @@ export async function packContext(params = {}) {
 
   // Assemble COMPLETE XML in memory and validate final token count BEFORE touching disk (R19)
   const bundleId = makeBundleId();
-  let xml = buildBundleXml({
-    bundleId,
-    workspaceRoot,
-    editFormat,
-    tokenBudget,
-    repoMapText,
-    renderedTargets,
-    renderedSkeletons,
-  });
+  let formatSummary = summarizeRenderedTargetFormats(renderedTargets, fallbackEditFormat);
+  const rebuildBundleXml = (renderedOutlines = []) => {
+    formatSummary = summarizeRenderedTargetFormats(renderedTargets, fallbackEditFormat);
+    return buildBundleXml({
+      bundleId,
+      workspaceRoot,
+      editFormat: formatSummary.editFormat,
+      mixedFormats: formatSummary.mixed,
+      tokenBudget,
+      repoMapText,
+      renderedTargets,
+      renderedSkeletons,
+      renderedOutlines,
+    });
+  };
+  let xml = rebuildBundleXml();
   let actualTokenCount = estimateTokens(xml);
 
   if (actualTokenCount > hardCapTokens) {
@@ -1015,15 +1952,7 @@ export async function packContext(params = {}) {
       const dropped = renderedSkeletons.pop();
       rollingTokens -= dropped.tokens;
       warnings.push(`Hard cap auto-trimmed Tier 2 skeleton: ${dropped.file.rel} (${dropped.tokens} tokens)`);
-      xml = buildBundleXml({
-        bundleId,
-        workspaceRoot,
-        editFormat,
-        tokenBudget,
-        repoMapText,
-        renderedTargets,
-        renderedSkeletons,
-      });
+      xml = rebuildBundleXml();
       actualTokenCount = estimateTokens(xml);
     }
     if (actualTokenCount > hardCapTokens && repoMapText) {
@@ -1031,15 +1960,7 @@ export async function packContext(params = {}) {
       repoMapText = '';
       repoMapTokens = 0;
       warnings.push('Hard cap auto-trimmed Tier 3 repo map.');
-      xml = buildBundleXml({
-        bundleId,
-        workspaceRoot,
-        editFormat,
-        tokenBudget,
-        repoMapText,
-        renderedTargets,
-        renderedSkeletons,
-      });
+      xml = rebuildBundleXml();
       actualTokenCount = estimateTokens(xml);
     }
     if (actualTokenCount > hardCapTokens && renderedTargets.length > 1) {
@@ -1051,21 +1972,14 @@ export async function packContext(params = {}) {
         if (foldedTokens < item.tokens) {
           rollingTokens -= item.tokens - foldedTokens;
           item.tier = 'skeleton';
+          item.editFormat = null;
           item.foldedCount = folded.foldedCount;
           item.body = folded.text;
           item.tokens = foldedTokens;
           warnings.push(
             `Hard cap (${hardCapTokens} tokens) auto-demoted ${item.file.rel} to Tier 2 skeleton; use <need_files> if full source is required.`,
           );
-          xml = buildBundleXml({
-            bundleId,
-            workspaceRoot,
-            editFormat,
-            tokenBudget,
-            repoMapText,
-            renderedTargets,
-            renderedSkeletons,
-          });
+          xml = rebuildBundleXml();
           actualTokenCount = estimateTokens(xml);
         }
       }
@@ -1085,10 +1999,38 @@ export async function packContext(params = {}) {
     );
   }
 
+  const renderedOutlines = [];
+  for (const item of renderedTargets) {
+    if (
+      item.tier !== 'editable' ||
+      !item.rangeAttr ||
+      !symbolSlicedFiles.has(item.file.rel) ||
+      !item.editableRanges?.length
+    ) {
+      continue;
+    }
+    const outline = await buildSymbolSliceOutline(item.file, item.editableRanges);
+    if (outline) renderedOutlines.push(outline);
+  }
+  if (renderedOutlines.length > 0) {
+    const xmlWithOutlines = rebuildBundleXml(renderedOutlines);
+    const tokensWithOutlines = estimateTokens(xmlWithOutlines);
+    if (tokensWithOutlines <= hardCapTokens) {
+      xml = xmlWithOutlines;
+      actualTokenCount = tokensWithOutlines;
+    }
+  }
+
+  const { editFormat, mixed: mixedFormats } = formatSummary;
+
   if (actualTokenCount > softWarnTokens) {
     warnings.push(
       `Bundle size (~${actualTokenCount} tokens) exceeds soft warning (${softWarnTokens}); consider passing line slices to prevent context rot.`,
     );
+  }
+
+  if (mixedFormats) {
+    warnings.push(buildMixedFormatWarning('bundle'));
   }
 
   const fileHashes = {};
@@ -1105,8 +2047,19 @@ export async function packContext(params = {}) {
   const bundlePath = path.join(bundlesDir, `${bundleId}.xml`);
   const metaPath = path.join(bundlesDir, `${bundleId}.meta.json`);
 
+  assertValidXml10Text(xml, `bundle ${bundleId}`);
+  const xmlBuffer = Buffer.from(xml, 'utf8');
+  const bundleXmlSha256 = sha256Buffer(xmlBuffer);
+  const contextFingerprint = computeContextFingerprint({
+    bundleId,
+    bundleXmlSha256,
+    deltas: [],
+    integrityVersion: INTEGRITY_VERSION,
+  });
+
   const meta = {
     schema_version: 2,
+    integrity_version: INTEGRITY_VERSION,
     bundle_id: bundleId,
     bundle_path: bundlePath,
     workspace_root: workspaceRoot,
@@ -1117,6 +2070,8 @@ export async function packContext(params = {}) {
     hard_cap_tokens: hardCapTokens,
     token_count: actualTokenCount,
     total_token_count: actualTokenCount,
+    bundle_xml_sha256: bundleXmlSha256,
+    context_fingerprint: contextFingerprint,
     target_files: targetPaths,
     skeleton_files: skeletonPaths,
     baseline_file_hashes: { ...fileHashes },
@@ -1126,8 +2081,7 @@ export async function packContext(params = {}) {
     warnings,
   };
 
-  assertValidXml10Text(xml, `bundle ${bundleId}`);
-  atomicWriteBuffer(bundlePath, xml, { exclusive: true });
+  atomicWriteBuffer(bundlePath, xmlBuffer, { exclusive: true });
   try {
     atomicWriteJson(metaPath, meta);
   } catch (metaErr) {
@@ -1146,6 +2100,9 @@ export async function packContext(params = {}) {
     target_files: targetPaths,
     skeleton_files: skeletonPaths,
     file_hashes: fileHashes,
+    integrity_version: INTEGRITY_VERSION,
+    bundle_xml_sha256: bundleXmlSha256,
+    context_fingerprint: contextFingerprint,
     warnings,
   };
 }

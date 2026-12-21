@@ -1,0 +1,118 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {applyPatchBatch} from '../server/lib/applier.mjs';
+import {packContext} from '../server/lib/packer.mjs';
+
+function fixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'host-')));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const [a,b,data] = ['a','b','data'].map(p=>path.join(root,p));
+  for (const ws of [a,b]) {
+    fs.mkdirSync(ws);
+    for (const n of ['a','b','c']) fs.writeFileSync(path.join(ws,`${n}.js`),`export const ${n}=0;\n`);
+  }
+  return {root,a,b,data};
+}
+async function connect(t, f, ui='disabled') {
+  const client = new Client({name:'editor-probe',version:'1'});
+  const android = process.platform==='android';
+  await client.connect(new StdioClientTransport({command:android?'/system/bin/linker64':process.execPath,
+    args:[...(android?[process.execPath]:[]),path.join(import.meta.dirname,'../server/index.mjs')],
+    env:{TMPDIR:os.tmpdir(),PLUGIN_DATA_DIR:f.data,ONESHOT_WORKSPACE_ROOT:f.a,
+      ONESHOT_WORKSPACE_POLICY:'fixed',ONESHOT_UI_MODE:ui}}));
+  t.after(()=>client.close());
+  return client;
+}
+const pack = {mode:'pack',targets:['a.js'],auto_deps:false,skip_repo_map:true};
+const call = (client,args,name='pack_context')=>client.callTool({name,arguments:args});
+
+test('fixed headless editor: exactly three tools; strict resume, ordered chain and implicit binding',async t=>{
+  const f=fixture(t), client=await connect(t,f);
+  assert.deepEqual((await client.listTools()).tools.map(r=>r.name).sort(),['apply_patch_batch','pack_context','rollback_patch']);
+  assert.equal(client.getServerCapabilities().resources,undefined);
+  const {bundle_id}= (await call(client,pack)).structuredContent;
+  const resume={mode:'resume',bundle_id};
+  for (const file of ['b.js','c.js']) assert.ok((await call(client,{mode:'append_delta',append_to_bundle_id:bundle_id,need_files:[file]})).structuredContent.delta_id);
+  const {structuredContent:r}=await call(client,resume);
+  assert.equal(r.integrity_status,'verified');assert.equal(r.deltas.length,2);
+  for(const extra of [{typo_option:true},{plugin_data_dir:f.b},{targets:[]},{workspace_root:f.b}]) {
+    assert.ok((await call(client,{...resume,...extra})).isError);
+  }
+  for(const req of [{...pack,workspace_root:f.b},{mode:'discover',workspace_root:f.b}]) assert.ok((await call(client,req)).isError);
+  const args={workspace_root:f.b,plugin_data_dir:f.data};
+  const foreign=await packContext({...args,...pack});
+  assert.ok((await call(client,{mode:'append_delta',append_to_bundle_id:foreign.bundle_id,need_files:['c.js']})).isError);
+  const edits=[{path:'new.js',action:'create',content:'const b=1;'}];
+  assert.ok((await call(client,{bundle_id:foreign.bundle_id,edits},'apply_patch_batch')).isError);
+  const batch=await applyPatchBatch({...args,edits});
+  assert.equal(batch.status,'SUCCESS');
+  assert.ok((await call(client,{batch_id:batch.batch_id,force:true},'rollback_patch')).isError);
+  assert.ok(fs.existsSync(path.join(f.b,'new.js')));
+});
+
+test('fixed UI cannot select another project or follow a replaced physical root',async t=>{
+  const f=fixture(t), client=await connect(t,f,'enabled');
+  for(const tool of ['open_packer_ui','app_list_history','app_scan_workspace','app_build_bundle']) {
+    assert.ok((await call(client,{workspace_root:f.b,targets:['a.js']},tool)).isError);
+  }
+  assert.ok((await call(client,pack)).structuredContent.bundle_id);
+  fs.renameSync(f.a,f.a+'-old'); fs.renameSync(f.b,f.a);
+  assert.ok((await call(client,pack)).isError);
+  assert.ok((await call(client,{edits:[{path:'new.js',action:'create',content:'bad'}]},'apply_patch_batch')).isError);
+});
+
+async function pane() {
+  const src=fs.readFileSync(new URL('../ui/packer-client.mjs',import.meta.url),'utf8').replace(/^import[^;]+;/,'');
+  const root={querySelector:()=>null,querySelectorAll:()=>[]};
+  class App {async connect(){} getHostCapabilities(){return {}} getHostContext(){return {}}}
+  const u=vm.runInNewContext(src+'\n;({state,app,attachPointerContext,sendOneShotPrompt,resetForWorkspaceSwitch})',
+    {App,document:{getElementById:id=>id==='app'?root:null}});
+  await new Promise(r=>setImmediate(r));
+  return u;
+}
+test('dynamic editor refuses recorded physical roots redirected to another project',async t=>{
+  const f=fixture(t), opts={workspace_root:f.a,plugin_data_dir:f.data};
+  const {bundle_id}=await packContext({...opts,...pack});
+  fs.renameSync(f.a,f.a+'-old');
+  fs.symlinkSync(f.b,f.a,process.platform==='win32'?'junction':'dir');
+  await assert.rejects(packContext({...opts,mode:'resume',bundle_id}),/redirected/);
+  await assert.rejects(applyPatchBatch({...opts,bundle_id,edits:[{path:'new.js',action:'create',content:'test'}]}),/redirected/);
+  assert.equal(fs.existsSync(path.join(f.b,'new.js')),false);
+});
+test('UI sends verified main and ordered deltas, never trusts stale history fields or falls back on corruption',async t=>{
+  const f=fixture(t), client=await connect(t,f,'enabled'), u=await pane();
+  const {bundle_id}= (await call(client,pack)).structuredContent;
+  const delta=(await call(client,{mode:'append_delta',append_to_bundle_id:bundle_id,need_files:['b.js']})).structuredContent;
+  u.state.workspaceRoot=f.a;
+  const sent=[];
+  u.app.sendMessage=u.app.updateModelContext=async r=>sent.push(r.content[0].text);
+  u.app.callServerTool=r=>client.callTool(JSON.parse(JSON.stringify(r)));
+  const old={bundle_id,bundle_path:'BOGUS'};
+  await u.attachPointerContext(old); await u.sendOneShotPrompt(old);
+  assert.equal(sent.length,2);
+  for(const text of sent) {assert.ok(text.includes(delta.delta_id));assert.ok(!text.includes('BOGUS'));}
+  fs.appendFileSync(path.join(f.data,'bundles',delta.delta_id+'.xml'),'tamper');
+  await u.attachPointerContext(old); assert.equal(sent.length,2);
+  assert.match(u.state.statusText,/Resume failed/);
+});
+
+test('UI drops late resume on superseding click, workspace switch, repack or changed goal',async()=>{
+  const u=await pane(), sent=[];
+  u.state.workspaceRoot='A';
+  u.app.sendMessage=u.app.updateModelContext=async r=>sent.push(r.content[0].text);
+  const reply=id=>({structuredContent:{mode:'resume',bundle_id:id,integrity_status:'verified',bundle:{path:'main'},deltas:[]}});
+  const p=Promise.withResolvers();
+  u.app.callServerTool=({arguments:a})=>a.bundle_id==='old'?p.promise:reply('new');
+  const old=u.attachPointerContext({bundle_id:'old'});
+  await u.attachPointerContext({bundle_id:'new'});p.resolve(reply('old'));await old;
+  for (const change of [()=>u.state.packSeq++,()=>u.state.taskPrompt='changed',()=>u.resetForWorkspaceSwitch('B')]) {
+    const pending=u.sendOneShotPrompt({bundle_id:'new'}); change(); await pending;
+  }
+  assert.equal(sent.length,1);assert.match(sent[0],/"new"/);
+});

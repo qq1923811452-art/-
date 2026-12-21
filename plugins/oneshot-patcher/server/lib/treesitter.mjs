@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import Parser from 'web-tree-sitter';
-import { estimateTokens, normalizeToLf, sha256Text } from './paths.mjs';
+import {graphCache} from './graph-cache.mjs';
+import { assertNotSymlinkTarget, resolveInsideWorkspace, estimateTokens, normalizeToLf, sha256Text } from './paths.mjs';
 import { redactSecrets, scrubKnownSecrets } from './secrets.mjs';
 import { searchFilesMatchingAny } from './ripgrep.mjs';
 
@@ -110,7 +111,7 @@ const MAX_OUTWARD_SYNTAX_ERRORS = 25;
 let initPromise = null;
 const languageCache = new Map();
 const parserPool = new Map();
-const astFileCache = new Map(); // absPath -> { mtimeMs, size, info }
+const astFileCache = new Map(); // absPath -> { hash, info }
 const MAX_AST_CACHE_SIZE = 2500;
 let wasmsOutDir = null;
 
@@ -592,6 +593,7 @@ function loadTsPathAliases(workspaceRoot) {
     const cfgPath = path.join(workspaceRoot, cfgName);
     if (!fs.existsSync(cfgPath)) continue;
     try {
+      if (!fs.lstatSync(cfgPath).isFile()) continue;
       const raw = fs.readFileSync(cfgPath, 'utf8')
         .replace(/\/\*[\s\S]*?\*\//g, '')
         .replace(/^\s*\/\/.*$/gm, '')
@@ -665,13 +667,14 @@ export async function analyzeFileAst(source, filePath) {
 
 /**
  * Builds a local file dependency graph and runs PageRank to score architectural centrality.
- * Uses process-level (mtime, size) AST caching and ripgrep reverse-caller discovery for large repos.
+ * Content-addressed analysis; only the optional private cache survives a restart.
  */
 export async function buildDependencyGraphAndRepoMap(
   workspaceRoot,
   relFiles,
-  { maxAnalyzeFiles = 350, seedFiles = [] } = {},
+  { maxAnalyzeFiles = 350, seedFiles = [], cacheDir, gitHints = false } = {},
 ) {
+  const cache = graphCache(workspaceRoot,cacheDir,maxAnalyzeFiles,gitHints);
   const fileSet = new Set(relFiles);
   const analyses = new Map();
   const sourceCache = new Map();
@@ -689,33 +692,28 @@ export async function buildDependencyGraphAndRepoMap(
 
   async function analyzeAndIndex(rel, keepSource = false) {
     if (analyses.has(rel)) return analyses.get(rel);
-    const abs = path.join(workspaceRoot, rel);
-    let st;
+    let abs, content;
     try {
-      st = fs.statSync(abs);
-      if (st.size > 512 * 1024) return null;
-    } catch {
-      return null;
-    }
-
+      abs = resolveInsideWorkspace(workspaceRoot,rel);
+      assertNotSymlinkTarget(workspaceRoot,abs);
+      const st = fs.lstatSync(abs);
+      if (!st.isFile() || st.size > 512 * 1024) return null;
+      content = fs.readFileSync(abs,'utf8');
+    } catch { return null; }
+    const hash = sha256Text(content);
+    if (keepSource) sourceCache.set(rel, content);
     const cached = astFileCache.get(abs);
     let info;
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    if (cached?.hash === hash) {
       info = { ...cached.info, filePath: rel };
-      if (keepSource) {
-        try {
-          sourceCache.set(rel, fs.readFileSync(abs, 'utf8'));
-        } catch {}
-      }
+      cache.stats.memory_hits++;
     } else {
-      let content;
-      try {
-        content = fs.readFileSync(abs, 'utf8');
-      } catch {
-        return null;
+      info = cache.get(rel,hash);
+      if (info) cache.stats.disk_hits++;
+      else {
+        info = await analyzeFileAst(content, rel);
+        cache.stats.parsed++;
       }
-      if (keepSource) sourceCache.set(rel, content);
-      info = await analyzeFileAst(content, rel);
       if (astFileCache.size >= MAX_AST_CACHE_SIZE) {
         const dropCount = Math.floor(MAX_AST_CACHE_SIZE * 0.2);
         let dropped = 0;
@@ -724,9 +722,10 @@ export async function buildDependencyGraphAndRepoMap(
           if (++dropped >= dropCount) break;
         }
       }
-      astFileCache.set(abs, { mtimeMs: st.mtimeMs, size: st.size, info });
+      astFileCache.set(abs, { hash, info });
     }
 
+    cache.record(rel,hash,info);
     analyses.set(rel, info);
 
     if (info.packageName) {
@@ -841,7 +840,12 @@ export async function buildDependencyGraphAndRepoMap(
     return resolveRelativeImport(fromRel, upPrefix + rest);
   };
 
+  const reusable = cache.reuse(relFiles,tsAliases,seedFiles);
   for (const [rel, info] of analyses.entries()) {
+    if (reusable.has(rel)) {
+      for (const to of reusable.get(rel).edges) addEdge(rel,to);
+      continue;
+    }
     for (const imp of info.imports) {
       if (imp.startsWith('.')) {
         const resolved = info.language === 'python'
@@ -959,7 +963,10 @@ export async function buildDependencyGraphAndRepoMap(
   const nodes = [...analyses.keys()];
   const n = nodes.length;
   const ranks = new Map();
-  if (n > 0) {
+  if (n && reusable.size === n) {
+    for (const u of nodes) ranks.set(u,reusable.get(u).rank);
+    cache.stats.ranks_reused = true;
+  } else if (n > 0) {
     for (const u of nodes) ranks.set(u, 1 / n);
     const d = 0.85;
     for (let iter = 0; iter < 15; iter++) {
@@ -1023,7 +1030,8 @@ export async function buildDependencyGraphAndRepoMap(
     return { text: lines.join('\n'), tokenCount: usedTokens, totalIndexedFiles: n };
   }
 
-  return { analyses, adjOut, adjIn, ranks, getNeighbors, formatRepoMap };
+  cache.save(adjOut,ranks);
+  return { analyses, adjOut, adjIn, ranks, getNeighbors, formatRepoMap, stats:cache.stats };
 }
 
 function collectSyntaxErrors(rootNode, source, redactedSource) {

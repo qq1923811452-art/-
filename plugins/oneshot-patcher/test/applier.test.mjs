@@ -7,6 +7,7 @@ import { packContext } from '../server/lib/packer.mjs';
 import { applyPatchBatch, rollbackPatch } from '../server/lib/applier.mjs';
 import { lineHash2 } from '../server/lib/hashline.mjs';
 import { applySearchReplaceEdits } from '../server/lib/fuzzy-patch.mjs';
+import { parseSource } from '../server/lib/treesitter.mjs';
 
 function makeTempEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oneshot-applier-ws-'));
@@ -73,6 +74,7 @@ test('Selective Hashline apply + optimistic concurrency conflict + atomic rollba
     assert.equal(applied.status, 'SUCCESS');
     assert.ok(applied.batch_id);
     assert.deepEqual(applied.applied_files, ['src/calc.ts', 'src/new_helper.ts']);
+    assert.deepEqual(applied.syntax_checks, applied.applied_files.map(path => ({ path, status: 'ok' })));
     assert.match(fs.readFileSync(filePath, 'utf8'), /return a \+ b \+ 1;/);
     assert.equal(fs.readFileSync(path.join(env.root, 'src/new_helper.ts'), 'utf8'), 'export const VERSION = 2;\n');
 
@@ -90,6 +92,7 @@ test('Selective Hashline apply + optimistic concurrency conflict + atomic rollba
       ],
     });
     assert.equal(staleAttempt.status, 'STALE_CONFLICT');
+    assert.deepEqual(staleAttempt.syntax_checks, []);
     assert.equal(staleAttempt.applied_files.length, 0);
 
     // Atomic rollback restores modified file byte-for-byte & deletes newly created file
@@ -103,6 +106,171 @@ test('Selective Hashline apply + optimistic concurrency conflict + atomic rollba
   } finally {
     env.cleanup();
   }
+});
+
+async function slicedFixture(t, lines, ranges) {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const file = path.join(env.root, 'a.js');
+  const text = lines.join('\n') + '\n';
+  fs.writeFileSync(file, text);
+  const opts = { workspace_root: env.root, plugin_data_dir: env.dataDir };
+  const bundle = await packContext({
+    ...opts, mode: 'pack', format: 'selective_hashline', targets: ['a.js'],
+    slices: { 'a.js': ranges }, skip_repo_map: true, auto_deps: false,
+  });
+  const anchor = n => `${n}:${lineHash2(lines[n - 1])}`;
+  const hunk = (start, end = start, replacement = '// updated') => ({
+    start_anchor: anchor(start), end_anchor: anchor(end), replacement,
+  });
+  const run = (...groups) => applyPatchBatch({
+    ...opts, bundle_id: bundle.bundle_id, atomic_all: true, strict_syntax_check: true,
+    edits: groups.map(hunks => ({ path: 'a.js', hunks })),
+  });
+  return { file, text, hunk, run };
+}
+
+test('Sliced Hashline rejects a hidden gap, but commits both visible segments together', async t => {
+  const f = await slicedFixture(t, ['// one', '// hidden', '// three'], [[1, 1], [3, 3]]);
+  const denied = await f.run([f.hunk(1, 3)]);
+  assert.equal(denied.status, 'PARTIAL_FAIL');
+  assert.deepEqual(denied.syntax_checks, []);
+  assert.equal(denied.batch_id, null);
+  assert.doesNotMatch(JSON.stringify(denied), /\/\/ hidden|local_window/);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), f.text);
+  const applied = await f.run([f.hunk(1)], [f.hunk(3)]);
+  assert.equal(applied.status, 'SUCCESS');
+  assert.deepEqual(applied.syntax_checks, [{ path: 'a.js', status: 'ok' }]);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), '// updated\n// hidden\n// updated\n');
+});
+
+test('A slice rejection identifies the offending entry and hunk within the discarded group', async t => {
+  const f = await slicedFixture(t, ['// one', '// two', '// hidden'], [[1, 2]]);
+  const r = await f.run([f.hunk(1)], [f.hunk(2), f.hunk(3)]);
+  assert.equal(r.status, 'PARTIAL_FAIL');
+  const [failure] = r.failed_hunks;
+  assert.deepEqual(failure.affected_entry_indices, [0, 1]);
+  assert.deepEqual([failure.entry_index, failure.hunk_index], [1, 1]);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), f.text);
+});
+
+test('Sliced syntax diagnostics keep error positions without returning hidden source', async t => {
+  const f = await slicedFixture(t, ['function foo() {', '  const HIDDEN_MARKER = 1;', '}'], [[1, 1]]);
+  const r = await f.run([f.hunk(1, 1, 'function foo() { return (')]);
+  assert.equal(r.status, 'SYNTAX_ERROR');
+  assert.deepEqual(r.syntax_checks, [{ path: 'a.js', status: 'syntax_error' }]);
+  assert.ok(r.syntax_errors[0].errors.some(e => e.line === 2 && e.column > 0));
+  assert.doesNotMatch(JSON.stringify(r), /HIDDEN_MARKER/);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), f.text);
+});
+
+function syntaxFixture(t) {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const opts = { workspace_root: env.root, plugin_data_dir: env.dataDir };
+  const run = (edits, extra = {}) => applyPatchBatch({
+    ...opts, dry_run: true, strict_syntax_check: true, edits, ...extra,
+  });
+  return { opts, run };
+}
+
+const create = (path, content = '') => ({ path, action: 'create', content });
+
+test('Syntax coverage is per call, including empty requests and concurrent dry runs', async t => {
+  const { run } = syntaxFixture(t);
+  const [empty, a, b] = await Promise.all([
+    run([]), run([create('a.js')]), run([create('b.txt')]),
+  ]);
+  assert.equal(empty.status, 'NO_OP');
+  assert.deepEqual(empty.syntax_checks, []);
+  assert.notEqual(empty.syntax_checks, (await run([])).syntax_checks);
+  assert.deepEqual(a.syntax_checks, [{ path: 'a.js', status: 'ok' }]);
+  assert.deepEqual(b.syntax_checks, [{ path: 'b.txt', status: 'unsupported_language' }]);
+});
+
+test('Unchanged text is checked; direct and sequential deletes are not', async t => {
+  const { run, opts } = syntaxFixture(t);
+  const source = 'const a = 1;';
+  for (const name of ['a.js', 'b.js', 'c.js']) {
+    fs.writeFileSync(path.join(opts.workspace_root, name), source + '\n');
+  }
+  const same = { path: 'a.js', start_anchor: `1:${lineHash2(source)}`, replacement: source };
+  const noop = await run([same]);
+  assert.equal(noop.status, 'NO_OP');
+  assert.deepEqual(noop.syntax_checks, [{ path: 'a.js', status: 'ok' }]);
+  const edits = [
+    create('z.txt'), { path: 'c.js', action: 'delete' }, same,
+    { ...same, path: 'b.js', replacement: 'const broken = ;' }, { path: 'b.js', action: 'delete' },
+  ];
+  for (const skip of [true, false]) {
+    const r = await run(edits, { skip_syntax_check: skip });
+    assert.equal(r.status, 'DRY_RUN_OK');
+    assert.deepEqual(r.unchanged_files, ['a.js']);
+    assert.deepEqual(r.syntax_checks, [
+      { path: 'z.txt', status: skip ? 'skipped' : 'unsupported_language' },
+      { path: 'a.js', status: skip ? 'skipped' : 'ok' },
+    ]);
+  }
+});
+
+test('Strict mode still permits an unavailable grammar but reports it separately', async t => {
+  const { run } = syntaxFixture(t);
+  const exists = fs.existsSync;
+  t.mock.method(fs, 'existsSync', p => path.basename(p) === 'tree-sitter-zig.wasm' ? false : exists(p));
+  const r = await run([create('a.zig'), create('b.txt'), create('c.js')]);
+  assert.equal(r.status, 'DRY_RUN_OK');
+  assert.deepEqual(r.syntax_errors, []);
+  assert.deepEqual(r.syntax_checks, [
+    { path: 'a.zig', status: 'parser_unavailable' },
+    { path: 'b.txt', status: 'unsupported_language' },
+    { path: 'c.js', status: 'ok' },
+  ]);
+});
+
+test('Skipping bypasses parsing; parser failures report no details in coverage under either policy', async t => {
+  const { run } = syntaxFixture(t);
+  const { tree } = await parseSource('', 'a.js');
+  const proto = Object.getPrototypeOf(tree);
+  tree.delete();
+  const original = Object.getOwnPropertyDescriptor(proto, 'rootNode');
+  let reads = 0;
+  try {
+    Object.defineProperty(proto, 'rootNode', { get() { reads++; throw new Error('private detail'); } });
+    const edits = [create('a.js', 'const a = 1;')];
+    const skipped = await run(edits, { skip_syntax_check: true });
+    assert.equal(reads, 0);
+    assert.equal(skipped.status, 'DRY_RUN_OK');
+    assert.deepEqual(skipped.syntax_checks, [{ path: 'a.js', status: 'skipped' }]);
+    for (const strict of [false, true]) {
+      const r = await run(edits, { strict_syntax_check: strict });
+      assert.equal(r.status, strict ? 'SYNTAX_ERROR' : 'DRY_RUN_OK');
+      assert.deepEqual(r.syntax_checks, [{ path: 'a.js', status: 'parse_error' }]);
+    }
+    assert.ok(reads >= 2);
+  } finally {
+    Object.defineProperty(proto, 'rootNode', original);
+  }
+});
+
+test('Coverage reflects the check stage, not the commit list or batch status', async t => {
+  const { opts, run } = syntaxFixture(t);
+  const edits = [
+    create('bad.js', 'const bad = ;'), create('good.js', 'const good = 1;'),
+    create('placeholder.js', '// [REDACTED_SECRET]'),
+  ];
+  const rows = [{ path: 'bad.js', status: 'syntax_error' }, { path: 'good.js', status: 'ok' }];
+  const partial = { allow_partial_on_syntax_error: true, dry_run: false };
+  const aborted = await run(edits, { ...partial, atomic_all: true });
+  assert.equal(aborted.status, 'SYNTAX_ERROR');
+  assert.deepEqual(aborted.syntax_checks, rows);
+  assert.deepEqual(fs.readdirSync(opts.workspace_root), []);
+  const committed = await run(edits, partial);
+  assert.equal(committed.status, 'PARTIAL_FAIL');
+  assert.deepEqual(committed.syntax_checks, rows);
+  assert.deepEqual(committed.applied_files, ['good.js']);
+  assert.deepEqual(fs.readdirSync(opts.workspace_root), ['good.js']);
+  assert.equal((await rollbackPatch({ ...opts, batch_id: committed.batch_id })).status, 'RESTORED');
+  assert.deepEqual(fs.readdirSync(opts.workspace_root), []);
 });
 
 test('4-tier cascading fuzzy SEARCH/REPLACE matcher handles exact, rtrim, reindent, and Levenshtein >= 0.92', () => {
