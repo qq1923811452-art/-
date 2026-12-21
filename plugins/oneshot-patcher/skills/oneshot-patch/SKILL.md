@@ -50,8 +50,9 @@ For new work, use `discover` if necessary, then `mode:"pack"`, `format:"auto"`,
 ranges) and read-only `skeletons`. Inspect warnings and actual emitted grants.
 Unknown folded logic? Request `mode:"append_delta"`, `append_to_bundle_id`
 and `need_files:["path:symbol"]`, then read the new XML. Never rewrite or
-reorder the parent. A repair ticket adds no authorization. A sliced main
-target cannot gain hidden lines by appending another Delta: repack instead.
+reorder the parent. A repair ticket adds no authorization. Neither a Delta
+nor a SHA override unlocks a main skeleton or hidden Hashline segment.
+Repack the needed scope as an editable main target instead.
 
 ## 4. Apply, verify, report
 

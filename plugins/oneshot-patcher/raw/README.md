@@ -6,8 +6,9 @@ The optional strict stdio server is a different entry point.
 The separate verification CLI can build, patch and destroy a private replica.
 It can also run a small, locally reviewed Node test plan. Only the separate
 local `flow.mjs apply` command can commit from this adapter.
-The adapter and MCP both check
-visible edits on integrity-tracked, sliced Hashline main targets. The
+The adapter and MCP both reject writes to skeletons in integrity-tracked
+main bundles and check visible edits on sliced Hashline main targets.
+Repack a skeleton as an editable main target before editing it. The
 adapter additionally requires a local pin and a closed set of target paths.
 Batch 25 uses the existing short forms, not a new patch parser.
 
@@ -137,7 +138,10 @@ lexical arrows; Kotlin and Python functions; Java and C# methods/constructors
 with block bodies; C and C++ function definitions with compound statements.
 Use an explicit range for template declarations and expression-bodied
 C# members. Header grammar selection for `.h` uses C++ source hints.
-Include any export or decorator owned by the AST declaration.
+Include any export, decorator or annotation owned by the AST declaration.
+For a top-level `.kt` function with a split `@Name(arg)` prefix, use the
+annotation line, not the inner `fun` line. The adapter requires a second
+clean parse of that exact span as one declaration in one visible segment.
 The original must parse cleanly. An unknown language, ambiguous same-line
 declarations, partial lines, trailing comments and hidden or split spans
 are refused. No brace counting, symbol guessing or text fallback. Use

@@ -118,6 +118,37 @@ test('B06 Kotlin annotation, Java method, TS class method and decorated Python u
   }
 });
 
+const annotated = ['@Deprecated("old")','fun next(n: Int): Int =','    n + 1','fun sibling() = 4'];
+const updated = annotated.slice(0,3).join('\n').replace('n + 1','n + 2');
+
+test('Kotlin @@BLOCK starts at the argument annotation and stops before the sibling',async t=>{
+  const f=await fixture(t,annotated,[[1,3]],'A.kt','\r\n');
+  const req=await f.run(block(f.key(1),updated));
+  const [h]=req.edits[0].hunks;
+  assert.equal(h.start_anchor,f.key(1));
+  assert.equal(h.end_anchor,f.key(3));
+  const explicit=await f.run(`@@REPLACE ${f.key(1)} ${f.key(3)}\n${updated}\n@@END`);
+  assert.deepEqual(req.edits,explicit.edits);
+  await assert.rejects(f.run(block(f.key(2),updated)),/visible function/);
+  const r=await applyPatchBatch({...f.config,...req,dry_run:false});
+  assert.equal(r.status,'SUCCESS');
+  assert.equal(fs.readFileSync(f.file,'utf8'),f.original.replace('n + 1','n + 2'));
+  assert.equal((await rollbackPatch({...f.config,batch_id:r.batch_id})).status,'RESTORED');
+  assert.equal(fs.readFileSync(f.file,'utf8'),f.original);
+});
+
+test('Kotlin @@BLOCK refuses hidden, split and ambiguous annotation boundaries',async t=>{
+  for (const [lines,ranges,starts] of [
+    [annotated,[[2,3]],[2]], [annotated,[[1,1],[2,3]],[1,2]],
+    [[annotated[0],'// keep',...annotated.slice(1)],undefined,[1,3]],
+    [['@Test',...annotated],undefined,[1,2,3]],
+  ]) {
+    const f=await fixture(t,lines,ranges,'A.kt');
+    for (const n of starts) await assert.rejects(f.run(block(f.key(n),updated)),/visible function|slice boundary/);
+    assert.equal(fs.readFileSync(f.file,'utf8'),f.original);
+  }
+});
+
 test('B07 snapshot precedes asynchronous resume, stale hidden saves and symlinks are denied',async t=>{
   const f = await fixture(t,rows,[[2,6]]);
   const cmd = block(f.key(2)), reply = f.wrap(cmd);

@@ -35,6 +35,21 @@ function readAnchors(body, ranges, count) {
 }
 
 export function readMainGrants(xml, workspace, { slicesOnly = false } = {}) {
+  return parseMain(xml, workspace, slicesOnly).files;
+}
+
+// The editor allows new paths, so it must distinguish an omitted path from
+// a read-only one. Both restrictions come from the same verified XML bytes.
+export function readEditorRestrictions(xml, workspace) {
+  const key = path => process.platform === 'win32' ? path.toLowerCase() : path;
+  const { files, skeletons } = parseMain(xml, workspace, true, key);
+  return {
+    isSkeleton: rel => skeletons.has(key(rel)),
+    sliceFor: rel => files.get(key(rel)),
+  };
+}
+
+function parseMain(xml, workspace, slicesOnly, key = path => path) {
   const open = /^<oneshot_bundle bundle_id="bnd_\d{14}_[0-9a-f]{6}" workspace="([^"<>\n]+)" edit_format="(?:selective_hashline|search_replace)" token_budget="\d+"(?: mixed_formats="true")?>\n/.exec(xml);
   requireOk(open, 'Expected native main XML');
   requireOk(decode(open[1]) === workspace, 'Canonical workspace moved; repack before continuing');
@@ -68,7 +83,7 @@ export function readMainGrants(xml, workspace, { slicesOnly = false } = {}) {
     body('outline');
   }
   take('  <files>\n');
-  const files = new Map(), seen = new Set();
+  const files = new Map(), skeletons = new Set(), seen = new Set();
   const header = /    <file path="([^"<>\n]+)" tier="(editable|skeleton)" sha256="([0-9a-f]{64})" total_lines="(\d+)"([^>\n]*)>/y;
   while (xml.startsWith('    <file ', pos)) {
     header.lastIndex = pos;
@@ -76,11 +91,14 @@ export function readMainGrants(xml, workspace, { slicesOnly = false } = {}) {
     requireOk(m, 'Unsupported file header');
     pos = header.lastIndex;
     const [, raw, tier, sha, total, attrs] = m;
-    const path = decode(raw), count = Number(total);
+    const path = key(decode(raw)), count = Number(total);
     requireOk(!seen.has(path) && !path.split('/').some(p => !p || p === '.' || p === '..'), 'Invalid or duplicate path');
     seen.add(path);
     const content = body('file');
-    if (tier === 'skeleton') continue;
+    if (tier === 'skeleton') {
+      skeletons.add(path);
+      continue;
+    }
     const fields = /^ format="(selective_hashline|search_replace)"(?: ranges="([0-9,-]+)")?(?: redacted_lines="([0-9,]+)")?$/.exec(attrs);
     requireOk(fields && Number.isSafeInteger(count), 'Invalid editable header');
     const [, format, ranges, redacted] = fields;
@@ -100,7 +118,7 @@ export function readMainGrants(xml, workspace, { slicesOnly = false } = {}) {
   if (!seen.size) take('\n');
   take('  </files>\n</oneshot_bundle>\n');
   requireOk(pos === xml.length, 'Unexpected bundle end');
-  return files;
+  return { files, skeletons };
 }
 
 // Each start anchor stores its own segment end. Two visible endpoints do not authorize the gap.

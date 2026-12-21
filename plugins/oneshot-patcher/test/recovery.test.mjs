@@ -19,6 +19,60 @@ function setup(t){
   });
   return {workspace_root,plugin_data_dir,edits};
 }
+
+test('EXDEV on the second replace never copies over the target or leaves a false rollback receipt',async t=>{
+  const args=setup(t);
+  const dst=path.join(args.workspace_root,'b.js');
+  const rename=fs.renameSync, copy=fs.copyFileSync;
+  let attempts=0, copies=0;
+  t.mock.method(fs,'renameSync',function(a,b){
+    if (b===dst) {
+      attempts++;
+      throw Object.assign(new Error('injected EXDEV'),{code:'EXDEV'});
+    }
+    return rename(a,b);
+  });
+  t.mock.method(fs,'copyFileSync',function(a,b,...rest){
+    if (b===dst) copies++;
+    return copy(a,b,...rest);
+  });
+  await assert.rejects(applyPatchBatch({...args,atomic_all:true}),/injected EXDEV/);
+  assert.equal(attempts,1);
+  assert.equal(copies,0);
+  assert.deepEqual(fs.readdirSync(args.workspace_root).sort(),['a.js','b.js']);
+  for (const {path:rel} of args.edits) {
+    assert.deepEqual(fs.readFileSync(path.join(args.workspace_root,rel)),Buffer.from('const x=1;\n'));
+  }
+  const dir=path.join(args.plugin_data_dir,'snapshots');
+  const [id]=fs.readdirSync(dir).filter(name=>name.startsWith('bat_'));
+  const m=JSON.parse(fs.readFileSync(path.join(dir,id,'manifest.json')));
+  assert.equal(m.status,'ROLLED_BACK');
+  assert.equal(m.rolled_back,true);
+  assert.deepEqual(m.committed_files,['a.js']);
+  assert.deepEqual(m.reverted_files,['a.js']);
+  assert.deepEqual(scanRecovery(args.plugin_data_dir,args.workspace_root).pending,[]);
+  assert.equal((await rollbackPatch({...args,batch_id:id,recovery:'inspect'})).status,'ALREADY_ROLLED_BACK');
+});
+
+test('busy rename rechecks the target before retry and preserves a concurrent save',async t=>{
+  const args=setup(t), dst=path.join(args.workspace_root,'b.js');
+  const rename=fs.renameSync;
+  let attempts=0;
+  t.mock.method(fs,'renameSync',function(a,b){
+    if (b===dst && ++attempts===1) {
+      fs.writeFileSync(dst,'manual save\n');
+      throw Object.assign(new Error('busy'),{code:'EBUSY'});
+    }
+    return rename(a,b);
+  });
+  const result=await applyPatchBatch({...args,atomic_all:true});
+  assert.equal(attempts,1);
+  assert.equal(result.status,'STALE_CONFLICT');
+  assert.deepEqual(result.reverted_files,['a.js']);
+  assert.equal(fs.readFileSync(dst,'utf8'),'manual save\n');
+  assert.equal(fs.readFileSync(path.join(args.workspace_root,'a.js'),'utf8'),'const x=1;\n');
+});
+
 test('only abandoned zero-byte locks get short grace; fresh, partial and live owners survive',async t=>{
   const {plugin_data_dir:pluginDataDir}=setup(t);
   const dir=path.join(pluginDataDir,'locks');

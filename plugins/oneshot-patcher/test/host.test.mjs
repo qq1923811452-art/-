@@ -8,6 +8,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {applyPatchBatch} from '../server/lib/applier.mjs';
 import {packContext} from '../server/lib/packer.mjs';
+import {lineHash2} from '../server/lib/hashline.mjs';
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'host-')));
@@ -31,6 +32,62 @@ async function connect(t, f, ui='disabled', policy='fixed') {
 }
 const pack = {mode:'pack',targets:['a.js'],auto_deps:false,skip_repo_map:true};
 const call = (client,args,name='pack_context')=>client.callTool({name,arguments:args});
+
+test('fixed editor: main skeletons stay read-only across actions, SHA overrides and deltas',async t=>{
+  const f=fixture(t), client=await connect(t,f);
+  const p=(await call(client,{...pack,skeletons:['b.js']})).structuredContent;
+  assert.deepEqual(p.skeleton_files,['b.js']);
+  const {bundle_id}=p;
+  const {delta_id}=(await call(client,{mode:'append_delta',append_to_bundle_id:bundle_id,
+    need_files:['b.js','c.js']})).structuredContent;
+  assert.ok(delta_id);
+  const edit=name=>({path:`${name}.js`,format:'search_replace',
+    search:`export const ${name}=0;`,replace:`export const ${name}=1;`});
+  const b=edit('b'), del={action:'delete',path:b.path};
+  const overwrite={path:b.path,action:'create',overwrite:true,content:b.replace};
+  const apply=async (edits,opts={})=>(await call(client,
+    {bundle_id,atomic_all:true,edits,...opts},'apply_patch_batch')).structuredContent;
+  const cases=[
+    [[b],{dry_run:true}], [[b]], [[del]], [[overwrite]], [[del,overwrite]],
+    [[{path:'./b.js',start_anchor:`1:${lineHash2(b.search)}`,replacement:b.replace}]],
+    [[{...b,delta_id,expected_sha256:p.file_hashes[b.path]}],{bundle_id:undefined}],
+    [[b],{delta_id}], [[edit('a'),b]],
+  ];
+  if (process.platform==='win32') cases.push([[{...b,path:'B.JS'}]]);
+  for (const [edits,opts] of cases) {
+    const r=await apply(edits,opts);
+    assert.equal(r.status,'PARTIAL_FAIL');
+    assert.deepEqual(r.applied_files,[]);
+    assert.equal(r.batch_id,null);
+    assert.equal(r.failed_hunks.length,1);
+    const [failure]=r.failed_hunks;
+    assert.match(failure.reason,/skeleton is read-only/);
+    assert.equal(failure.file_discarded,true);
+    assert.deepEqual(failure.affected_entry_indices,edits.flatMap((e,i)=>e.path==='a.js'?[]:[i]));
+    assert.ok(!('local_window' in failure));
+    for (const name of ['a','b']) assert.equal(fs.readFileSync(path.join(f.a,`${name}.js`),'utf8'),edit(name).search+'\n');
+  }
+  assert.equal((await apply([edit('c')],{dry_run:true,delta_id})).status,'DRY_RUN_OK');
+  const fresh=(await call(client,{...pack,targets:['b.js']})).structuredContent;
+  assert.equal((await apply([b],{bundle_id:fresh.bundle_id,dry_run:true})).status,'DRY_RUN_OK');
+});
+
+test('editor restrictions use decoded XML paths, not metadata lists or CDATA examples',async t=>{
+  const f=fixture(t), name='a&b.js', opts={workspace_root:f.a,plugin_data_dir:f.data};
+  fs.writeFileSync(path.join(f.a,name),'const n=1;\n');
+  fs.writeFileSync(path.join(f.a,'a.js'),'// <file path="a.js" tier="skeleton">]]>\nexport const a=0;\n');
+  const {bundle_id}=await packContext({...opts,...pack,skeletons:[name]});
+  const file=path.join(f.data,'bundles',bundle_id+'.meta.json');
+  const meta=JSON.parse(fs.readFileSync(file));
+  meta.skeleton_files=['a.js'];
+  fs.writeFileSync(file,JSON.stringify(meta));
+  const r=await applyPatchBatch({...opts,bundle_id,dry_run:true,edits:[
+    {action:'delete',path:'a.js'}, {action:'delete',path:name},
+  ]});
+  assert.equal(r.status,'PARTIAL_FAIL');
+  assert.deepEqual(r.applied_files,['a.js']);
+  assert.deepEqual(r.failed_hunks.map(h=>h.path),[name]);
+});
 
 test('write tools reject misspellings before touching the workspace',async t=>{
   const f=fixture(t), client=await connect(t,f,'enabled');

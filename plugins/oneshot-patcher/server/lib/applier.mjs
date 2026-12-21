@@ -42,7 +42,7 @@ import {
   validateBundleChainLocked,
   validateBundleMainBinding,
 } from './packer.mjs';
-import { assertVisibleEdits, readMainGrants } from './visible-grants.mjs';
+import { assertVisibleEdits, readEditorRestrictions } from './visible-grants.mjs';
 
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -922,7 +922,7 @@ async function applyPatchBatchLocked({
   syntaxChecks,
 }) {
   let bundleMeta = null;
-  let slicedGrants = null;
+  let restrictions = null;
   if (bundleId) {
     const lockedBound = validateBundleMainBinding({
       bundleId,
@@ -945,7 +945,7 @@ async function applyPatchBatchLocked({
         'Reviewed inputs or syntax coverage changed before commit');
     }
     if (lockedBound.isIntegrityTracked) {
-      slicedGrants = readMainGrants(lockedBound.mainXmlText, workspaceRoot, { slicesOnly: true });
+      restrictions = readEditorRestrictions(lockedBound.mainXmlText, workspaceRoot);
     }
   }
 
@@ -1027,6 +1027,24 @@ async function applyPatchBatchLocked({
     }
 
     const existsOnDisk = lstat !== null;
+    if (restrictions?.isSkeleton(rel)) {
+      const first = entries[0];
+      const reason = 'Main bundle skeleton is read-only; repack this file as an editable target.';
+      // Keep an ordinary create collision batch-fatal, even in non-atomic mode.
+      if (existsOnDisk && entryAction(first) === 'create' && !first.overwrite) {
+        staleConflicts.push({ path: rel, entry_index: first._entryIndex, reason });
+      } else {
+        failedHunks.push({
+          path: rel,
+          entry_index: first._entryIndex,
+          file_discarded: true,
+          affected_entry_indices: affectedEntryIndices,
+          reason,
+        });
+      }
+      continue;
+    }
+
     const originalBuf = !existsOnDisk ? null :
       params[RAW] ? readBoundFile(abs, 2 * 1024 * 1024) : fs.readFileSync(abs);
     const originalMode = existsOnDisk ? (lstat.mode & 0o777) : null;
@@ -1144,7 +1162,7 @@ async function applyPatchBatchLocked({
       continue;
     }
 
-    const sliceGrant = slicedGrants?.get(rel) ?? null;
+    const sliceGrant = restrictions?.sliceFor(rel);
     if (sliceGrant) {
       if (actualSha !== sliceGrant.sha) {
         staleConflicts.push({

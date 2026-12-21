@@ -39,8 +39,33 @@ function cleanEdge(node,side) {
   return true;
 }
 
+function precedingAnnotation(node) {
+  let prev = node.previousNamedSibling;
+  while (prev?.type.includes('comment')) prev = prev.previousNamedSibling;
+  if (prev?.type === 'annotation') return prev;
+  return prev?.type === 'prefix_expression' && prev.firstNamedChild?.type === 'annotation' ? prev : null;
+}
+
+// With a following sibling, the Kotlin grammar can split @Name(arg) from
+// a top-level function. Confirm the exact span in isolation, never just "fun".
+async function confirmsKotlinStart(text,rel,prefix,decl) {
+  if (prefix.type !== 'prefix_expression' || prefix.namedChildCount !== 2 ||
+      prefix.lastNamedChild.type !== 'parenthesized_expression' || precedingAnnotation(prefix) ||
+      !/^[ \t]*\n[ \t]*$/.test(text.slice(prefix.endIndex,decl.startIndex))) return false;
+  const span = text.slice(prefix.startIndex,decl.endIndex);
+  const parsed = await parseSource(span,rel);
+  if (!parsed) return false;
+  try {
+    const root = parsed.tree.rootNode, fn = root.firstNamedChild;
+    if (root.hasError || root.namedChildCount !== 1 || fn.type !== 'function_declaration' ||
+        fn.startIndex !== 0 || fn.endIndex !== span.length || fn.firstNamedChild?.type !== 'modifiers') return false;
+    const annotation = fn.firstNamedChild.firstNamedChild;
+    return annotation?.type === 'annotation' && annotation.text === prefix.text;
+  } finally { parsed.tree.delete(); }
+}
+
 // Unlike symbol discovery, a write authorization must never use a text fallback.
-async function indexBlocks(text, rel) {
+async function indexBlocks(text, rel, requested) {
   const parsed = await parseSource(text,rel);
   const index = new Map();
   if (!parsed) return index;
@@ -48,15 +73,20 @@ async function indexBlocks(text, rel) {
   try {
     const types = owners[langName];
     if (!types || tree.rootNode.hasError) return index;
+    const kotlinFile = langName === 'kotlin' && /\.kt$/i.test(rel);
     for (const node of tree.rootNode.descendantsOfType(types)) {
       const decl = declaration(node);
       if (!decl) continue;
-      const first = decl.startPosition.row + 1, last = decl.endPosition.row + 1;
-      const left = text.lastIndexOf('\n',decl.startIndex-1) + 1;
+      const prefix = kotlinFile && decl.parent?.type === 'source_file' ? precedingAnnotation(decl) : null;
+      const start = prefix ?? decl;
+      const first = start.startPosition.row + 1, last = decl.endPosition.row + 1;
+      if (!requested.has(first)) continue;
+      if (prefix && !await confirmsKotlinStart(text,rel,prefix,decl)) continue;
+      const left = text.lastIndexOf('\n',start.startIndex-1) + 1;
       const right = text.indexOf('\n',decl.endIndex);
       // Whole-line replacement must not consume comments, siblings or enclosing syntax.
-      const whole = cleanEdge(decl,'firstChild') && cleanEdge(decl,'lastChild') &&
-        !/[^ \t]/.test(text.slice(left,decl.startIndex)) &&
+      const whole = cleanEdge(start,'firstChild') && cleanEdge(decl,'lastChild') &&
+        !/[^ \t]/.test(text.slice(left,start.startIndex)) &&
         !/[^ \t]/.test(text.slice(decl.endIndex,right < 0 ? text.length : right));
       index.set(first, whole && !index.has(first) ? last : null);
     }
@@ -75,7 +105,8 @@ export async function resolveBlocks(workspace, rel, grant, pending) {
   }
   const lf = text.replaceAll('\r\n','\n');
   const lines = lf.split('\n');
-  const index = await indexBlocks(lf,rel);
+  const requested = new Set(pending.map(({hunk})=>parseInt(hunk.start_anchor,10)));
+  const index = await indexBlocks(lf,rel,requested);
   for (const {hunk,line,occupied} of pending) {
     const first = parseInt(hunk.start_anchor,10);
     const last = index.get(first);

@@ -523,41 +523,22 @@ export function atomicWriteBuffer(
     }
   }
 
-  // Non-exclusive atomic replace: stage & close temp file, re-run beforePublish before EVERY
-  // rename attempt and before EXDEV copy fallback (D03, D04).
+  // The temp file is a sibling. If atomic rename is unavailable (even EXDEV),
+  // never copy over the live target: a failed copy can already have published bytes.
   writeTempFileClosed(tmpPath, buf, mode);
   try {
-    let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (typeof beforePublish === 'function') {
         beforePublish();
       }
-      let renameErr = null;
       try {
         fs.renameSync(tmpPath, targetPath);
         return;
       } catch (err) {
-        renameErr = err;
-      }
-      lastErr = renameErr;
-      if (renameErr && renameErr.code === 'EXDEV') {
-        if (typeof beforePublish === 'function') {
-          beforePublish();
-        }
-        fs.copyFileSync(tmpPath, targetPath);
-        if (mode !== null && process.platform !== 'win32') {
-          fs.chmodSync(targetPath, mode);
-        }
-        fs.unlinkSync(tmpPath);
-        return;
-      }
-      if (renameErr && (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY') && attempt < 2) {
+        if (attempt === 2 || (err?.code !== 'EPERM' && err?.code !== 'EBUSY')) throw err;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 35 * (attempt + 1));
-        continue;
       }
-      throw renameErr;
     }
-    throw lastErr;
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
