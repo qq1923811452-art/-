@@ -269,7 +269,7 @@ function readEditableSource(abs, st) {
 }
 
 function readSafeSourceFile(
-  workspaceRoot, rawPath, ig, { rejectSymlinks = false, maxBytes = resolveMaxSourceFileBytes() } = {},
+  workspaceRoot, rawPath, ig, { reference = false, rejectSymlinks = reference, maxBytes = resolveMaxSourceFileBytes() } = {},
 ) {
   const abs = resolveInsideWorkspace(workspaceRoot, rawPath);
   const rel = toPosixRel(workspaceRoot, abs);
@@ -283,7 +283,8 @@ function readSafeSourceFile(
   } catch {
     return { ok: false, rel, warning: `File not found: ${rel}` };
   }
-  if (!st.isFile()) {
+  // A second name for a reference could reintroduce its hidden lines via the graph.
+  if (!st.isFile() || (reference && st.nlink !== 1n)) {
     return { ok: false, rel, warning: `File not found: ${rel}` };
   }
   if (isBlockedSecretFile(rel)) {
@@ -298,6 +299,7 @@ function readSafeSourceFile(
   if (st.size > maxBytes) {
     return {
       ok: false,
+      code: 'OVERSIZED',
       rel,
       warning: `Skipped oversized file (${st.size} bytes > ${maxBytes} byte limit): ${rel}`,
     };
@@ -313,7 +315,9 @@ function readSafeSourceFile(
     return { ok: false, rel, warning: `Skipped binary content: ${rel}` };
   }
   const sha256 = sha256Buffer(buf);
-  const rawDecoded = buf.toString('utf8');
+  const rawDecoded = reference
+    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf)
+    : buf.toString('utf8');
   const textWithoutBom = rawDecoded.startsWith('\uFEFF') ? rawDecoded.slice(1) : rawDecoded;
   const lineCount = countLogicalLines(textWithoutBom);
   const redactedRes = redactSecrets(textWithoutBom);
@@ -393,6 +397,104 @@ function mergeLineRanges(ranges) {
     }
   }
   return merged;
+}
+
+const MAX_REFERENCE_TOKENS = 5000;
+const DEVICE_NAME = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)/i;
+const pathKey = rel => process.platform === 'win32' ? rel.toLowerCase() : rel;
+
+function rejectReference(reason) {
+  throw Object.assign(new Error(`reference_slices: ${reason}`), { code: `REF_${reason}` });
+}
+
+// Validate the complete request before opening any reference. Never reuse editable slices.
+function parseReferences(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      ![null, Object.prototype].includes(Object.getPrototypeOf(input))) rejectReference('INVALID');
+  const paths = Object.keys(input);
+  if (Reflect.ownKeys(input).length !== paths.length) rejectReference('INVALID');
+  if (!paths.length || paths.length > 32) rejectReference('LIMIT');
+  const specs = new Map();
+  let requested = 0;
+  for (const rel of paths.sort()) {
+    if (rel.length > 512 || !rel.isWellFormed() || /[:\\*?"<>|\p{Cc}]/u.test(rel) ||
+        rel === 'constructor' || rel === 'prototype' ||
+        rel.split('/').some(p => !p || p.startsWith('.') || /[. ]$/.test(p) || p === '__proto__' || DEVICE_NAME.test(p))) {
+      rejectReference('PATH');
+    }
+    const key = pathKey(rel);
+    if (specs.has(key)) rejectReference('CONFLICT');
+    const raw = Object.getOwnPropertyDescriptor(input, rel).value;
+    if (!Array.isArray(raw) || !raw.length || requested + raw.length > 128) rejectReference('LIMIT');
+    requested += raw.length;
+    const pairs = [];
+    for (const pair of raw) {
+      if (!Array.isArray(pair) || pair.length !== 2) rejectReference('RANGE');
+      const [a, b] = pair;
+      if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 1 || a > b) rejectReference('RANGE');
+      pairs.push([a, b]);
+    }
+    specs.set(key, { rel, ranges: mergeLineRanges(pairs) });
+  }
+  return specs;
+}
+
+function prepareReferences(root, specs, targets, skeletons, ig, maxBytes) {
+  const conflicts = abs => specs.has(pathKey(toPosixRel(root, abs)));
+  function reserve(abs) {
+    if (conflicts(abs) || (fs.existsSync(abs) && conflicts(fs.realpathSync(abs)))) rejectReference('CONFLICT');
+  }
+  for (const abs of targets.keys()) reserve(abs);
+  for (const name of skeletons) reserve(resolveInsideWorkspace(root, name));
+
+  const items = [];
+  const stats = { files: specs.size, ranges: 0, tokens: 0, outside_redacted_files: 0 };
+  for (const { rel, ranges } of specs.values()) {
+    let source;
+    try {
+      source = readSafeSourceFile(root, rel, ig, { reference: true, maxBytes });
+    } catch {
+      rejectReference('UNSAFE');
+    }
+    if (source.code === 'OVERSIZED') rejectReference('OVERSIZED');
+    if (!source.ok || source.rel !== rel || /\r(?!\n)/.test(source.safeText)) rejectReference('UNSAFE');
+    if (ranges.at(-1)[1] > source.lineCount) rejectReference('RANGE');
+    if (source.redacted) {
+      if (!source.redactedLines.length || source.redactedLines.some(n => ranges.some(([a, b]) => a <= n && n <= b))) {
+        rejectReference('REDACTED');
+      }
+      stats.outside_redacted_files++;
+    }
+    const lines = splitLogicalLines(source.safeText);
+    if (lines.length !== source.lineCount) rejectReference('UNSAFE');
+    const body = ranges.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join('\n// ... [slice gap] ...\n');
+    if (estimateTokens(body) > MAX_REFERENCE_TOKENS) rejectReference('TOKEN_LIMIT');
+    // Never carry hidden line numbers or the full source into the XML renderer.
+    const file = { rel, sha256: source.sha256, lineCount: source.lineCount };
+    items.push({ file, body, rangeAttr: ` ranges="${formatRequestedRanges(ranges)}"` });
+    stats.ranges += ranges.length;
+  }
+  return { items, excluded: specs, stats };
+}
+
+// Above the analysis cap the graph issues a workspace-wide search outside its file list.
+// Keep direct imports in the bounded set even when the directory listing puts them last.
+async function referenceGraphFiles(files, excluded, targets, limit) {
+  const available = files.filter(p => !excluded.has(pathKey(p)));
+  if (available.length <= limit) return available;
+  const code = available.filter(p => detectLanguage(p) !== null);
+  if (code.length <= limit) return available;
+  const seeds = new Set(targets.map(f => f.rel));
+  const dirs = new Set(targets.map(f => path.posix.dirname(f.rel)));
+  const imported = new Set();
+  const stem = p => path.posix.basename(p, path.posix.extname(p));
+  for (const f of targets.slice(0, limit)) {
+    if (f.safeText.length > 512 * 1024) continue;
+    const { imports } = await analyzeFileAst(f.safeText, f.rel);
+    for (const name of imports) imported.add(stem(name));
+  }
+  const priority = p => seeds.has(p) ? 0 : imported.has(stem(p)) ? 1 : dirs.has(path.posix.dirname(p)) ? 2 : 3;
+  return code.sort((a, b) => priority(a) - priority(b)).slice(0, limit);
 }
 
 function resolveEditableFileFormat(formatMode, shownLineCount, fallbackFormat = 'selective_hashline') {
@@ -1334,6 +1436,9 @@ export async function packContext(params = {}) {
   const mode = params.append_to_bundle_id
     ? 'append_delta'
     : (params.mode || (params.targets?.length ? 'pack' : 'discover'));
+  if (params.reference_slices !== undefined && (mode !== 'pack' || params.append_to_bundle_id !== undefined)) {
+    rejectReference('MODE');
+  }
   // Bind pack/append_delta permanently to the canonical physical directory (H02);
   // keep resolved display path in discover mode for host/UI compatibility.
   const workspaceRoot = mode === 'discover' ? displayWorkspaceRoot : canonicalWorkspaceRoot;
@@ -1761,6 +1866,8 @@ export async function packContext(params = {}) {
     else entry.wholeFile = true;
   }
 
+  const refs = params.reference_slices === undefined ? null :
+    prepareReferences(workspaceRoot, parseReferences(params.reference_slices), targetEntries, rawSkeletons, ig, maxBytes);
   const targetFiles = [];
   const targetSeen = new Set();
   const symbolSlicedFiles = new Set();
@@ -1792,10 +1899,16 @@ export async function packContext(params = {}) {
   const includeRepoMap = shouldIncludeRepoMap(params);
   let graph = null;
   let autoDeps = [];
-  if (params.auto_deps !== false || includeRepoMap) {
+  // The graph reads root alias configs independently of its file list.
+  const reservedConfig = refs && ['tsconfig.json', 'jsconfig.json'].some(p => refs.excluded.has(p));
+  if (!reservedConfig && (params.auto_deps !== false || includeRepoMap)) {
     const listed = await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 });
-    graph = await buildDependencyGraphAndRepoMap(workspaceRoot, listed.files, {
-      ...graphOptions, maxAnalyzeFiles: 260,
+    const maxAnalyzeFiles = 260;
+    const candidates = refs
+      ? await referenceGraphFiles(listed.files, refs.excluded, targetFiles, maxAnalyzeFiles)
+      : listed.files;
+    graph = await buildDependencyGraphAndRepoMap(workspaceRoot, candidates, {
+      ...graphOptions, maxAnalyzeFiles,
       seedFiles: targetFiles.map((f) => f.rel),
     });
     if (params.auto_deps !== false && targetFiles.length > 0) {
@@ -1816,7 +1929,8 @@ export async function packContext(params = {}) {
   const skeletonFiles = [];
   const skeletonSeen = new Set();
   for (const s of [...rawSkeletons, ...autoDeps]) {
-    const readRes = readSafeSourceFile(workspaceRoot, s, ig, { maxBytes });
+    if (refs?.excluded.has(pathKey(s))) continue;
+    const readRes = readSafeSourceFile(workspaceRoot, s, ig, { rejectSymlinks: !!refs, maxBytes });
     if (!readRes.ok) {
       if (rawSkeletons.includes(s)) warnings.push(readRes.warning);
       continue;
@@ -1950,7 +2064,7 @@ export async function packContext(params = {}) {
     warnings.push('Budget auto-trimmed Tier 3 repo map to stay below soft warning threshold.');
   }
 
-  if (rollingTokens > hardCapTokens && renderedTargets.length > 1) {
+  if (!refs && rollingTokens > hardCapTokens && renderedTargets.length > 1) {
     for (let i = renderedTargets.length - 1; i >= 1 && rollingTokens > hardCapTokens; i--) {
       const item = renderedTargets[i];
       if (item.tier === 'skeleton' || item.rangeAttr) continue;
@@ -1973,7 +2087,7 @@ export async function packContext(params = {}) {
   // Assemble COMPLETE XML in memory and validate final token count BEFORE touching disk (R19)
   const bundleId = makeBundleId();
   let formatSummary = summarizeRenderedTargetFormats(renderedTargets, fallbackEditFormat);
-  const rebuildBundleXml = (renderedOutlines = []) => {
+  const rebuildBundleXml = (renderedOutlines = [], skeletons = renderedSkeletons) => {
     formatSummary = summarizeRenderedTargetFormats(renderedTargets, fallbackEditFormat);
     return buildBundleXml({
       bundleId,
@@ -1983,7 +2097,7 @@ export async function packContext(params = {}) {
       tokenBudget,
       repoMapText,
       renderedTargets,
-      renderedSkeletons,
+      renderedSkeletons: skeletons,
       renderedOutlines,
     });
   };
@@ -2006,7 +2120,7 @@ export async function packContext(params = {}) {
       xml = rebuildBundleXml();
       actualTokenCount = estimateTokens(xml);
     }
-    if (actualTokenCount > hardCapTokens && renderedTargets.length > 1) {
+    if (!refs && actualTokenCount > hardCapTokens && renderedTargets.length > 1) {
       for (let i = renderedTargets.length - 1; i >= 1 && actualTokenCount > hardCapTokens; i--) {
         const item = renderedTargets[i];
         if (item.tier === 'skeleton' || item.rangeAttr) continue;
@@ -2055,7 +2169,34 @@ export async function packContext(params = {}) {
     const outline = await buildSymbolSliceOutline(item.file, item.editableRanges);
     if (outline) renderedOutlines.push(outline);
   }
-  if (renderedOutlines.length > 0) {
+  let publishedSkeletons = renderedSkeletons;
+  if (refs) {
+    const withRefs = items => rebuildBundleXml(renderedOutlines, items.concat(refs.items));
+    xml = withRefs(renderedSkeletons);
+    actualTokenCount = estimateTokens(xml);
+    if (actualTokenCount > tokenBudget) {
+      // Keep the longest ranked prefix of automatic dependencies that fits, never trim references.
+      const required = renderedSkeletons.filter(s => s.explicit);
+      const optional = renderedSkeletons.filter(s => !s.explicit).sort((a, b) => b.rank - a.rank);
+      let lo = 0, hi = optional.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (estimateTokens(withRefs(required.concat(optional.slice(0, mid)))) <= tokenBudget) lo = mid;
+        else hi = mid - 1;
+      }
+      publishedSkeletons = required.concat(optional.slice(0, lo));
+      xml = withRefs(publishedSkeletons);
+      actualTokenCount = estimateTokens(xml);
+      if (actualTokenCount > tokenBudget) rejectReference('BUDGET');
+      for (const item of optional.slice(lo)) {
+        warnings.push(`Budget auto-trimmed Tier 2 skeleton: ${item.file.rel} (${item.tokens} tokens)`);
+      }
+    }
+    // Compare identical XML assemblies, including outlines and the final dependency set.
+    refs.stats.tokens = actualTokenCount - estimateTokens(rebuildBundleXml(renderedOutlines, publishedSkeletons));
+    if (refs.stats.tokens > MAX_REFERENCE_TOKENS) rejectReference('TOKEN_LIMIT');
+    publishedSkeletons = publishedSkeletons.concat(refs.items);
+  } else if (renderedOutlines.length > 0) {
     const xmlWithOutlines = rebuildBundleXml(renderedOutlines);
     const tokensWithOutlines = estimateTokens(xmlWithOutlines);
     if (tokensWithOutlines <= hardCapTokens) {
@@ -2078,12 +2219,12 @@ export async function packContext(params = {}) {
 
   const fileHashes = {};
   for (const item of renderedTargets) fileHashes[item.file.rel] = item.file.sha256;
-  for (const item of renderedSkeletons) fileHashes[item.file.rel] = item.file.sha256;
+  for (const item of publishedSkeletons) fileHashes[item.file.rel] = item.file.sha256;
 
   const targetPaths = renderedTargets.filter((x) => x.tier === 'editable').map((x) => x.file.rel);
   const skeletonPaths = [
     ...renderedTargets.filter((x) => x.tier === 'skeleton').map((x) => x.file.rel),
-    ...renderedSkeletons.map((x) => x.file.rel),
+    ...publishedSkeletons.map((x) => x.file.rel),
   ];
 
   const bundlesDir = getBundlesDir(pluginDataDir);
@@ -2136,6 +2277,7 @@ export async function packContext(params = {}) {
 
   return {
     mode: 'pack',
+    ...(refs && { reference_stats: refs.stats }),
     bundle_id: bundleId,
     bundle_path: bundlePath,
     token_count: actualTokenCount,

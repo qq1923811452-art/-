@@ -398,6 +398,13 @@ test('path traversal IDs are rejected across loadBundleMeta, append_delta, apply
 test('run-compact.mjs preserves UTF-8 boundaries and tail errors above 12MB and flushes 1MB single-line output', () => {
   const env = makeTempEnv();
   try {
+    const runNodeScript = (fileName, source) => {
+      fs.writeFileSync(path.join(env.root, fileName), source, 'utf8');
+      return process.platform === 'win32'
+        ? `& '${process.execPath.replace(/'/g, "''")}' ${fileName}`
+        : `${JSON.stringify(process.execPath)} ${fileName}`;
+    };
+
     // 1. >12 MB output with multibyte UTF-8 & fatal error at tail
     const bigScript = [
       "const chunk = Buffer.from('ok 1 中文测试\\n'.repeat(512));",
@@ -409,8 +416,8 @@ test('run-compact.mjs preserves UTF-8 boundaries and tail errors above 12MB and 
       '  }',
       '  process.stdout.end("FATAL_TAIL_MARKER: build failed\\n", () => { process.exitCode = 1; });',
       '})();',
-    ].join(' ');
-    const bigCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(bigScript)}`;
+    ].join('\n') + '\n';
+    const bigCmd = runNodeScript('big.mjs', bigScript);
     const bigB64 = Buffer.from(bigCmd, 'utf8').toString('base64');
     const bigRes = spawnSync(process.execPath, [RUN_COMPACT, '--b64', bigB64], {
       cwd: env.root,
@@ -428,8 +435,8 @@ test('run-compact.mjs preserves UTF-8 boundaries and tail errors above 12MB and 
     if (process.platform !== 'win32') assert.equal(fs.statSync(logMatch[1]).mode & 0o077,0);
 
     // 2. ~1 MB single-line output flushes end marker completely before exit
-    const oneLineScript = "process.stdout.write('START_MARKER_' + 'a'.repeat(1024 * 1024) + '_END_MARKER\\n');";
-    const oneLineCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(oneLineScript)}`;
+    const oneLineScript = "process.stdout.write('START_MARKER_' + 'a'.repeat(1024 * 1024) + '_END_MARKER\\n');\n";
+    const oneLineCmd = runNodeScript('oneline.mjs', oneLineScript);
     const oneLineB64 = Buffer.from(oneLineCmd, 'utf8').toString('base64');
     const oneLineRes = spawnSync(process.execPath, [RUN_COMPACT, '--b64', oneLineB64], {
       cwd: env.root,

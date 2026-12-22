@@ -41,7 +41,13 @@ function runOne(workspace, file, timeout) {
     // Android app-private executables are started through the system linker.
     const android = process.platform === 'android';
     const env = {HOME:workspace, TMPDIR:workspace};
-    if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    if (process.platform === 'win32') {
+      // Override libuv required_vars so uv_spawn never inherits host PATH or user variables.
+      for (const k of ['HOMEDRIVE','HOMEPATH','LOGONSERVER','PATH','USERDOMAIN','USERNAME']) env[k] = '';
+      env.TEMP = workspace;
+      env.USERPROFILE = workspace;
+      if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    }
     const child = spawn(android ? '/system/bin/linker64' : process.execPath, [
       ...(android ? [process.execPath] : []),
       '--permission', '--disable-sigusr1', '--no-addons', '--max-old-space-size=128',

@@ -88,6 +88,18 @@ export function createOneShotServer() {
         skeletons: z.array(z.string()).optional(),
         need_files: z.array(z.string()).optional(),
         slices: z.record(z.string(), z.array(z.array(z.number().int()))).optional(),
+        reference_slices: z.preprocess(
+          // Reject a mixed request before record parsing silently strips this key.
+          v => v && Object.hasOwn(v, '__proto__') ? null : v,
+          z.record(
+            z.string().min(1).max(512),
+            z.array(z.array(z.number().int().positive()).length(2).refine(([a, b]) => a <= b)).min(1).max(128),
+          ).refine(refs => {
+            const lists = Object.values(refs);
+            return lists.length > 0 && lists.length <= 32 && lists.reduce((n, v) => n + v.length, 0) <= 128;
+          }),
+        ).meta({ minProperties: 1, maxProperties: 32,
+          description: 'Pack only: read-only ranges per relative path, 1-based inclusive; 128 ranges total.' }).optional(),
         include: z.array(z.string()).optional(),
         exclude: z.array(z.string()).optional(),
         auto_deps: z.boolean().optional(),
