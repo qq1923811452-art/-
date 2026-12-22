@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadBundleMeta, packContext } from '../server/lib/packer.mjs';
-import { sha256Buffer, sha256Text } from '../server/lib/paths.mjs';
+import { estimateTokens, sha256Buffer, sha256Text } from '../server/lib/paths.mjs';
+import { readMainGrants, readEditorRestrictions } from '../server/lib/visible-grants.mjs';
+import { applyPatchBatch } from '../server/lib/applier.mjs';
 import { foldToSkeleton } from '../server/lib/treesitter.mjs';
 import Parser from 'web-tree-sitter';
 
@@ -57,6 +59,176 @@ function writeRel(root, rel, content) {
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, content, 'utf8');
 }
+
+function referenceFixture(t) {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const root = fs.realpathSync(env.root);
+  const local = { workspace_root: root, plugin_data_dir: env.dataDir };
+  const pack = opts => packContext({ ...local, targets: ['./main.js:beta'], auto_deps: false, skip_repo_map: true, ...opts });
+  const xml = p => fs.readFileSync(p.bundle_path, 'utf8');
+  writeRel(root, 'main.js', "import './ref.js';\nexport function beta() {}\n\n\n\n\nexport function other() {}\n");
+  writeRel(root, 'ref.js', 'export function contract() {\r\n  return 1;\r\n}\r\n\r\n// visible\r\n');
+  return { root, local, pack, xml, reference_slices: { 'ref.js': [[5, 5], [2, 3], [1, 1], [2, 2]] } };
+}
+
+test('references preserve symbol and adjacent grants; SHA and Delta cannot unlock them', async t => {
+  const { root, local, pack, xml, reference_slices } = referenceFixture(t);
+  for (const slices of [undefined, { 'main.js': [[1, 2], [3, 4]] }]) {
+    const base = await pack({ slices });
+    const p = await pack({ slices, reference_slices });
+    assert.equal('reference_stats' in base, false);
+    assert.deepEqual(p.reference_stats, { files: 1, ranges: 2, tokens: p.token_count - base.token_count, outside_redacted_files: 0 });
+    assert.deepEqual(readMainGrants(xml(p), root), readMainGrants(xml(base), root));
+    assert.ok(readEditorRestrictions(xml(p), root).isSkeleton('ref.js'));
+    assert.match(xml(p), /ranges="1-3,5-5"><!\[CDATA\[export function contract\(\) \{\n  return 1;\n\}/);
+    assert.equal(p.file_hashes['ref.js'], sha256Buffer(fs.readFileSync(path.join(root, 'ref.js'))));
+    const edit = { path: './ref.js', format: 'search_replace', search: 'return 1;', replace: 'return 2;',
+      expected_sha256: p.file_hashes['ref.js'] };
+    const deny = async delta_id => {
+      const r = await applyPatchBatch({ ...local, bundle_id: p.bundle_id, delta_id, edits: [edit], dry_run: true, atomic_all: true });
+      assert.equal(r.status, 'PARTIAL_FAIL');
+      assert.match(r.failed_hunks[0].reason, /skeleton is read-only/);
+    };
+    await deny();
+    const delta = await packContext({ ...local, append_to_bundle_id: p.bundle_id, need_files: ['ref.js'] });
+    assert.ok(delta.delta_id);
+    await deny(delta.delta_id);
+  }
+});
+
+test('reference ranges fail closed on conflicts, unsupported modes and unsafe inputs', async t => {
+  const { root, local, pack, reference_slices } = referenceFixture(t);
+  for (const targets of [['main.js'], ['./main.js:beta'], ['dir/../main.js:missing'],
+    ...(process.platform === 'win32' ? [['MAIN.JS:beta']] : [])]) {
+    await assert.rejects(pack({ targets, reference_slices: { 'main.js': [[1, 1]] } }), /CONFLICT/);
+  }
+  await assert.rejects(pack({ skeletons: ['./ref.js'], reference_slices }), /CONFLICT/);
+  for (const bad of [null, [], {}, { './ref.js': [[1, 1]] }, { '../ref.js': [[1, 1]] },
+    { 'ref.js': Array(129).fill([1, 1]) }, ...[[], [0, 1], [2, 1], [1, 6], [1.5, 2], ['1', 2],
+      [1, 2, 3], [1, 2 ** 54]].map(pair => ({ 'ref.js': [[1, 1], pair] }))]) {
+    await assert.rejects(pack({ reference_slices: bad }), /reference_slices/);
+  }
+  await assert.rejects(pack({ reference_slices, exclude: ['ref.js'] }), /UNSAFE/);
+  await assert.rejects(pack({ reference_slices, max_file_bytes: 2 }), { code: 'REF_OVERSIZED' });
+  const { bundle_id } = await pack({});
+  for (const opts of [{ mode: 'resume', bundle_id }, { mode: 'discover' },
+    { append_to_bundle_id: bundle_id }, { mode: 'append_delta', append_to_bundle_id: bundle_id }]) {
+    await assert.rejects(packContext({ ...local, ...opts, reference_slices }), /reference_slices/);
+  }
+  try { fs.symlinkSync(path.join(root, 'ref.js'), path.join(root, 'alias.js')); }
+  catch (e) { if (e.code === 'EPERM') return; throw e; }
+  await assert.rejects(pack({ reference_slices: { 'alias.js': [[1, 1]] } }), /UNSAFE/);
+  await assert.rejects(pack({ reference_slices, skeletons: ['alias.js'] }), /CONFLICT/);
+});
+
+test('references validate all paths and counts before reads and keep literal blank lines', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  const entries = Array.from({ length: 32 }, (_, i) => [`r${i}.js`, [[2, 2], [1, 1], [1, 2], [4, 4]]]);
+  for (const [rel] of entries) writeRel(root, rel, '\uFEFF// shown\r\n\r\n// omit\r\n// end\r\n');
+  const refs = Object.fromEntries(entries);
+  const p = await pack({ reference_slices: refs, slices: { 'r0.js': [[3, 3]] } });
+  assert.deepEqual(p.skeleton_files, Object.keys(refs).sort());
+  assert.equal(p.reference_stats.ranges, 64);
+  assert.match(xml(p), /ranges="1-2,4-4"><!\[CDATA\[\/\/ shown\n\n\/\/ \.\.\. \[slice gap\] \.\.\.\n\/\/ end/);
+  assert.doesNotMatch(xml(p), /\/\/ omit/);
+  const open = t.mock.method(fs, 'openSync');
+  for (const bad of [{ ...refs, 'extra.js': [[1, 1]] }, { ...refs, 'r9.js': Array(5).fill([1, 1]) }]) {
+    await assert.rejects(pack({ reference_slices: bad }), { code: 'REF_LIMIT' });
+  }
+  for (const rel of ['NUL.txt', 'src/COM1.js', 'CON', 'constructor', 'prototype', '__proto__', 'ref.js.', 'ref.js ']) {
+    await assert.rejects(pack({ reference_slices: { 'r0.js': [[1, 1]], [rel]: [[1, 1]] } }), { code: 'REF_PATH' });
+  }
+  assert.ok(!open.mock.calls.some(c => c.arguments[0] === path.join(root, 'r0.js')));
+});
+
+test('a multiline secret is checked before slicing and changed reference snapshots abort publication', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  const file = path.join(root, 'ref.js');
+  const key = 'PRIVATE' + ' KEY';
+  writeRel(root, 'ref.js', `-----BEGIN ${key}-----\nfragment\n-----END ${key}-----\n// safe\n`);
+  const select = n => pack({ reference_slices: { 'ref.js': [[n, n]] } });
+  await assert.rejects(select(2), { code: 'REF_REDACTED' });
+  const p = await select(4);
+  assert.equal(p.reference_stats.outside_redacted_files, 1);
+  assert.doesNotMatch(xml(p), /redacted_lines|fragment|REDACTED/);
+  const dir = path.dirname(p.bundle_path);
+  const before = fs.readdirSync(dir);
+  const read = fs.readSync;
+  let fd;
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (name, ...args) => {
+    const actual = open(name, ...args);
+    if (name === file && typeof args[0] === 'number') fd = actual;
+    return actual;
+  });
+  t.mock.method(fs, 'readSync', (id, ...args) => {
+    const n = read(id, ...args);
+    if (id === fd && n) { fd = undefined; fs.appendFileSync(file, '// saved\n'); }
+    return n;
+  });
+  await assert.rejects(select(4), { code: 'REF_UNSAFE' });
+  assert.deepEqual(fs.readdirSync(dir), before);
+});
+
+test('reference redaction is range-local; no second read or automatic skeleton/map leak', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  const file = path.join(root, 'ref.js');
+  const secret = 'AKIA' + '0'.repeat(16);
+  writeRel(root, 'ref.js', `// safe\nexport function HiddenContract() {}\n// ${secret}\n`);
+  const opts = { auto_deps: true, skip_repo_map: false };
+  await assert.rejects(pack({ ...opts, reference_slices: { 'ref.js': [[3, 3]] } }), /REDACTED/);
+  const open = t.mock.method(fs, 'openSync');
+  const p = await pack({ ...opts, reference_slices: { 'ref.js': [[1, 1]] } });
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === file).length, 1);
+  open.mock.restore();
+  assert.deepEqual(p.skeleton_files, ['ref.js']);
+  assert.deepEqual(p.warnings, []);
+  assert.equal(p.reference_stats.outside_redacted_files, 1);
+  assert.doesNotMatch(xml(p), /redacted_lines|HiddenContract|AKIA|REDACTED/);
+  for (const extra of [{ targets: ['ref.js'] }, { skeletons: ['ref.js'] }]) {
+    const old = await pack(extra);
+    assert.match(xml(old), /redacted_lines="3"/);
+    assert.match(old.warnings.join(' '), /Redacted secrets/);
+  }
+});
+
+test('reference budget counts complete XML with outline and escaped CDATA before publishing', async t => {
+  const { root, pack, xml, local } = referenceFixture(t);
+  const reference_slices = { 'ref.js': [[1, 1]] };
+  writeRel(root, 'ref.js', '// ' + ']]>'.repeat(300));
+  const p = await pack({ reference_slices, token_budget: 5000 });
+  assert.match(xml(p), /<outline /);
+  assert.equal(p.token_count, estimateTokens(xml(p)));
+  const dir = path.dirname(p.bundle_path);
+  const original = fs.readdirSync(dir);
+  for (const limit of ['token_budget', 'hard_cap_tokens']) {
+    await assert.rejects(pack({ reference_slices, [limit]: p.token_count - 1 }), /BUDGET/);
+  }
+  writeRel(root, 'ref.js', '// ' + ']]>'.repeat(1400));
+  await assert.rejects(pack({ reference_slices }), { code: 'REF_TOKEN_LIMIT' });
+  assert.deepEqual(fs.readdirSync(dir), original);
+  assert.equal((await packContext({ ...local, mode: 'resume', bundle_id: p.bundle_id })).integrity_status, 'verified');
+});
+
+test('references take priority over automatic skeletons, not explicit files, grants or outlines', async t => {
+  const { root, pack, xml, reference_slices } = referenceFixture(t);
+  writeRel(root, 'main.js', "import { fn } from './dep.js';\nexport function beta() { return fn(); }\n\n\n\n\nexport function other() {}\n");
+  writeRel(root, 'dep.js', 'export function fn() { return 1; }\n');
+  const base = await pack({ token_budget: 9999, reference_slices });
+  const full = await pack({ auto_deps: true, reference_slices });
+  assert.deepEqual(full.skeleton_files, ['dep.js', 'ref.js']);
+  const opts = { auto_deps: true, reference_slices, token_budget: base.token_count + 5 };
+  const trimmed = await pack(opts);
+  assert.deepEqual(trimmed.skeleton_files, ['ref.js']);
+  assert.deepEqual(trimmed.file_hashes, base.file_hashes);
+  assert.deepEqual(readMainGrants(xml(trimmed), root), readMainGrants(xml(base), root));
+  assert.match(xml(trimmed), /<outline /);
+  assert.match(trimmed.warnings.join(' '), /auto-trimmed.*dep\.js/);
+  const without = await pack({ token_budget: opts.token_budget });
+  assert.equal(trimmed.reference_stats.tokens, trimmed.token_count - without.token_count);
+  await assert.rejects(pack({ ...opts, skeletons: ['dep.js'] }), { code: 'REF_BUDGET' });
+});
 
 test('Tree-sitter skeleton folding works on TS, Python, and Kotlin including CJK comments', async () => {
   const tsCode = [
