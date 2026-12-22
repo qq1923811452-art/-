@@ -7,6 +7,9 @@ if (!process.permission || !process.execArgv.includes('--permission') ||
     ['fs.write', 'child', 'worker', 'addons', 'net'].some(scope => process.permission.has(scope))) {
   process.exit(2);
 }
+if (process.platform === 'win32') {
+  for (const k of ['HOMEDRIVE','HOMEPATH','LOGONSERVER','PATH','USERDOMAIN','USERNAME']) delete process.env[k];
+}
 
 let firstFailure, synthetic = 0;
 for await (const {type, data} of run({files:[file], isolation:'none', concurrency:1})) {
