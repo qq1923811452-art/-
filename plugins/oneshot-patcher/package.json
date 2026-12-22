@@ -12,7 +12,7 @@
     "start": "node server/index.mjs",
     "test": "npm run check:ui && npm run test:core && npm run test:raw",
     "test:core": "node --test --test-concurrency=1 test/packer.test.mjs test/applier.test.mjs test/hooks.test.mjs test/mcp-protocol.test.mjs test/regression.test.mjs test/host.test.mjs test/recovery.test.mjs test/graph.test.mjs test/real-repo.test.mjs",
-    "test:raw": "node --test --test-concurrency=1 raw/blocks.test.mjs raw/flow.test.mjs raw/raw.test.mjs raw/receipt.test.mjs raw/repair.test.mjs raw/replica.test.mjs raw/slices.test.mjs raw/strict.test.mjs raw/usage.test.mjs raw/verify.test.mjs",
+    "test:raw": "node --test --test-concurrency=1 raw/blocks.test.mjs raw/flow.test.mjs raw/raw.test.mjs raw/receipt.test.mjs raw/repair.test.mjs raw/replica.test.mjs raw/slices.test.mjs raw/strict.test.mjs raw/usage.test.mjs raw/verify.test.mjs && node raw/trials.mjs",
     "check:ui": "node ui/build-ui.mjs --check",
     "check:runner": "node raw/replica-runner.mjs"
   },

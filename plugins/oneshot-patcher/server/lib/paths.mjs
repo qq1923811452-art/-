@@ -417,22 +417,33 @@ function safeCleanupCreatedExclusiveFile(targetPath, { createdStat, expectedBuf,
 }
 
 const LINK_UNAVAILABLE = new Set(['EPERM','EACCES','EXDEV','ENOTSUP','ENOSYS','EROFS']);
+const linkSupport = new Map();
 
-// An Android directory may forbid links even when other directories on that device allow
-// them. Probe with no payload, never the destination, before staging a large local artifact.
-function canLinkHere(tmpPath) {
+function rememberLinkSupport(dir, supported) {
+  linkSupport.delete(dir);
+  linkSupport.set(dir, supported);
+  if (linkSupport.size > 128) linkSupport.delete(linkSupport.keys().next().value);
+  return supported;
+}
+
+function canLinkHere(dir, beforePublish) {
+  const cached = linkSupport.get(dir);
+  if (cached !== undefined) return rememberLinkSupport(dir, cached);
+  if (beforePublish) return true; // Preserve the guarded publish path on a cold cache.
+  // Short, independent names: a failed unlink must not block payload staging.
+  const tmpPath = path.join(dir, `.oneshot.link-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   const probe = `${tmpPath}.probe`;
   writeTempFileClosed(tmpPath, Buffer.alloc(0), 0o600);
   try {
     fs.linkSync(tmpPath,probe);
   } catch (err) {
-    if (LINK_UNAVAILABLE.has(err.code)) return false;
+    if (LINK_UNAVAILABLE.has(err.code)) return rememberLinkSupport(dir, false);
     throw err;
   } finally {
-    fs.unlinkSync(tmpPath);
+    try { fs.unlinkSync(tmpPath); } catch {}
   }
-  fs.unlinkSync(probe);
-  return true;
+  try { fs.unlinkSync(probe); } catch {}
+  return rememberLinkSupport(dir, true);
 }
 
 export function atomicWriteBuffer(
@@ -456,16 +467,18 @@ export function atomicWriteBuffer(
 
     // Strategy 1 (preferred): stage complete file in same-dir temp file, fchmod + close cleanly,
     // verify beforePublish right before linkSync, then publish atomically without overwriting.
-    const probe = process.platform === 'android' && !beforePublish && buf.length >= 64 * 1024;
-    if (!probe || canLinkHere(tmpPath)) {
+    const dir = process.platform === 'android' ? safeRealpath(path.dirname(targetPath)) : null;
+    if (!dir || canLinkHere(dir, beforePublish)) {
       writeTempFileClosed(tmpPath, buf, mode);
       try {
         if (typeof beforePublish === 'function') beforePublish();
         try {
           fs.linkSync(tmpPath, targetPath);
+          if (dir && beforePublish) rememberLinkSupport(dir, true);
           return;
         } catch (err) {
           if (!LINK_UNAVAILABLE.has(err.code)) throw err;
+          if (dir) rememberLinkSupport(dir, false);
         }
       } finally {
         try { fs.unlinkSync(tmpPath); } catch {}

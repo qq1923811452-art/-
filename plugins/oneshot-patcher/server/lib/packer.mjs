@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {readFile as readBoundFile} from './bound-file.mjs';
 import {
+  assertNotSymlinkTarget,
   atomicWriteBuffer,
   atomicWriteJson,
   countLogicalLines,
@@ -74,9 +75,12 @@ function resolveEffectiveHardCapTokens(requestedCap, inheritedCap = null) {
   return effective;
 }
 
-function resolveMaxSourceFileBytes() {
+function resolveMaxSourceFileBytes(requested) {
   const envBytes = Number(process.env.ONESHOT_MAX_FILE_BYTES);
-  return Number.isFinite(envBytes) && envBytes > 0 ? Math.floor(envBytes) : DEFAULT_MAX_SOURCE_FILE_BYTES;
+  const limit = Number.isFinite(envBytes) && envBytes > 0 ? Math.floor(envBytes) : DEFAULT_MAX_SOURCE_FILE_BYTES;
+  if (requested === undefined) return limit;
+  if (!Number.isSafeInteger(requested) || requested <= 0) throw new Error('max_file_bytes must be a positive integer');
+  return Math.min(limit, requested);
 }
 
 function shouldIncludeRepoMap(params) {
@@ -242,12 +246,40 @@ function normalizeSlicesMap(workspaceRoot, rawSlices) {
   return map;
 }
 
-function readSafeSourceFile(workspaceRoot, rawPath, ig) {
+// Bound the read to the checked snapshot without imposing Raw's single-link rule on editor files.
+function readEditableSource(abs, st) {
+  const same = s => s.isFile() && s.dev === st.dev && s.ino === st.ino &&
+    s.size === st.size && s.mtimeNs === st.mtimeNs && s.ctimeNs === st.ctimeNs;
+  const fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!same(fs.fstatSync(fd, { bigint: true }))) return null;
+    const size = Number(st.size);
+    const buf = Buffer.alloc(size + 1); // Probe EOF even when the reported size is zero.
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = fs.readSync(fd, buf, offset, buf.length - offset, null);
+      if (!n) break;
+      offset += n;
+    }
+    if (offset !== size || !same(fs.fstatSync(fd, { bigint: true }))) return null;
+    return same(fs.lstatSync(abs, { bigint: true })) ? buf.subarray(0, size) : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readSafeSourceFile(
+  workspaceRoot, rawPath, ig, { rejectSymlinks = false, maxBytes = resolveMaxSourceFileBytes() } = {},
+) {
   const abs = resolveInsideWorkspace(workspaceRoot, rawPath);
   const rel = toPosixRel(workspaceRoot, abs);
+  if (rejectSymlinks) {
+    try { assertNotSymlinkTarget(workspaceRoot, abs); }
+    catch { return { ok: false, rel, warning: `Skipped symlink or unsafe target: ${rel}` }; }
+  }
   let st;
   try {
-    st = fs.statSync(abs);
+    st = rejectSymlinks ? fs.lstatSync(abs, { bigint: true }) : fs.statSync(abs);
   } catch {
     return { ok: false, rel, warning: `File not found: ${rel}` };
   }
@@ -263,15 +295,20 @@ function readSafeSourceFile(workspaceRoot, rawPath, ig) {
   if (ig && ig.ignores(rel)) {
     return { ok: false, rel, warning: `Skipped ignored file: ${rel}` };
   }
-  const maxBytes = resolveMaxSourceFileBytes();
   if (st.size > maxBytes) {
     return {
       ok: false,
       rel,
-      warning: `Skipped oversized file (${(st.size / 1024 / 1024).toFixed(2)} MB > ${(maxBytes / 1024 / 1024).toFixed(2)} MB limit): ${rel}`,
+      warning: `Skipped oversized file (${st.size} bytes > ${maxBytes} byte limit): ${rel}`,
     };
   }
-  const buf = fs.readFileSync(abs);
+  let buf;
+  try {
+    buf = rejectSymlinks ? readEditableSource(abs, st) : fs.readFileSync(abs);
+  } catch (err) {
+    if (!rejectSymlinks || !['ENOENT', 'ENOTDIR', 'ELOOP', 'EMLINK'].includes(err.code)) throw err;
+  }
+  if (!buf) return { ok: false, rel, warning: `Skipped changed file or symlink: ${rel}` };
   if (isLikelyBinaryBuffer(buf)) {
     return { ok: false, rel, warning: `Skipped binary content: ${rel}` };
   }
@@ -1406,6 +1443,8 @@ export async function packContext(params = {}) {
     };
   }
 
+  const maxBytes = resolveMaxSourceFileBytes(params.max_file_bytes);
+
   // ---------------------------------------------------------------------------
   // MODE 3: APPEND_DELTA (Serialized, Immutable-Baseline, Workspace-Checked, Hard-Cap-Enforced)
   // ---------------------------------------------------------------------------
@@ -1495,7 +1534,9 @@ export async function packContext(params = {}) {
             ? parseNeedSpec(item.rawSpec)
             : { filePath: String(item.rawSpec ?? ''), lineRange: null, symbol: null };
           const itemTier = item.tier;
-          const readRes = readSafeSourceFile(baseWorkspace, spec.filePath, ig);
+          const readRes = readSafeSourceFile(baseWorkspace, spec.filePath, ig, {
+            rejectSymlinks: itemTier === 'editable', maxBytes,
+          });
           if (!readRes.ok) {
             warnings.push(readRes.warning);
             continue;
@@ -1724,7 +1765,7 @@ export async function packContext(params = {}) {
   const targetSeen = new Set();
   const symbolSlicedFiles = new Set();
   for (const [abs, { wholeFile, symbols }] of targetEntries) {
-    const readRes = readSafeSourceFile(workspaceRoot, abs, ig);
+    const readRes = readSafeSourceFile(workspaceRoot, abs, ig, { rejectSymlinks: true, maxBytes });
     if (!readRes.ok) {
       warnings.push(readRes.warning);
       continue;
@@ -1775,7 +1816,7 @@ export async function packContext(params = {}) {
   const skeletonFiles = [];
   const skeletonSeen = new Set();
   for (const s of [...rawSkeletons, ...autoDeps]) {
-    const readRes = readSafeSourceFile(workspaceRoot, s, ig);
+    const readRes = readSafeSourceFile(workspaceRoot, s, ig, { maxBytes });
     if (!readRes.ok) {
       if (rawSkeletons.includes(s)) warnings.push(readRes.warning);
       continue;

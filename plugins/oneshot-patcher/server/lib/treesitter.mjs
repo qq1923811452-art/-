@@ -130,12 +130,77 @@ function resolveWasmsDir() {
   return wasmsOutDir;
 }
 
+const CPP_STD_HEADERS = new Set(`
+  algorithm any array atomic barrier bit bitset charconv chrono codecvt compare complex concepts
+  condition_variable coroutine deque exception execution expected filesystem flat_map flat_set
+  format forward_list fstream functional future generator initializer_list iomanip ios iosfwd
+  iostream istream iterator latch limits list locale map mdspan memory memory_resource mutex new
+  numbers numeric optional ostream print queue random ranges ratio regex scoped_allocator semaphore
+  set shared_mutex source_location span spanstream sstream stack stacktrace stdexcept stdfloat stop_token
+  streambuf string string_view strstream syncstream system_error thread tuple type_traits typeindex
+  typeinfo unordered_map unordered_set utility valarray variant vector version
+  cassert ccomplex cctype cerrno cfenv cfloat cinttypes ciso646 climits clocale cmath csetjmp csignal
+  cstdalign cstdarg cstdbool cstddef cstdint cstdio cstdlib cstring ctgmath ctime cuchar cwchar cwctype
+`.trim().split(/\s+/));
+
+function hasCppFunction(decl, record) {
+  // Exclude C function-pointer fields and parenthesized names such as "const int (n)".
+  const fn = /^(?:([A-Za-z_][\w\s*<>,]*[\s*>]))?(~?[A-Za-z_]\w*)\s*\((?!\s*\*)/.exec(decl);
+  if (!fn) return false;
+  const [, type, name] = fn;
+  if (record?.[1] && (name === record[1] || name === `~${record[1]}`)) return true;
+  if (!type || /^(?:char|short|int|long|float|double|signed|unsigned|_Bool|_Atomic|typeof|__typeof__)$/.test(name)) return false;
+
+  // Only the outer parameter list can signal a default or reference here, not C array bounds.
+  let depth = 1;
+  for (let i = fn[0].length; i < decl.length; i++) {
+    const ch = decl[i];
+    if (depth === 1 && (ch === '&' || ch === '=')) return true;
+    if (ch === '(' || ch === '[') {
+      if (depth === 1 && ch === '(' && /^\(\s*&&?\s*(?:\w+\s*)?\)\s*[(\[]/.test(decl.slice(i))) return true;
+      depth++;
+    } else if ((ch === ')' || ch === ']') && --depth === 0) {
+      return !!record && /^(?:$|[&=]|->|(?:const|volatile|noexcept|override|final)\b)/.test(decl.slice(i + 1).trim());
+    }
+  }
+  return false;
+}
+
 function looksLikeCppHeader(text) {
-  // Do not switch grammars for example declarations inside comments or strings.
-  const code = String(text ?? '').replace(
-    /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\r\n])*"|(?:'(?:\\.|[^'\\\r\n])*')/g,
-    token => token === '"C"' ? token : ' ');
-  return /\b(?:namespace\b\s*(?:\w+|\{)|class\s+\w+|template\s*<|extern\s*"C")|\w::\w/.test(code);
+  // Splice continued lines first. Consume 1'000 and 0xF'FFF before matching quoted characters.
+  const code = String(text ?? '').replace(/\\\r?\n/g, '').replace(
+    /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\r\n])*"|\b\d[\w.']*|'(?:\\.|[^'\\\r\n])*'/g,
+    token => token === '"C"' || token === '"C++"' ? token : token.startsWith('/') ? ' ' : '0');
+  for (const [, header] of code.matchAll(/^[ \t]*#[ \t]*include[ \t]*<(\w+)>/gm)) {
+    if (CPP_STD_HEADERS.has(header)) return true;
+  }
+
+  const declarations = code.replace(/^[ \t]*#.*$/gm, '')
+    .replace(/\[\[[^\]]*\]\]/g, ' ')
+    .replace(/\b(?:__attribute__|__declspec|alignas|_Alignas)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)/g, ' ');
+  if (/\b(?:namespace\b\s*(?:\w+|\{)|class\s+\w+|template\s*<|extern\s*"C(?:\+\+)?")|\w\s*::\s*[~*\w]/.test(declarations)) return true;
+  if (/\b(?:using\s+(?:enum\b|\w+\s*=(?!=))|(?:constexpr|consteval|constinit)\s+\w+|explicit\s+\w+\s*\()|\)\s*noexcept\b/.test(declarations)) return true;
+  if (/(?:[=,(?:!]|\breturn\b)\s*nullptr\b|\b(?:static|dynamic|reinterpret|const)_cast\s*</.test(declarations)) return true;
+  if (/\bstruct\s+\w+\s*(?:final\s*\{|:\s*\w)|\bauto\s+\w+\s*=\s*\[|\bdecltype\s*\([^)]*\)\s+\w/.test(declarations)) return true;
+
+  // C accepts some C++ members as ordinary fields. Don't scan statements in C function bodies.
+  const scopes = [];
+  for (const [, part, end] of declarations.matchAll(/([^;{}]*)([;{}]|$)/g)) {
+    const record = scopes.at(-1);
+    if (!scopes.length || record) {
+      const decl = part.trim();
+      if (/^[A-Za-z_][\w\s*<>,]*(?:\(\s*)?&/.test(decl) || hasCppFunction(decl, record)) return true;
+      if (record) {
+        if (/^(?:public|private|protected)\s*:|\boperator\s*(?:\[\s*\]|\(\s*\)|[^\w\s(]+|\w+)\s*\(/.test(decl)) return true;
+        if (/^\w[\w\s*]*\(\s*\*\s*\w+\s*\([^()]*\)\s*\)\s*\(/.test(decl)) return true; // (*factory())(int)
+        if (/^(?:static|mutable|friend|virtual)\s+\w|^[A-Za-z_][\w\s*<>,]*=(?!=)/.test(decl)) return true;
+        if (end === '{' && /^[A-Za-z_][\w\s*<>,]*$/.test(decl) && !/\b(?:struct|union|enum)\b/.test(decl)) return true;
+      }
+    }
+    if (end === '{') scopes.push(/\b(?:struct|union)(?:\s+([A-Za-z_]\w*))?\s*$/.exec(part));
+    if (end === '}') scopes.pop();
+  }
+  return false;
 }
 
 export function detectLanguage(filePath, source) {
@@ -193,18 +258,64 @@ function getPooledParser(langName, lang) {
 
 const NOOP_PARSER_HANDLE = { delete() {} };
 
+function deleteTrees(trees) {
+  for (const tree of trees) {
+    try { tree.delete(); } catch {}
+  }
+}
+
+async function parseInLanguage(langName, sources) {
+  const parser = getPooledParser(langName, await loadLanguage(langName));
+  if (!parser) return null;
+  const trees = [];
+  try {
+    for (const source of sources) trees.push(parser.parse(source));
+    return { langName, trees };
+  } catch (err) {
+    deleteTrees(trees);
+    discardParser(langName, parser);
+    throw err;
+  }
+}
+
+// A clean C++ parse alone is not evidence: C headers often contain unexpanded macros.
+function confirmsCpp(root) {
+  if (root.hasError) return false;
+  if (root.descendantsOfType([
+    'template_argument_list', 'qualified_identifier', 'trailing_return_type', 'reference_declarator',
+    'abstract_reference_declarator', 'optional_parameter_declaration', 'placeholder_type_specifier',
+    'lambda_expression', 'for_range_loop', 'new_expression', 'delete_expression', 'throw_statement',
+    'try_statement', 'structured_binding_declarator', 'decltype', 'noexcept', '<=>',
+  ]).length) return true;
+  return root.descendantsOfType(['field_declaration', 'init_declarator']).some(node =>
+    node.childForFieldName('default_value') ||
+    (node.type === 'init_declarator' && !node.children.some(child => child.type === '=')));
+}
+
+async function parseVersions(filePath, langName, ...sources) {
+  const first = await parseInLanguage(langName, sources);
+  if (!first || langName !== 'c' || !/\.h$/i.test(filePath)) return first;
+
+  // A diff must use one grammar. Only switch on a clean, recognizably C++ parse.
+  let cpp;
+  try {
+    if (!first.trees.some(tree => tree.rootNode.hasError)) return first;
+    cpp = await parseInLanguage('cpp', sources);
+    if (!cpp) return first;
+    if (cpp.trees.some((tree, i) => first.trees[i].rootNode.hasError && confirmsCpp(tree.rootNode))) {
+      deleteTrees(first.trees);
+      return cpp;
+    }
+  } catch { /* Keep the C diagnostics if the optional grammar fails. */ }
+  if (cpp) deleteTrees(cpp.trees);
+  return first;
+}
+
 export async function parseSource(source, filePath) {
   const langName = detectLanguage(filePath, source);
   if (!langName) return null;
-  const parser = getPooledParser(langName, await loadLanguage(langName));
-  if (!parser) return null;
-  try {
-    const tree = parser.parse(source);
-    return { tree, langName, parser: NOOP_PARSER_HANDLE };
-  } catch {
-    discardParser(langName, parser);
-    return null;
-  }
+  const parsed = await parseVersions(filePath, langName, source).catch(() => null);
+  return parsed && { tree: parsed.trees[0], langName: parsed.langName, parser: NOOP_PARSER_HANDLE };
 }
 
 function findDirectBodyChild(node) {
@@ -632,12 +743,12 @@ function loadTsPathAliases(workspaceRoot) {
 
 export async function analyzeFileAst(source, filePath) {
   const lf = normalizeToLf(source);
-  const langName = detectLanguage(filePath, lf);
+  const parsed = await parseSource(lf, filePath);
+  const langName = parsed?.langName ?? detectLanguage(filePath, lf);
   const packageName = extractPackageName(lf, langName);
   const symbols = [];
   let imports = null;
 
-  const parsed = await parseSource(lf, filePath);
   if (parsed) {
     const { tree } = parsed;
     try {
@@ -1092,22 +1203,18 @@ export async function checkSyntaxDiff(originalSource, newSource, filePath) {
   if (!langName) {
     return { checked: false, status: 'unsupported_language', language: null, ok: true, introducedErrors: [] };
   }
-  const parser = getPooledParser(langName, await loadLanguage(langName));
-  if (!parser) {
-    return { checked: false, status: 'parser_unavailable', language: langName, ok: true, introducedErrors: [] };
-  }
-
-  let oldTree = null;
-  let newTree = null;
+  let parsed;
   try {
     const origLf = normalizeToLf(String(originalSource ?? ''));
     const newLf = normalizeToLf(String(newSource ?? ''));
-
+    parsed = await parseVersions(filePath, langName, origLf, newLf);
+    if (!parsed) {
+      return { checked: false, status: 'parser_unavailable', language: langName, ok: true, introducedErrors: [] };
+    }
+    langName = parsed.langName;
+    const [oldTree, newTree] = parsed.trees;
     const redactedOld = redactSecrets(origLf);
     const safeRedactedNew = scrubKnownSecrets(newLf, redactedOld.secretFragments);
-
-    oldTree = parser.parse(origLf);
-    newTree = parser.parse(newLf);
 
     const oldStats = collectSyntaxErrors(oldTree.rootNode, origLf, redactedOld.text);
     const newStats = collectSyntaxErrors(newTree.rootNode, newLf, safeRedactedNew);
@@ -1146,7 +1253,6 @@ export async function checkSyntaxDiff(originalSource, newSource, filePath) {
       introducedErrors: outwardErrors,
     };
   } catch (err) {
-    discardParser(langName, parser);
     return {
       checked: false,
       status: 'parse_error',
@@ -1156,8 +1262,7 @@ export async function checkSyntaxDiff(originalSource, newSource, filePath) {
       introducedErrors: [],
     };
   } finally {
-    try { oldTree?.delete(); } catch {}
-    try { newTree?.delete(); } catch {}
+    if (parsed) deleteTrees(parsed.trees);
   }
 }
 

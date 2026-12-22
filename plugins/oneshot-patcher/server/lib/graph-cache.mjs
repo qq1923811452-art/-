@@ -13,7 +13,7 @@ const key = value => sha256Text(JSON.stringify(value));
 const run = promisify(execFile);
 
 // Opt in only for trusted Git projects. Git is a hint, never proof that a file is clean.
-async function dirtyFiles(root) {
+async function dirtyCount(root) {
   if (!fs.existsSync(path.join(root,'.git'))) return null;
   try {
     const env = {PATH:process.env.PATH, SystemRoot:process.env.SystemRoot,
@@ -26,20 +26,31 @@ async function dirtyFiles(root) {
     const {stdout} = await run('git',['--no-optional-locks','-c','core.fsmonitor=false',
       'status','--porcelain=v1','-z','--no-renames','--ignore-submodules=all','--untracked-files=normal'],
       {cwd:root,env,encoding:'utf8',timeout:2500,maxBuffer:1024*1024,windowsHide:true});
-    return new Set(stdout.split('\0').filter(Boolean).map(line=>line.slice(3)));
+    // With -z and --no-renames each status entry has exactly one terminator.
+    let count = 0, pos = -1;
+    while ((pos = stdout.indexOf('\0',pos+1)) !== -1) count++;
+    return count;
   } catch { return null; }
 }
 
 function cachePath(workspace, data, profile) {
   if (!data) return null;
   const root = fs.realpathSync(workspace);
-  if (!fs.existsSync(data)) {
-    const candidate = path.join(fs.realpathSync(path.dirname(data)),path.basename(data));
-    if (!disjointRoots(root,candidate) || !isPrivateStoragePath(candidate)) return null;
-    fs.mkdirSync(candidate,{mode:0o700});
+  const target = path.resolve(data);
+  let ancestor = target;
+  while (!fs.lstatSync(ancestor,{throwIfNoEntry:false})) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return null;
+    ancestor = parent;
   }
-  const dir = fs.realpathSync(data);
+  const base = fs.realpathSync(ancestor);
+  if (!fs.statSync(base).isDirectory()) return null;
+  const dir = path.join(base,path.relative(ancestor,target));
   if (!disjointRoots(root,dir) || !isPrivateStoragePath(dir)) return null;
+  if (ancestor !== target) {
+    fs.mkdirSync(dir,{recursive:true,mode:0o700});
+    if (fs.realpathSync(target) !== dir) return null;
+  }
   const cache = path.join(dir,'repo-cache');
   fs.mkdirSync(cache,{recursive:true,mode:0o700});
   if (!fs.lstatSync(cache).isDirectory() || fs.realpathSync(cache) !== cache) return null;
@@ -49,19 +60,28 @@ function cachePath(workspace, data, profile) {
 // Single atomic file per workspace and analysis profile. Never store file bodies.
 function pruneCache(file) {
   const dir = path.dirname(file);
-  const files = fs.readdirSync(dir,{withFileTypes:true})
-    .filter(d=>d.isFile() && /^[a-f0-9]{64}\.json$/.test(d.name))
-    .map(d=>path.join(dir,d.name)).filter(p=>p!==file)
-    .map(p=>({p,time:fs.lstatSync(p).mtimeMs})).sort((a,b)=>b.time-a.time);
+  const files = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const p = path.join(dir,name);
+    if (p === file) continue;
+    try {
+      const st = fs.lstatSync(p);
+      if (st.isFile()) files.push({p,time:st.mtimeMs});
+    } catch { /* Another process may have pruned this entry. */ }
+  }
+  files.sort((a,b)=>b.time-a.time);
   const cutoff = Date.now() - 14*86400_000;
   for (const [i,{p,time}] of files.entries()) {
-    if (i >= 19 || time < cutoff) fs.unlinkSync(p);
+    if (i >= 19 || time < cutoff) {
+      try { fs.unlinkSync(p); } catch { /* Best effort per entry. */ }
+    }
   }
 }
 
 export async function graphCache(root, data, profile, useGit) {
-  const dirty = useGit ? await dirtyFiles(root) : null;
-  const stats = {git_changes:dirty?.size ?? null, parsed:0, memory_hits:0, disk_hits:0, edges_reused:0, ranks_reused:false};
+  const git_changes = useGit ? await dirtyCount(root) : null;
+  const stats = {git_changes, parsed:0, memory_hits:0, disk_hits:0, edges_reused:0, ranks_reused:false};
   let file, previous = new Map(), layout;
   try {
     file = cachePath(root,data,profile);

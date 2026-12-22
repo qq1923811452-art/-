@@ -7,6 +7,8 @@ import {localPlan,checkedRetryGrants} from './verify.mjs';
 import {privatePath} from './strict.mjs';
 
 const check = ok => { if (!ok) throw new Error('Cannot bind all requested targets'); };
+const RAW_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const OVERSIZED = 'PACK_WARNINGS: oversized target (Raw limit 2 MiB, server limit may be lower)';
 
 export async function bind(workspace,privateParent,...targets) {
   let tokenBudget;
@@ -33,8 +35,9 @@ export async function bind(workspace,privateParent,...targets) {
   const data = fs.mkdtempSync(path.join(privateParent,'oneshot-'));
   try {
     const p = await packContext({mode:'pack',workspace_root:workspace,plugin_data_dir:data,
-      token_budget:tokenBudget,soft_warn_tokens:tokenBudget,
+      token_budget:tokenBudget,soft_warn_tokens:tokenBudget,max_file_bytes:RAW_MAX_FILE_BYTES,
       targets,format:'selective_hashline',auto_deps:false,skip_repo_map:true});
+    if (p.warnings.some(w=>w.startsWith('Skipped oversized file ('))) throw new Error(OVERSIZED);
     if (p.warnings.length) throw new Error('PACK_WARNINGS');
     const source = {workspace,data,id:p.bundle_id,pin:p.bundle_xml_sha256};
     const grants = await checkedRetryGrants(localPlan({source}));
@@ -52,7 +55,7 @@ export async function bind(workspace,privateParent,...targets) {
 if (isMainModule(import.meta.url)) {
   try { console.log(JSON.stringify(await bind(...process.argv.slice(2)))); }
   catch (err) {
-    const reason = err.message==='PACK_WARNINGS' ? 'PACK_WARNINGS' :
+    const reason = err.message==='PACK_WARNINGS' || err.message===OVERSIZED ? err.message :
       err.message?.startsWith('Bundle exceeds hard token cap') ? 'HARD_CAP' : 'INVALID_BINDING';
     console.error(`${reason}. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT [--token-budget N] path[:symbol] ...`);
     process.exitCode = 1;

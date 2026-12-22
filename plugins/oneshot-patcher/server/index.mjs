@@ -192,7 +192,7 @@ export function createOneShotServer() {
     {
       title: 'OneShot Packer',
       description: 'Open the interactive OneShot Packer side-pane UI to visually select Tier 1/Tier 2 files, monitor token budgets, build bundles, and manage snapshots.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
         query: z.string().optional(),
       }),
@@ -263,7 +263,7 @@ export function createOneShotServer() {
     {
       title: 'Scan Workspace (App Only)',
       description: 'Lists or searches files in a workspace for the OneShot Packer UI.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
         query: z.string().optional(),
         regex: z.boolean().optional(),
@@ -297,7 +297,7 @@ export function createOneShotServer() {
     {
       title: 'Build Bundle (App Only)',
       description: 'Builds a tiered XML bundle from UI selections and returns pointer manifest.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
         targets: z.array(z.string()),
         skeletons: z.array(z.string()).optional(),
@@ -331,7 +331,7 @@ export function createOneShotServer() {
     {
       title: 'List Bundles & Snapshots (App Only)',
       description: 'Returns saved bundles and recent patch snapshot batches scoped to the workspace for the UI.',
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
       }),
       _meta: { ui: { visibility: ['app'] } },

@@ -203,6 +203,11 @@ function isPlaceholderValue(val) {
   );
 }
 
+function isPlainConfigSecret(value) {
+  return !isPlaceholderValue(value) && !containsRedactedPlaceholder(value) &&
+    !/^[A-Za-z_]\w*(?:\??\.[A-Za-z_]\w*)+$/.test(value);
+}
+
 const SECRET_PATTERNS = [
   {
     name: 'private_key_block',
@@ -271,20 +276,26 @@ const SECRET_PATTERNS = [
   },
   {
     name: 'plain_config_secret',
-    regex: /^([ \t]*(?:[\w.-]+[.-])?(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|(?:signing|store|key)?[_-]?password)\b[ \t]*[:=][ \t]*)([^\s"'#][^\r\n]{15,})/gim,
-    replacer: (match,prefix,value) => /^\$\{[^}]+\}\s*$/.test(value) ? match : `${prefix}[REDACTED_SECRET]`,
-    extractFragments: (_match,_prefix,value) => [value,value.split(/\s+/)[0]],
+    regex: /^([ \t]*(?:[\w.-]+[.-])?(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|(?:signing|store|key)?[_-]?password)\b[ \t]*[:=](?!=)[ \t]*)([^\s"'`#(){}\[\]<>|&;,]{16,})([ \t]*(?:#[^\r\n]*)?)(?=\r?$)/gim,
+    ...secretAssignmentHandlers(isPlainConfigSecret),
   },
   {
     name: 'generic_secret_assignment',
     regex: /(\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?password|store[_-]?password|key[_-]?password)\b\s*[:=]\s*["'])([^"'\r\n]{16,})(["'])/gi,
-    replacer: (match, p1, value, p3) => {
-      if (isPlaceholderValue(value)) return match;
-      return `${p1}[REDACTED_SECRET]${p3}`;
-    },
-    extractFragments: (_match, _p1, value) => (value && !isPlaceholderValue(value) ? [value] : []),
+    ...secretAssignmentHandlers(value => !isPlaceholderValue(value)),
   },
 ];
+
+// Both assignment patterns capture prefix, value and suffix (closing quote or config comment).
+function secretAssignmentHandlers(isSecret) {
+  return {
+    replacer: (match, p1, value, p3) => {
+      if (!isSecret(value)) return match;
+      return `${p1}[REDACTED_SECRET]${p3}`;
+    },
+    extractFragments: (_match, _prefix, value) => isSecret(value) ? [value] : [],
+  };
+}
 
 export function redactSecrets(text) {
   const original = String(text || '');

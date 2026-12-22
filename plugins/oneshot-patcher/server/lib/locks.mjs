@@ -189,24 +189,42 @@ function tryCleanupStaleLockfile(lockPath, staleMs) {
   }
 }
 
+function cleanupFailedLock(lockPath, fd, created, token) {
+  const incomplete = fd !== null;
+  if (incomplete) {
+    // Retry once if the initial fstat itself failed. Close before unlinking on Windows.
+    try { created ??= fs.fstatSync(fd, { bigint: true }); } catch {}
+    try { fs.closeSync(fd); } catch {}
+  }
+  try {
+    const { info } = readLockInfo(lockPath);
+    // Never override a different valid token, even on the same inode.
+    if (info && info.token !== token) return;
+    if (!info && (!incomplete || !created?.ino)) return;
+    if (created?.ino) {
+      const current = fs.lstatSync(lockPath, { bigint: true });
+      if (!current.isFile() || current.dev !== created.dev || current.ino !== created.ino) return;
+    }
+    fs.unlinkSync(lockPath);
+  } catch {}
+}
+
 async function acquireFileLock(lockDir, key, { deadline, timeoutMs = 15000, staleMs = 60000 } = {}) {
   fs.mkdirSync(lockDir, { recursive: true });
   const digest = crypto.createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 32);
   const lockPath = path.join(lockDir, `${digest}.lock`);
-  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-  const payload = JSON.stringify({
-    pid: process.pid,
-    token,
-    key,
-    created_at: Date.now(),
-  });
-
+  let publicationError = null;
   while (true) {
+    const retryingPublication = publicationError !== null;
+    if (retryingPublication && Date.now() >= deadline) throw publicationError;
     let fd = null;
-    let createdByUs = false;
+    let created = null;
+    let token;
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
-      createdByUs = true;
+      created = fs.fstatSync(fd, { bigint: true });
+      token = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+      const payload = JSON.stringify({ pid: process.pid, token, key, created_at: Date.now() });
       fs.writeFileSync(fd, payload, 'utf8');
       const fdToClose = fd;
       fd = null;
@@ -217,11 +235,12 @@ async function acquireFileLock(lockDir, key, { deadline, timeoutMs = 15000, stal
       while (fs.existsSync(`${lockPath}.reap`)) {
         const reap = readLockInfo(`${lockPath}.reap`);
         if (!reap.exists || isLockReclaimable(reap, Math.min(staleMs,5000))) break;
-        if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock (${key})`);
+        if (Date.now() >= deadline) throw publicationError ?? new Error(`Timed out waiting for lock (${key})`);
         await new Promise(resolve => setTimeout(resolve,15));
       }
       if (readLockInfo(lockPath).info?.token !== token) {
-        throw new Error('Lock ownership changed during publication');
+        publicationError ??= new Error('Lock ownership changed during publication');
+        throw publicationError;
       }
 
       let released = false;
@@ -236,21 +255,17 @@ async function acquireFileLock(lockDir, key, { deadline, timeoutMs = 15000, stal
         } catch {}
       };
     } catch (err) {
-      if (fd !== null) {
-        try { fs.closeSync(fd); } catch {}
-      }
-      if (createdByUs) {
-        try {
-          if (readLockInfo(lockPath).info?.token === token) fs.unlinkSync(lockPath);
-        } catch {}
-      }
-      if (err?.code !== 'EEXIST') {
-        throw err;
-      }
-      if (tryCleanupStaleLockfile(lockPath, staleMs)) {
-        continue;
+      if (fd !== null || created) {
+        cleanupFailedLock(lockPath, fd, created, token);
+        if (err !== publicationError) throw err;
+        // Retry a lost name once immediately, then use the normal contention backoff.
+        if (!retryingPublication) continue;
+      } else {
+        if (err?.code !== 'EEXIST') throw err;
+        if (tryCleanupStaleLockfile(lockPath, staleMs)) continue;
       }
       if (Date.now() >= deadline) {
+        if (publicationError) throw publicationError;
         throw new Error(`Timed out waiting for lock (${key}) after ${timeoutMs}ms`);
       }
       const remaining = Math.max(1, deadline - Date.now());

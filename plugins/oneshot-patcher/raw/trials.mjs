@@ -7,6 +7,7 @@ import {packContext} from '../server/lib/packer.mjs';
 import {lineHash2} from '../server/lib/hashline.mjs';
 import {sha256Buffer as sha} from '../server/lib/paths.mjs';
 import {prepareRepair,mergeRepair} from './repair.mjs';
+import {runnerSkipReason} from './replica-runner.mjs';
 
 const cases = [
   {name:'minutes', first:'n *', fixed:'n * 60', sample:3, expected:180, action:'REPAIR_SYNTAX'},
@@ -16,6 +17,10 @@ const cases = [
 ];
 
 async function trial({name,first,fixed,sample,expected,action,hint}) {
+  if (runnerSkipReason && action === 'REPAIR_TEST') {
+    console.log(`${name}: SKIP (${runnerSkipReason})`);
+    return;
+  }
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'oneshot-toy-')));
   try {
     const workspace = path.join(root,'app'), data = path.join(root,'private');
@@ -53,9 +58,13 @@ test('example',()=>assert.equal(${name}(${sample}),${expected}));
       const actual = fs.readFileSync(path.join(data,`proposal-${merged.reply_sha256}.txt`));
       // Only the reviewed in-script example is approved, never arbitrary output.
       assert.deepEqual(actual,reply(fixed));
-      const result = await prepareRepair(plan,actual,sha(reply(fixed)));
-      assert.equal(result.action,'DONE');
-      console.log(`${name}: ${action} (${out.estimated_tokens} estimated tokens) -> STAGED_ONLY -> PASS`);
+      if (runnerSkipReason) {
+        console.log(`${name}: SKIP runner (${runnerSkipReason}); ${action} -> STAGED_ONLY`);
+      } else {
+        const result = await prepareRepair(plan,actual,sha(reply(fixed)));
+        assert.equal(result.action,'DONE');
+        console.log(`${name}: ${action} (${out.estimated_tokens} estimated tokens) -> STAGED_ONLY -> PASS`);
+      }
     }
     assert.deepEqual(fs.readFileSync(file),initial);
     assert.equal(sha(fs.readFileSync(pack.bundle_path)),source.pin);

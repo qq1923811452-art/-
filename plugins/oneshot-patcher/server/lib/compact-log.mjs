@@ -41,7 +41,31 @@ const HARD_FAIL_ON_PASS_LINE =
   /(?:\b(?:FAIL|FAILED|FAILURE|FATAL|PANIC)\b|BUILD FAILED|(?:ERROR|FAILED|FAIL):|ERR!|AssertionError|Traceback\s*\(|✗|✘|✖)/;
 
 // Only suppress complete progress records, never trailing compiler diagnostics.
-const BUILD_PROGRESS = /^\s*(?:> Task :\S+\s+(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE)|(?:Downloading|Compiling)\s+\S+)\s*$/;
+const GRADLE_PROGRESS = /^\s*> Task :\S+\s+(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE)\s*$/;
+const BUILD_PREFIX = /^\s*(?:\[\d+\/\d+\]|(?:Downloading|Compiling|Checking|Building)\s|> Task :)/i;
+// Keep diagnostics distinct from package names such as panic-abort and failure-crate.
+const BUILD_DIAGNOSTIC =
+  /error\[E|(?:error|warning|failure|exception)\s*:|\b(?:fatal|panic(?:ked)?|fail(?:ed)?|cannot\s+find|unresolved|undefined\s+reference)(?=[\s:!)]|$)|\b\d+\s+(?:errors?|failures?)\b/i;
+const BUILD_ITEM =
+  /^(?:Downloading(?:\s+from\s+\S+:)?|Compiling|Checking|Building)\s+\S+(?:\s+v?\d[\w.+-]*)?(?:\s+(?:\[\d+\/\d+\]|\((.+)\)))?(?:\s*\.{3})?$/;
+// Permit path components like "Program Files (x86)", not a second diagnostic after ")".
+const BUILD_PATH = /^(?!\d+\/\d+)[^\s/\\()]*[/\\](?:[^()]|\([^()]*\))*$/;
+const RATIO_OR_SIZE = /^(?:\d+\s*\/\s*\d+|\d+(?:\.\d+)?\s*(?:[KMGT]?i?B|bytes?))$/i;
+const BUILD_OBJECT = /^(?:Building|Compiling)\s+\S+\s+object\s+\S.*?\.(?:o|obj)(?=\s|$)/i;
+const NINJA_STEP =
+  /^(?:Linking\s+(?:\S+\s+)?(?:(?:static|shared)\s+)?(?:library|module|executable)|Built\s+target|Generating|Copying|Installing)\s+\S+$/;
+
+function isBuildProgress(line) {
+  const text = line.trim();
+  const step = text.replace(/^\[\d+\/\d+\]\s+/, '');
+  if (step !== text && NINJA_STEP.test(step)) return true;
+  const object = BUILD_OBJECT.exec(step);
+  if (object) return object[0] === step;
+  const match = BUILD_ITEM.exec(step);
+  if (!match) return false;
+  const detail = match[1];
+  return !detail || RATIO_OR_SIZE.test(detail) || BUILD_PATH.test(detail);
+}
 
 // Lines that signal real errors/failures and open multi-line context capture (e.g. assertion diffs)
 const ERROR_TRIGGER_LINE =
@@ -91,11 +115,12 @@ function clampLongLine(line, maxLineChars) {
 }
 
 function isRealFailureLine(line) {
+  if (GRADLE_PROGRESS.test(line)) return HARD_FAIL_ON_PASS_LINE.test(line);
+  const build = BUILD_PREFIX.test(line);
+  if (build && BUILD_DIAGNOSTIC.test(line)) return true;
   if (!ERROR_TRIGGER_LINE.test(line)) return false;
-  if ((EXPLICIT_PASS_TEST_LINE.test(line) || BUILD_PROGRESS.test(line)) && !HARD_FAIL_ON_PASS_LINE.test(line)) {
-    return false;
-  }
-  return true;
+  if (HARD_FAIL_ON_PASS_LINE.test(line)) return true;
+  return build ? !isBuildProgress(line) : !EXPLICIT_PASS_TEST_LINE.test(line);
 }
 
 export function compressCommandOutput(
