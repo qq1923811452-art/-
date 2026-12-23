@@ -104,18 +104,28 @@ export async function graphCache(root, data, profile, useGit) {
     },
     record(rel,hash,info) { entries.set(rel,{hash,info}); },
     reuse(files,aliases,seeds) {
-      // Imports can resolve differently after additions, alias changes or package exports.
-      const next = key([files,aliases,seeds,[...entries].map(([rel,{info}])=>[rel,info.packageName,
-        info.packageName ? info.symbols.map(s=>[s.name,s.kind]) : []])]);
+      // Seed order changes insertion order, not JS imports. Package lookup
+      // depends on insertion order and only JVM seeds infer same-package edges.
+      const selected = new Set(seeds);
+      const packages = [];
+      for (const [rel,{info}] of entries) {
+        if (!info.packageName) continue;
+        const infer = (info.language === 'kotlin' || info.language === 'java') && selected.has(rel);
+        packages.push([rel,info.packageName,infer,info.symbols.map(s=>[s.name,s.kind])]);
+      }
+      const edges = key(['resolved-v1',files,aliases,[...entries.keys()].sort(),packages]);
+      const ranks = key(['ppr2',edges,seeds]);
       const reusable = new Map();
-      if (layout === next) {
+      if (layout?.edges === edges) {
         for (const [rel,row] of entries) {
           const prev = previous.get(rel);
-          if (prev?.hash === row.hash && Number.isFinite(prev.rank) &&
+          if (prev?.hash === row.hash && Number.isFinite(prev.rank) && prev.rank >= 0 &&
               Array.isArray(prev.edges) && prev.edges.every(k=>entries.has(k))) reusable.set(rel,prev);
         }
       }
-      layout = next;
+      stats.ranks_reused = entries.size > 0 && previous.size === entries.size &&
+        reusable.size === entries.size && layout?.ranks === ranks;
+      layout = {edges,ranks};
       stats.edges_reused = reusable.size;
       return reusable;
     },
@@ -125,7 +135,9 @@ export async function graphCache(root, data, profile, useGit) {
         for (const [rel,row] of entries) {
           row.edges = [...adj.get(rel)]; row.rank = ranks.get(rel);
         }
-        const safe = [...entries].filter(row=>!redactSecrets(JSON.stringify(row)).redacted);
+        // Do not serialize seed-first scheduling order.
+        const safe = [...entries].filter(row=>!redactSecrets(JSON.stringify(row)).redacted)
+          .sort(([a],[b])=>a < b ? -1 : a > b ? 1 : 0);
         const body = {version,layout,entries:safe};
         const text = JSON.stringify({digest:key(body),body});
         if (Buffer.byteLength(text) <= limit && !redactSecrets(text).redacted) {

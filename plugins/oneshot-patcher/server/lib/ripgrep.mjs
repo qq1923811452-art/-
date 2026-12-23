@@ -1,13 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { promisify } from 'node:util';
-import { DEFAULT_EXCLUDE_DIRS, isBinaryPath, loadWorkspaceIgnore } from './paths.mjs';
+import { readFile } from './bound-file.mjs';
+import { DEFAULT_EXCLUDE_DIRS, isBinaryPath, isLikelyBinaryBuffer, loadWorkspaceIgnore } from './paths.mjs';
 import { isBlockedSecretFile } from './secrets.mjs';
 
 const require = createRequire(import.meta.url);
-const execFileAsync = promisify(execFile);
 
 let cachedRgBinary = null;
 let rgSupportsNoRequireGit = null;
@@ -77,48 +76,99 @@ function buildGlobArgs(include = [], exclude = []) {
   return args;
 }
 
-async function execRg(rg, baseArgs, { cwd, maxBuffer = 16 * 1024 * 1024, timeout = 15000 }) {
-  const useFlag = rgSupportsNoRequireGit !== false;
-  const args = useFlag ? ['--no-require-git', ...baseArgs] : baseArgs;
-  try {
-    const res = await execFileAsync(rg, args, { cwd, maxBuffer, windowsHide: true, timeout });
-    if (rgSupportsNoRequireGit === null) rgSupportsNoRequireGit = true;
-    return res;
-  } catch (err) {
-    if (useFlag && err && err.code === 2 && /no-require-git/i.test(String(err.stderr || err.message || ''))) {
-      rgSupportsNoRequireGit = false;
-      return execFileAsync(rg, baseArgs, { cwd, maxBuffer, windowsHide: true, timeout });
+export const GRAPH_PATH_LIMIT = 10000;
+const fileFlags = ['--hidden', '--null', '--sort', 'path', '--no-config'];
+
+function usableName(name) {
+  return name && name !== '.' && name !== '..' && name === name.trim() &&
+    !/[\\\p{Cc}\u2028\u2029\ufffd]/u.test(name);
+}
+
+function excludePatterns(exclude) {
+  // --glob !foo excludes foo; in an ignore file the same spelling restores it.
+  return (exclude ?? []).filter(p => typeof p === 'string' && p.trim()).map(p => p.trim().replace(/^!/, ''));
+}
+
+function fileLimit(value) {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : GRAPH_PATH_LIMIT;
+}
+
+// Listings need one additional valid, distinct name to prove truncation.
+function pathWindow(ig, maxFiles, engine, probe = true) {
+  const cap = fileLimit(maxFiles);
+  const seen = new Set();
+  const result = { files: [], engine, ...(probe && { truncated: false }) };
+  function add(rel) {
+    const key = process.platform === 'win32' ? rel.toLowerCase() : rel;
+    if (seen.has(key) || ig.ignores(rel) || isBinaryPath(rel) || isBlockedSecretFile(rel)) return false;
+    if (seen.size >= cap) {
+      if (probe) result.truncated = true;
+      return true;
     }
-    throw err;
+    seen.add(key);
+    result.files.push(rel);
+    return !probe && seen.size >= cap;
   }
+  return { result, add };
+}
+
+async function rgPaths(rg, args, cwd, ig, maxFiles, probe) {
+  const flag = rgSupportsNoRequireGit !== false;
+  const child = childProcess.spawn(rg, flag ? ['--no-require-git', ...args] : args, {
+    cwd, windowsHide: true, timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const { result, add } = pathWindow(ig, maxFiles, 'ripgrep', probe);
+  let error, stderr = '', tail = '', full = false;
+  const closed = new Promise(resolve => {
+    child.once('close', resolve);
+    child.on('error', err => {
+      error = err;
+      resolve(null);
+      // Also unblock an in-flight stdout read; failed spawns may have no pipes.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    });
+  });
+  if (!child.stdout || !child.stderr) throw new Error('Missing ripgrep pipes');
+  child.stderr.on('error', err => { error = err; });
+  child.stderr.setEncoding('utf8').on('data', s => { if (stderr.length < 4096) stderr += s.slice(0, 4096); });
+  let code;
+  try {
+    // Keep incomplete UTF-8 and NUL-delimited records across pipe chunks.
+    for await (const chunk of child.stdout.setEncoding('utf8')) {
+      const names = (tail + chunk).split('\0');
+      tail = names.pop();
+      if (tail.length > 65536) throw new Error('Invalid ripgrep path');
+      for (const name of names) {
+        const rel = (process.platform === 'win32' ? name.replaceAll('\\', '/') : name).replace(/^\.\//, '');
+        if (rel.split('/').every(usableName) && add(rel)) { full = true; break; }
+      }
+      if (full) break;
+    }
+  } finally {
+    if (!error && (full || !child.stdout.readableEnded)) child.kill();
+    code = await closed;
+  }
+  if (error) throw error;
+  if (!full && flag && code === 2 && /no-require-git/i.test(stderr)) {
+    rgSupportsNoRequireGit = false;
+    return rgPaths(rg, args, cwd, ig, maxFiles, probe);
+  }
+  if (!full && (tail || (code !== 0 && code !== 1))) throw new Error('Incomplete ripgrep results');
+  return result;
 }
 
 export async function listWorkspaceFiles(workspaceRoot, { include = [], exclude = [], maxFiles = 5000 } = {}) {
-  const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
   const rg = resolveRipgrepBinary();
   if (rg) {
     try {
-      const args = ['--files', '--hidden', ...buildGlobArgs(include, exclude), '.'];
-      const { stdout } = await execRg(rg, args, {
-        cwd: workspaceRoot,
-        maxBuffer: 32 * 1024 * 1024,
-        timeout: 15000,
-      });
-      const files = [];
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const rel = rawLine.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-        if (!rel) continue;
-        if (ig.ignores(rel) || isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
-        files.push(rel);
-        if (files.length >= maxFiles) break;
-      }
-      return { files, engine: 'ripgrep' };
-    } catch (err) {
-      if (err && err.code === 1) return { files: [], engine: 'ripgrep' };
-    }
+      const args = ['--files', ...fileFlags, ...buildGlobArgs(include, exclude), '.'];
+      const ig = loadWorkspaceIgnore(workspaceRoot, excludePatterns(exclude));
+      return await rgPaths(rg, args, workspaceRoot, ig, maxFiles, true);
+    } catch { /* Fall back without mixing partial results. */ }
   }
 
-  return { files: walkWorkspaceNode(workspaceRoot, { include, exclude, maxFiles }), engine: 'node-fallback' };
+  return walkWorkspaceNodeDetailed(workspaceRoot, { include, exclude, maxFiles });
 }
 
 export async function searchFilesWithMatches(
@@ -131,53 +181,42 @@ export async function searchFilesWithMatches(
     return listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles });
   }
 
-  const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
   const rg = resolveRipgrepBinary();
   if (rg) {
-    const args = ['--files-with-matches', '--hidden', '--no-messages'];
+    const args = ['--files-with-matches', ...fileFlags, '--no-messages'];
     if (!caseSensitive) args.push('--ignore-case');
     if (!regex) args.push('--fixed-strings');
     args.push(...buildGlobArgs(include, exclude), '--', trimmedQuery, '.');
 
     try {
-      const { stdout } = await execRg(rg, args, {
-        cwd: workspaceRoot,
-        maxBuffer: 16 * 1024 * 1024,
-        timeout: 15000,
-      });
-      const files = [];
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const rel = rawLine.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-        if (!rel) continue;
-        if (ig.ignores(rel) || isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
-        files.push(rel);
-        if (files.length >= maxFiles) break;
-      }
-      return { files, engine: 'ripgrep' };
-    } catch (err) {
-      if (err && err.code === 1) return { files: [], engine: 'ripgrep' };
-    }
+      const ig = loadWorkspaceIgnore(workspaceRoot, excludePatterns(exclude));
+      return await rgPaths(rg, args, workspaceRoot, ig, maxFiles, false);
+    } catch { /* Includes patterns unsupported by ripgrep. */ }
   }
 
-  const listed = walkWorkspaceNode(workspaceRoot, { include, exclude, maxFiles: 3000 });
+  return searchWorkspaceNode(workspaceRoot, trimmedQuery, { include, exclude, maxFiles, regex, caseSensitive });
+}
+
+export function searchWorkspaceNode(workspaceRoot, trimmedQuery,
+  { include = [], exclude = [], maxFiles = 200, regex = false, caseSensitive = false } = {}) {
+  const cap = fileLimit(maxFiles);
+  const {files} = walkWorkspaceNodeDetailed(workspaceRoot, { include, exclude, maxFiles: GRAPH_PATH_LIMIT });
   const matcher = regex
     ? new RegExp(trimmedQuery, caseSensitive ? '' : 'i')
     : null;
   const needle = caseSensitive ? trimmedQuery : trimmedQuery.toLowerCase();
   const matched = [];
-  for (const rel of listed) {
+  for (const rel of files) {
+    if (matched.length >= cap) break;
     const abs = path.join(workspaceRoot, rel);
     try {
-      const st = fs.statSync(abs);
-      if (st.size > 2 * 1024 * 1024) continue;
-      const content = fs.readFileSync(abs, 'utf8');
+      const bytes = readFile(abs, 2 * 1024 * 1024);
+      if (isLikelyBinaryBuffer(bytes)) continue;
+      const content = bytes.toString('utf8');
       const ok = matcher
         ? matcher.test(content)
         : (caseSensitive ? content : content.toLowerCase()).includes(needle);
-      if (ok) {
-        matched.push(rel);
-        if (matched.length >= maxFiles) break;
-      }
+      if (ok) matched.push(rel);
     } catch {}
   }
   return { files: matched, engine: 'node-fallback' };
@@ -388,10 +427,11 @@ export function globToRegExp(rawGlob, { caseSensitive = process.platform !== 'wi
   return new RegExp(`${prefix}${compileGlobSegment(glob)}$`, caseSensitive ? '' : 'i');
 }
 
-function walkWorkspaceNode(workspaceRoot, { include = [], exclude = [], maxFiles = 5000 } = {}) {
-  const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
+export function walkWorkspaceNodeDetailed(workspaceRoot, { include = [], exclude = [], maxFiles = 5000 } = {}) {
+  const patterns = excludePatterns(exclude);
+  const ig = loadWorkspaceIgnore(workspaceRoot, patterns);
   const includePosRegexes = [];
-  const includeNegRegexes = [];
+  const includeNegRegexes = patterns.map(p => globToRegExp(p));
   for (const raw of include || []) {
     const pat = String(raw || '').trim();
     if (!pat) continue;
@@ -401,10 +441,9 @@ function walkWorkspaceNode(workspaceRoot, { include = [], exclude = [], maxFiles
       includePosRegexes.push(globToRegExp(pat));
     }
   }
-  const results = [];
+  const {result, add} = pathWindow(ig, maxFiles, 'node-fallback');
 
   function walk(dirRel) {
-    if (results.length >= maxFiles) return;
     const absDir = dirRel ? path.join(workspaceRoot, dirRel) : workspaceRoot;
     let entries;
     try {
@@ -412,24 +451,23 @@ function walkWorkspaceNode(workspaceRoot, { include = [], exclude = [], maxFiles
     } catch {
       return;
     }
+    entries.sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     for (const ent of entries) {
-      if (results.length >= maxFiles) return;
-      if (ent.isSymbolicLink()) continue;
+      if (result.truncated) return;
+      if (ent.isSymbolicLink() || !usableName(ent.name)) continue;
       const rel = dirRel ? `${dirRel}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
         if (DEFAULT_EXCLUDE_DIRS.includes(ent.name)) continue;
         if (ig.ignores(`${rel}/`)) continue;
         walk(rel);
       } else if (ent.isFile()) {
-        if (ig.ignores(rel)) continue;
-        if (isBinaryPath(rel) || isBlockedSecretFile(rel)) continue;
         if (includeNegRegexes.length > 0 && includeNegRegexes.some((rx) => rx.test(rel))) continue;
         if (includePosRegexes.length > 0 && !includePosRegexes.some((rx) => rx.test(rel))) continue;
-        results.push(rel);
+        if (add(rel)) return;
       }
     }
   }
 
   walk('');
-  return results;
+  return result;
 }

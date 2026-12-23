@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { loadBundleMeta, packContext } from '../server/lib/packer.mjs';
 import { estimateTokens, sha256Buffer, sha256Text } from '../server/lib/paths.mjs';
 import { readMainGrants, readEditorRestrictions } from '../server/lib/visible-grants.mjs';
 import { applyPatchBatch } from '../server/lib/applier.mjs';
 import { foldToSkeleton } from '../server/lib/treesitter.mjs';
+import { listWorkspaceFiles, resolveRipgrepBinary, searchFilesWithMatches, searchWorkspaceNode, walkWorkspaceNodeDetailed } from '../server/lib/ripgrep.mjs';
 import Parser from 'web-tree-sitter';
 
 test('transient initialization and language failures retry; concurrent requests share a load',async t=>{
@@ -59,6 +63,147 @@ function writeRel(root, rel, content) {
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, content, 'utf8');
 }
+
+test('graph coverage: late matches and imports survive both former list caps', async t => {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const root = fs.realpathSync(env.root);
+  const pack = opts => packContext({workspace_root:root, plugin_data_dir:env.dataDir, ...opts});
+  for (let i=0; i<3001; i++) fs.writeFileSync(path.join(root,`a${i}.txt`), '');
+  writeRel(root, 'z-dep.js', 'export const value = 42;\n');
+  writeRel(root, 'z-entry.js', "import {value} from './z-dep.js';\nexport const lateNeedle = value;\n");
+  const search = {mode:'discover',query:'lateNeedle',max_discover:1};
+  assert.deepEqual(searchWorkspaceNode(root,search.query).files,['z-entry.js']);
+  const d = await pack(search);
+  assert.deepEqual(d.candidates.map(c=>c.path), ['z-entry.js']);
+  assert.match(d.repo_map, /z-entry\.js/);
+  assert.deepEqual(d.coverage, {listed:3003, eligible:2, analyzed:2, seeds:1, indexed_seeds:1,
+    limit:250, list_truncated:false, analysis_truncated:false});
+  const p = await pack({targets:['z-entry.js'], skip_repo_map:true});
+  assert.deepEqual(p.skeleton_files, ['z-dep.js']);
+  assert.deepEqual(p.coverage, {...d.coverage, limit:260});
+  assert.doesNotMatch(fs.readFileSync(p.bundle_path,'utf8'), /<coverage/);
+  assert.ok(!('coverage' in await pack({...search, skip_repo_map:true})));
+  assert.ok(!('coverage' in await pack({targets:['z-entry.js'], auto_deps:false, skip_repo_map:true})));
+});
+
+test('graph coverage: partition protected sources before scheduling; keep ordinary imports', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  const reference_slices = {'ref.js':[[5,5]]};
+  writeRel(root,'main.js',"import './ref.js';\nimport './hidden.test.js';\nimport './z/lib.js';\nexport function beta() {}\n");
+  writeRel(root,'hidden.test.js','export const neverInMap = 7;\n');
+  writeRel(root,'z/lib.js','export const normal = true;\n');
+  for (let i=0; i<265; i++) writeRel(root,`noise${i}.js`, '');
+  const opts = {targets:['main.js'], auto_deps:true, skip_repo_map:false, reference_slices,
+    include_test_contracts:true, include_contracts:true};
+  const p = await pack(opts);
+  assert.deepEqual(p.coverage, {listed:269, eligible:267, analyzed:260, seeds:1, indexed_seeds:1,
+    limit:260, list_truncated:false, analysis_truncated:true});
+  assert.ok(p.skeleton_files.includes('z/lib.js'));
+  assert.ok(p.skeleton_files.includes('ref.js'));
+  assert.match(xml(p), /<file path="ref\.js" tier="skeleton" [^>]*ranges="5-5"/);
+  assert.doesNotMatch(xml(p), /neverInMap|function contract/);
+  assert.doesNotMatch(xml(p).match(/<repo_map>[\s\S]*?<\/repo_map>/)[0], /ref\.js|hidden\.test\.js/);
+  assert.deepEqual([...readMainGrants(xml(p),root).keys()], ['main.js']);
+  assert.ok(p.contract_stats.scanned <= 48 && p.test_contract_stats.scanned <= 32);
+});
+
+test('graph coverage: ordinary caller survives the default skeleton cutoff alongside tests', async t => {
+  const {root, pack} = referenceFixture(t);
+  const use = "import {beta} from '../main.js';\nbeta();\n";
+  for (let i=0; i<34; i++) writeRel(root, `test/unit${i}.test.js`, use);
+  for (let i=0; i<270; i++) writeRel(root, `noise/pad${i}.js`, '');
+  writeRel(root, 'z/entry.js', use);
+  const opts = {targets:['main.js'],auto_deps:true};
+  const p = await pack(opts);
+  assert.equal(p.skeleton_files.length,10);
+  assert.deepEqual(p.skeleton_files.slice(0,2),['ref.js','z/entry.js']);
+  assert.deepEqual((await pack({...opts,max_auto_deps:1})).skeleton_files,['ref.js']);
+  assert.ok(p.skeleton_files.some(f => f.endsWith('.test.js')));
+  // Extra incoming edges break the tie and lower the caller's hub-adjusted score.
+  writeRel(root,'app.js',"import './z/entry.js';");
+  assert.ok((await pack(opts)).skeleton_files.includes('z/entry.js'));
+});
+
+test('graph coverage: editing a test keeps its imports but does not unseal sibling tests', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  writeRel(root,'unit.test.js',"import './main.js'; import './other.test.js';");
+  writeRel(root,'other.test.js','export const privateFixture = 1;');
+  for (const flag of ['include_contracts','include_test_contracts']) {
+    const p = await pack({targets:['unit.test.js'],[flag]:true,auto_deps:true,skip_repo_map:false});
+    assert.equal(p.coverage.indexed_seeds,1);
+    assert.deepEqual(p.skeleton_files,['main.js']);
+    assert.doesNotMatch(xml(p),/privateFixture/);
+    assert.deepEqual([...readMainGrants(xml(p),root).keys()],['unit.test.js']);
+  }
+});
+
+test('graph coverage: filter before the overflow probe and do not personalize empty queries', async t => {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const root = fs.realpathSync(env.root);
+  for (const file of ['hide.js','b.js','a.js','a.min.js']) writeRel(root,file,"import './z.js';");
+  writeRel(root,'z.js','export function used() {}');
+  if (process.platform !== 'win32') {
+    writeRel(root,'a\nbad.js','');
+    writeRel(root,'a\\bad.js','');
+  }
+  const exclude = ['!hide.js'];
+  for (const list of [listWorkspaceFiles,walkWorkspaceNodeDetailed]) {
+    const result = await list(root,{exclude,maxFiles:2});
+    assert.deepEqual(result.files,['a.js','b.js']);
+    assert.equal(result.truncated,true);
+    assert.equal((await list(root,{exclude,maxFiles:3})).truncated,false);
+  }
+  const d = await packContext({mode:'discover',workspace_root:root,plugin_data_dir:env.dataDir,exclude,max_discover:1});
+  assert.equal(d.coverage.seeds,0);
+  assert.equal(d.coverage.listed,3);
+  assert.match(d.repo_map,/^z\.js /);
+});
+
+test('graph coverage: failed ripgrep with missing or unfinished pipes discards partial results', {timeout:10000}, async t => {
+  if (!resolveRipgrepBinary()) return t.skip('ripgrep unavailable');
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  writeRel(env.root,'real.js','needle');
+  let attempts = 0;
+  t.mock.method(childProcess,'spawn',() => {
+    const child = new EventEmitter();
+    if (++attempts > 1) {
+      child.stderr = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stdout.write('phantom.js\0');
+      if (attempts === 3) child.stdout.end();
+    }
+    // Omit close both with and without stdout EOF to exercise both waits.
+    setImmediate(() => child.emit('error',new Error('spawn failed')));
+    return child;
+  });
+  const listed = await listWorkspaceFiles(env.root);
+  const found = await searchFilesWithMatches(env.root,'needle');
+  const ended = await listWorkspaceFiles(env.root);
+  assert.equal(attempts,3);
+  for (const result of [listed,found,ended]) {
+    assert.equal(result.engine,'node-fallback');
+    assert.deepEqual(result.files,['real.js']);
+  }
+});
+
+test('graph coverage: both engines normalize nullable excludes and fractional limits', async t => {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  for (const file of ['a.js','b.js']) writeRel(env.root,file,'needle');
+  const options = {exclude:null,maxFiles:1.5};
+  for (const list of [listWorkspaceFiles,walkWorkspaceNodeDetailed]) {
+    const result = await list(env.root,options);
+    assert.deepEqual(result.files,['a.js']);
+    assert.equal(result.truncated,true);
+    assert.deepEqual((await list(env.root,{exclude:null,maxFiles:-1})).files,[]);
+  }
+  for (const search of [searchFilesWithMatches,searchWorkspaceNode]) {
+    assert.deepEqual((await search(env.root,'needle',options)).files,['a.js']);
+  }
+});
 
 function referenceFixture(t) {
   const env = makeTempEnv();

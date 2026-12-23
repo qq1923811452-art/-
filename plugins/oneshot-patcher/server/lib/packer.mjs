@@ -25,7 +25,7 @@ import {
 } from './paths.mjs';
 import { makeBundleLockKey, withLocks } from './locks.mjs';
 import { isBlockedSecretFile, redactSecrets } from './secrets.mjs';
-import { listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches } from './ripgrep.mjs';
+import { GRAPH_PATH_LIMIT, listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches } from './ripgrep.mjs';
 import { encodeSelectiveHashline, encodeSelectiveHashlineLines } from './hashline.mjs';
 import {
   analyzeFileAst,
@@ -953,24 +953,12 @@ function fitTestContracts(ranked, stats, refs, tokenBudget, softWarnTokens, base
   return [...selected.values()].map(v => v.item).sort((a,b) => byPath(a.file.rel, b.file.rel));
 }
 
-// Above the analysis cap the graph issues a workspace-wide search outside its file list.
-// Keep direct imports in the bounded set even when the directory listing puts them last.
-async function referenceGraphFiles(files, excluded, targets, limit) {
-  const available = files.filter(p => !excluded.has(pathKey(p)));
-  if (available.length <= limit) return available;
-  const code = available.filter(p => detectLanguage(p) !== null);
-  if (code.length <= limit) return available;
-  const seeds = new Set(targets.map(f => f.rel));
-  const dirs = new Set(targets.map(f => path.posix.dirname(f.rel)));
-  const imported = new Set();
-  const stem = p => path.posix.basename(p, path.posix.extname(p));
-  for (const f of targets.slice(0, limit)) {
-    if (f.safeText.length > 512 * 1024) continue;
-    const { imports } = await analyzeFileAst(f.safeText, f.rel);
-    for (const name of imports) imported.add(stem(name));
-  }
-  const priority = p => seeds.has(p) ? 0 : imported.has(stem(p)) ? 1 : dirs.has(path.posix.dirname(p)) ? 2 : 3;
-  return code.sort((a, b) => priority(a) - priority(b)).slice(0, limit);
+function graphWindow(root, include, exclude) {
+  return listWorkspaceFiles(root, { include, exclude, maxFiles: GRAPH_PATH_LIMIT });
+}
+
+function graphCoverage(listed, graph) {
+  return { listed: listed.files.length, list_truncated: listed.truncated, ...graph.coverage };
 }
 
 function resolveEditableFileFormat(formatMode, shownLineCount, fallbackFormat = 'selective_hashline') {
@@ -1931,10 +1919,6 @@ export async function packContext(params = {}) {
   const workspaceRoot = mode === 'discover' ? displayWorkspaceRoot : canonicalWorkspaceRoot;
   const pluginDataDir = resolvePluginDataDir(params.plugin_data_dir);
 
-  const graphOptions = {
-    cacheDir: process.env.ONESHOT_REPO_CACHE === '1' ? pluginDataDir : undefined,
-    gitHints: process.env.ONESHOT_GIT_HINTS === '1',
-  };
   const hardCapTokens = resolveEffectiveHardCapTokens(params.hard_cap_tokens);
   const requestedBudget = Number(params.token_budget) > 0 ? Math.floor(Number(params.token_budget)) : DEFAULT_TOKEN_BUDGET;
   const requestedSoftWarn = Number(params.soft_warn_tokens) > 0 ? Math.floor(Number(params.soft_warn_tokens)) : DEFAULT_SOFT_WARN_TOKENS;
@@ -1942,19 +1926,26 @@ export async function packContext(params = {}) {
   const softWarnTokens = Math.min(requestedSoftWarn, hardCapTokens);
   const include = Array.isArray(params.include) ? params.include : [];
   const exclude = Array.isArray(params.exclude) ? params.exclude : [];
+  const graphOptions = {
+    cacheDir: process.env.ONESHOT_REPO_CACHE === '1' ? pluginDataDir : undefined,
+    gitHints: process.env.ONESHOT_GIT_HINTS === '1',
+    include, exclude,
+  };
   const warnings = [];
 
   // ---------------------------------------------------------------------------
   // MODE 1: DISCOVER (0-Token ripgrep pre-filter + PageRank Repo Map)
   // ---------------------------------------------------------------------------
   if (mode === 'discover') {
-    const maxDiscover = Number(params.max_discover) > 0 ? Number(params.max_discover) : 40;
+    const requested = Number(params.max_discover);
+    const maxDiscover = Number.isSafeInteger(requested) && requested > 0 ? requested : 40;
     const includeRepoMap = shouldIncludeRepoMap(params);
     const queryStr = String(params.query || '').trim();
-    const queriesArr = Array.isArray(params.queries) ? params.queries.filter(Boolean) : [];
+    const queriesArr = Array.isArray(params.queries) ? params.queries.map(q => String(q || '').trim()).filter(Boolean) : [];
+    const hasQuery = Boolean(queryStr || queriesArr.length);
 
     let searchRes;
-    let allListedFiles = null;
+    let listed;
 
     if (queriesArr.length > 0) {
       searchRes = await searchFilesMatchingAny(workspaceRoot, queriesArr, {
@@ -1983,29 +1974,26 @@ export async function packContext(params = {}) {
         }
       }
     } else {
-      const listed = await listWorkspaceFiles(workspaceRoot, {
-        include,
-        exclude,
-        maxFiles: includeRepoMap ? Math.max(1200, maxDiscover) : maxDiscover,
-      });
-      allListedFiles = listed.files;
-      searchRes = { files: listed.files.slice(0, maxDiscover), engine: listed.engine };
+      const maxFiles = includeRepoMap ? Math.max(maxDiscover, GRAPH_PATH_LIMIT) : maxDiscover;
+      const result = await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles });
+      searchRes = { files: result.files.slice(0, maxDiscover), engine: result.engine };
+      if (includeRepoMap) {
+        listed = result.files.length > GRAPH_PATH_LIMIT
+          ? { files: result.files.slice(0, GRAPH_PATH_LIMIT), truncated: true } : result;
+      }
     }
 
     let graph = null;
     let repoMap = { text: '', tokenCount: 0 };
     if (includeRepoMap) {
-      if (!allListedFiles) {
-        const listed = await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 1200 });
-        allListedFiles = listed.files;
-      }
-      graph = await buildDependencyGraphAndRepoMap(workspaceRoot, allListedFiles, {
+      listed ??= await graphWindow(workspaceRoot, include, exclude);
+      graph = await buildDependencyGraphAndRepoMap(workspaceRoot, listed.files, {
         ...graphOptions, maxAnalyzeFiles: 250,
-        seedFiles: searchRes.files.slice(0, 12),
+        seedFiles: hasQuery ? searchRes.files.slice(0, 12) : [],
       });
       repoMap = graph.formatRepoMap({
         maxTokens: 1400,
-        priorityFiles: searchRes.files.slice(0, 20),
+        priorityFiles: hasQuery ? searchRes.files.slice(0, 20) : [],
       });
     }
 
@@ -2025,6 +2013,7 @@ export async function packContext(params = {}) {
 
     return {
       mode: 'discover',
+      ...(graph && { coverage: graphCoverage(listed, graph) }),
       workspace_root: workspaceRoot,
       search_engine: searchRes.engine,
       matched_count: candidates.length,
@@ -2389,8 +2378,8 @@ export async function packContext(params = {}) {
   // The graph reads root alias configs independently of its file list.
   const reservedConfig = refs && ['tsconfig.json', 'jsconfig.json'].some(p => refs.excluded.has(p));
   const needGraph = !reservedConfig && (params.auto_deps !== false || includeRepoMap);
-  const listed = needGraph || withTests || mentions
-    ? await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 }) : null;
+  const listed = needGraph ? await graphWindow(workspaceRoot, include, exclude)
+    : withTests || mentions ? await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 }) : null;
   const excluded = new Set(refs?.excluded.keys());
   const testPaths = [];
   const reserved = new Set();
@@ -2401,9 +2390,11 @@ export async function packContext(params = {}) {
     }
     for (const abs of targetEntries.keys()) reserve(abs);
     for (const name of rawSkeletons) reserve(resolveInsideWorkspace(workspaceRoot, name));
+    const editable = new Set(targetFiles.map(f => pathKey(f.rel)));
     // Partition before the scan cap: even unselected or failed tests cannot re-enter via the graph.
     for (const rel of listed.files.filter(isTestPath).sort()) {
       const key = pathKey(rel);
+      if (editable.has(key)) continue;
       if (withTests && !excluded.has(key) && !reserved.has(key) && validReferencePath(rel)) testPaths.push(rel);
       excluded.add(key);
     }
@@ -2413,13 +2404,12 @@ export async function packContext(params = {}) {
     entries: targetEntries, mentions, reserved, excluded, ig, maxBytes,
   }) : null;
   if (needGraph) {
-    const maxAnalyzeFiles = 260;
-    const candidates = refs || withTests || contracts
-      ? await referenceGraphFiles(listed.files, excluded, targetFiles, maxAnalyzeFiles)
-      : listed.files;
+    // A workspace-wide text search would read protected files even if its hits were filtered.
+    const isolated = Boolean(refs || withTests || contracts);
+    const candidates = isolated ? listed.files.filter(p => !excluded.has(pathKey(p))) : listed.files;
     graph = await buildDependencyGraphAndRepoMap(workspaceRoot, candidates, {
-      ...graphOptions, maxAnalyzeFiles,
-      snapshots: contracts?.snapshots,
+      ...graphOptions, maxAnalyzeFiles: 260, allowReverseSearch: !isolated, isTestPath,
+      snapshots: contracts?.snapshots ?? new Map(targetFiles.map(f => [f.rel, f])),
       seedFiles: targetFiles.map((f) => f.rel),
     });
     if (params.auto_deps !== false && targetFiles.length > 0) {
@@ -2821,6 +2811,7 @@ export async function packContext(params = {}) {
 
   return {
     mode: 'pack',
+    ...(graph && { coverage: graphCoverage(listed, graph) }),
     ...(refs && { reference_stats: refs.stats }),
     ...(testStats && { test_contract_stats: testStats }),
     ...(contracts && { contract_stats: contracts.stats }),
