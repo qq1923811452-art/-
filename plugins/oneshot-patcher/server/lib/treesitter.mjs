@@ -625,9 +625,62 @@ export function contractScope(env, name) {
   return null;
 }
 
+// Resolve each use in its lexical scope. A local declaration blocks the outer
+// binding even when its initializer is not an import we understand.
+function testScopes(root) {
+  const scopes = new Map();
+  const blocks = new Set(['statement_block', 'for_statement', 'for_in_statement', 'catch_clause', 'switch_body']);
+  const field = (n, key) => n?.childForFieldName(key);
+  function owner(n, hoist = false) {
+    while (n.id !== root.id && !FUNCTION_OWNER_TYPES.has(n.type) && (hoist || !blocks.has(n.type))) n = n.parent;
+    return n;
+  }
+  function bind(scope, pat, decl, key = null) {
+    if (!pat) return;
+    if (['identifier','shorthand_property_identifier_pattern','type_identifier'].includes(pat.type)) {
+      if (!scopes.has(scope.id)) scopes.set(scope.id, new Map());
+      const names = scopes.get(scope.id);
+      names.set(pat.text, names.has(pat.text) || !decl ? null : { decl, key });
+    } else if (pat.type === 'pair_pattern') {
+      const prop = field(pat, 'key');
+      bind(scope, field(pat, 'value'), prop.type === 'property_identifier' ? decl : null, prop.text);
+    } else if (pat.type === 'assignment_pattern' || pat.type === 'object_assignment_pattern') {
+      bind(scope, field(pat, 'left'), decl, key);
+    } else if (['object_pattern','array_pattern','rest_pattern'].includes(pat.type)) {
+      for (const part of pat.namedChildren) {
+        const direct = pat.type === 'object_pattern' && !key && decl;
+        const short = part.type === 'shorthand_property_identifier_pattern' ? part : field(part, 'left');
+        bind(scope, part, direct || null, short?.text);
+      }
+    }
+  }
+  const types = ['variable_declarator','class_declaration','catch_clause','for_in_statement',
+    'function_declaration','arrow_function','function_expression','method_definition'];
+  for (const n of root.descendantsOfType(types)) {
+    const name = field(n,'name');
+    if (n.type === 'variable_declarator') {
+      bind(owner(n.parent, n.parent.type === 'variable_declaration'), name, n);
+    } else if (n.type === 'for_in_statement') {
+      bind(n, field(n, 'left'));
+    } else {
+      if (n.type === 'function_declaration' || n.type === 'class_declaration') bind(owner(n.parent), name, n);
+      if (n.type === 'function_expression') bind(n, name);
+      bind(n, field(n, 'parameter'));
+      for (const p of field(n, 'parameters')?.namedChildren || []) bind(n, field(p, 'pattern') || p);
+    }
+  }
+  function lookup(n, name) {
+    for (; n; n = n.parent) {
+      const names = scopes.get(n.id);
+      if (names?.has(name)) return names.get(name);
+    }
+  }
+  return { lookup, owner, top: scopes.get(root.id) || new Map() };
+}
+
 // Resolve the exported names that intersect a manual slice. An explicit symbol is
 // stricter than its padded display range; an internal slice may have no public name.
-export async function contractExports(source, filePath, ranges, symbols) {
+export async function contractExports(source, filePath, ranges, symbols, wrappers = null) {
   const names = new Set(symbols);
   const parsed = await parseSource(normalizeToLf(source), filePath);
   if (!parsed) return names;
@@ -646,10 +699,12 @@ export async function contractExports(source, filePath, ranges, symbols) {
         if (part.type === 'variable_declarator') declarations.set(part.childForFieldName('name').text, part);
       }
     }
+    const candidates = [];
     function add(local, exported, node) {
       const matches = symbols ? symbols.has(local) || symbols.has(exported)
         : visible(node) || (declarations.has(local) && visible(declarations.get(local)));
       if (matches) names.add(exported);
+      else if (wrappers && !symbols) candidates.push([local, exported, node]);
     }
     for (const stmt of statements) {
       if (stmt.type === 'export_statement') {
@@ -679,24 +734,79 @@ export async function contractExports(source, filePath, ranges, symbols) {
         } else add(right.childForFieldName('name')?.text || right.text, out[1] || 'default', stmt);
       }
     }
+    if (!names.size && candidates.length && !parsed.tree.rootNode.hasError) {
+      const { lookup, owner, top } = testScopes(parsed.tree.rootNode);
+      const callable = n => n?.type === 'variable_declarator' ? n.childForFieldName('value') : n;
+      const internal = new Set();
+      for (const [name, binding] of top) {
+        const fn = callable(binding?.decl);
+        if (fn && FUNCTION_OWNER_TYPES.has(fn.type) && visible(binding.decl)) internal.add(name);
+      }
+      // A wrapper is weaker evidence than a selected export. Follow one
+      // direct call only, never a nested callback or a shadowed identifier.
+      const hits = new Map();
+      for (const [local, exported, node] of candidates) {
+        if (!internal.size) break;
+        if (node.type === 'export_specifier' && node.parent.parent.childForFieldName('source')) continue;
+        const value = node.firstNamedChild?.childForFieldName('right') || node.childForFieldName('value');
+        const fn = value && value.type !== 'identifier' ? value : callable(top.get(local)?.decl);
+        if (!fn || !FUNCTION_OWNER_TYPES.has(fn.type)) continue;
+        if (!hits.has(fn.id)) hits.set(fn.id, fn.descendantsOfType('call_expression').some(call => {
+          const callee = call.childForFieldName('function');
+          return callee?.type === 'identifier' && internal.has(callee.text) &&
+            lookup(call, callee.text) === top.get(callee.text) && owner(call, true).id === fn.id;
+        }));
+        if (hits.get(fn.id)) wrappers.add(exported);
+      }
+    }
     return names;
   } finally {
     parsed.tree.delete();
   }
 }
 
+// Redaction can remove the quotes and commas between PEM array elements.
+// Rejoin only known masked rows for parsing. The emitted lines never change.
+function maskedTestSource(text, masked) {
+  const rows = text.split('\n');
+  for (let i = 0; i < rows.length; i++) {
+    if (!masked.has(i + 1)) continue;
+    const open = /(['"])\[REDACTED_PRIVATE_KEY\]$/.exec(rows[i]);
+    if (!open) continue;
+    let j = i + 1;
+    while (masked.has(j + 1) && /^\[REDACTED_PRIVATE_KEY_LINE\]$/.test(rows[j])) j++;
+    if (!masked.has(j + 1)) continue;
+    const close = /^\[REDACTED_PRIVATE_KEY_LINE\](?:\\[rn])*(["'`])/.exec(rows[j]);
+    const continued = /^\[REDACTED_PRIVATE_KEY_LINE\](?:\\[rn])*\\$/.test(rows[j]);
+    if (!close && !continued) continue;
+    rows[i] += open[1] + ' +';
+    rows.fill('', i + 1, j);
+    rows[j] = (close?.[1] || open[1]) + rows[j];
+    i = j;
+  }
+  return rows.join('\n');
+}
+
 // Collect data, not live tree nodes. Only descend into suites, never into fixture strings
 // or arbitrary callbacks that happen to contain a test-shaped call.
 export async function extractTestContracts(source, filePath, redactedLines) {
   const text = normalizeToLf(source);
-  const parsed = await parseSource(text, filePath);
+  const masked = new Set(redactedLines);
+  let parsed = await parseSource(text, filePath);
+  if (masked.size && parsed?.tree.rootNode.hasError) {
+    const repaired = maskedTestSource(text, masked);
+    if (repaired !== text) {
+      parsed.tree.delete();
+      parsed = await parseSource(repaired, filePath);
+    }
+  }
   if (!parsed) return null;
   try {
     const root = parsed.tree.rootNode;
     // A masked multiline fixture can break another test's syntax. Accept only
     // errors confined to masked rows, never the damaged test or helper itself.
     if (root.hasError) {
-      const masked = new Set(redactedLines), pending = [root];
+      const pending = [root];
       if (!masked.size) return null;
       while (pending.length) {
         const node = pending.pop();
@@ -726,59 +836,59 @@ export async function extractTestContracts(source, filePath, redactedLines) {
       if (tail && !tail.startsWith('//')) return null;
       return [a.row + 1, b.row + 1];
     }
-    function requireBindings(decl, out) {
-      const id = field(decl, 'name');
+    const { lookup, top } = testScopes(root);
+    const esm = new Map(), resolved = new Map();
+    function required(binding, follow = true) {
+      const { decl, key } = binding || {};
+      if (decl?.type !== 'variable_declarator' || decl.hasError) return;
       let value = unwrap(field(decl, 'value')), property;
+      if (follow && key && value?.type === 'identifier') {
+        const base = lookup(decl, value.text);
+        if (base?.decl.parent.firstChild?.type !== 'const' || base.decl.endIndex > decl.startIndex) return;
+        const ns = required(base, false);
+        if (ns?.name === '*') return { from: ns.from, name: key };
+        return;
+      }
       if (value?.type === 'member_expression') {
+        if (key) return;
         property = field(value, 'property').text;
         value = unwrap(field(value, 'object'));
       }
       if (value?.type !== 'call_expression' || !['require','import'].includes(field(value, 'function')?.text)) return;
+      if (field(value, 'function').text === 'require' && (lookup(value, 'require') !== undefined || esm.has('require'))) return;
       const src = field(value, 'arguments')?.firstNamedChild;
       if (!literal(src)) return;
-      const from = stripOuterQuotes(src.text);
-      if (id.type === 'identifier') out.push({ from, local: id.text, name: property || '*' });
-      if (id.type === 'object_pattern' && !property) {
-        for (const item of id.namedChildren) {
-          if (item.type === 'pair_pattern') out.push({ from, local: field(item, 'value').text, name: field(item, 'key').text });
-          if (item.type === 'shorthand_property_identifier_pattern') out.push({ from, local: item.text, name: item.text });
-        }
-      }
+      return { from: stripOuterQuotes(src.text), name: key || property || '*' };
+    }
+    function resolve(binding) {
+      if (!resolved.has(binding)) resolved.set(binding, required(binding));
+      return resolved.get(binding);
     }
     function facts(body) {
-      const calls = new Set(), evidence = new Set(), passed = new Set();
-      const local = new Set(), bindings = [];
-      for (const decl of body.descendantsOfType(['variable_declarator', 'function_declaration'])) {
-        const name = field(decl, 'name');
-        if (name?.type === 'identifier') local.add(name.text);
-        if (name?.type === 'object_pattern') {
-          for (const item of name.namedChildren) local.add((field(item, 'value') || item).text);
-        }
-        if (decl.type === 'variable_declarator') requireBindings(decl, bindings);
+      const calls = new Set(), evidence = new Set(), uses = [];
+      function record(site, name, passed) {
+        const [base, member] = name.split('.');
+        const binding = lookup(site, base);
+        const ref = binding === undefined ? esm.get(base) : resolve(binding);
+        if (ref) uses.push({ ...ref, member, passed });
+        else if (binding && !member) calls.add(binding.decl.id);
       }
-      for (const param of field(body, 'parameters')?.namedChildren || []) {
-        local.add((field(param, 'pattern') || param).text);
-      }
-      if (field(body, 'parameter')) local.add(field(body, 'parameter').text);
-      const imported = new Set(bindings.map(b => b.local));
-      const external = name => !local.has(name) || imported.has(name);
       let assertions = 0, mocks = 0;
       for (const call of body.descendantsOfType(['call_expression', 'new_expression'])) {
         const fn = unwrap(field(call, 'function') || field(call, 'constructor'));
         if (!fn || fn.endIndex - fn.startIndex > 256) continue;
         const name = fn.text.replace(/\?\./g, '.').replace(/\s/g, '');
-        const base = name.split('.')[0];
-        if (external(base)) calls.add(name);
+        record(call, name, false);
         if (/(?:^|\.)(?:mock|spyOn|stub|mockImplementation)(?:\.|$)/.test(name)) mocks++;
         if (!/^(?:assert|expect)(?:\.|\(|$)/.test(name)) continue;
         assertions++;
         for (const arg of field(call, 'arguments')?.namedChildren || []) {
-          if (arg.type === 'identifier' && external(arg.text)) passed.add(arg.text);
+          if (arg.type === 'identifier') record(arg, arg.text, true);
           if (arg.type !== 'regex' && arg.type !== 'string') continue;
           for (const word of arg.text.match(/[a-zA-Z_$][\w$]{4,}/g) || []) evidence.add(word);
         }
       }
-      return { calls, passed, evidence, assertions, mocks, bindings };
+      return { calls, uses, evidence, assertions, mocks };
     }
     function bind(src, local, name) {
       if (src?.type === 'string' && local) imports.push({ from: stripOuterQuotes(src.text), local, name });
@@ -800,9 +910,12 @@ export async function extractTestContracts(source, filePath, redactedLines) {
             }
           }
         }
-      } else if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
-        for (const decl of stmt.namedChildren) if (decl.type === 'variable_declarator') requireBindings(decl, imports);
       }
+    }
+    for (const item of imports) esm.set(item.local, item);
+    for (const [local, binding] of top) {
+      const ref = resolve(binding);
+      if (ref) imports.push({ ...ref, local });
     }
     function visit(block, depth, inherited, prefix) {
       if (depth > 12 || !block) return;
@@ -814,7 +927,10 @@ export async function extractTestContracts(source, filePath, redactedLines) {
         const name = field(decl, 'name');
         if (name?.type !== 'identifier') continue;
         const fn = decl === stmt ? stmt : unwrap(field(decl, 'value'));
-        if (decl === stmt || callback(fn)) helpers.set(name.text, { range: span(stmt, 40), ...facts(fn) });
+        if (decl === stmt || callback(fn)) {
+          const range = span(stmt, Infinity);
+          helpers.set(decl.id, { range, ...facts(fn) });
+        }
       }
       for (const stmt of stmts) {
         if (stmt.type !== 'expression_statement') continue;

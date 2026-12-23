@@ -499,7 +499,7 @@ function prepareReferences(root, specs, targets, skeletons, ig, maxBytes) {
 
 const JS_EXT = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 const isTestPath = rel => JS_EXT.test(rel) &&
-  (/\.(?:test|spec)$/i.test(rel.replace(JS_EXT, '')) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(rel));
+  (/\.(?:test|spec)\./i.test(path.posix.basename(rel)) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(rel));
 const byPath = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 async function contractFocus(targets, symbolFiles, entries) {
@@ -509,11 +509,15 @@ async function contractFocus(targets, symbolFiles, entries) {
     const visible = editableRanges ? sliceTextByRanges(file.safeText, editableRanges).map(s => s.text).join('\n') : file.safeText;
     const words = new Set(visible.match(/[A-Za-z_$][\w$]{4,}/g));
     const symbols = symbolFiles.has(file.rel) ? entries.get(file.abs)?.symbols : null;
+    const wrappers = new Set();
     let names = null;
     if (editableRanges) {
-      names = await contractExports(file.safeText, file.rel, editableRanges, symbols).catch(() => new Set(symbols));
+      names = await contractExports(file.safeText, file.rel, editableRanges, symbols, wrappers).catch(() => {
+        wrappers.clear();
+        return new Set(symbols);
+      });
     }
-    modules.set(pathKey(file.rel), { names, words });
+    modules.set(pathKey(file.rel), { names, words, wrappers });
   }
   return modules;
 }
@@ -825,41 +829,39 @@ function fitSourceContracts(contracts, prior, editable, baseTokens, tokenBudget,
 }
 
 function rankTestCases(ast, rel, modules, workspace, hint) {
-  function resolve(imports) {
-    const map = new Map();
-    for (const { from, local, name } of imports) {
-      map.set(local, { name, target: importedTarget(rel, from, modules, workspace) });
-    }
-    return map;
+  const cache = new Map();
+  function resolve(from) {
+    if (!cache.has(from)) cache.set(from, importedTarget(rel, from, modules, workspace));
+    return cache.get(from);
   }
-  const top = resolve(ast.imports);
   function usage(block) {
-    const local = resolve(block.bindings);
-    let hit = false, other = false, passed = false;
-    for (const call of [...block.calls, ...block.passed]) {
-      const [base, member] = call.split('.');
-      const binding = local.get(base) || top.get(base);
-      if (!binding?.target) continue;
-      const { name, target } = binding;
-      if (target.names && !target.names.has(name === '*' ? member || 'default' : name)) other = true;
-      else if (block.calls.has(call)) hit = true;
-      else passed = true;
+    let hit = false, other = false, passed = false, wrapper = false;
+    for (const use of block.uses) {
+      const target = resolve(use.from);
+      if (!target) continue;
+      const name = use.name === '*' ? use.member || 'default' : use.name;
+      if (target.wrappers.has(name) && !use.passed) wrapper = true;
+      else if (target.names && !target.names.has(name)) other = true;
+      else if (use.passed) passed = true;
+      else hit = true;
     }
-    return { hit, other, passed };
+    return { hit, other, passed, wrapper };
   }
-  const imported = new Set([...top.values()].map(b => b.target).filter(Boolean));
+  const imported = new Set(ast.imports.map(b => resolve(b.from)).filter(Boolean));
   const helperHits = new Map();
   const ranked = [];
   for (const c of ast.cases) {
     const helpers = [];
-    for (const call of new Set([...c.calls, ...c.passed])) {
+    for (const call of c.calls) {
       const helper = c.helpers.get(call);
       if (!helper) continue;
       if (!helperHits.has(helper)) helperHits.set(helper, usage(helper).hit);
       if (helperHits.get(helper)) helpers.push(helper);
     }
     if (helpers.some(h => !h.range) || helpers.length > 4) continue;
-    const { hit: direct, other, passed } = usage(c);
+    const { hit: direct, other, passed, wrapper } = usage(c);
+    const short = helpers.filter(h => h.range[1] - h.range[0] < 40);
+    if (short.length !== helpers.length && !direct) continue;
     const named = hint && c.title.toLowerCase().includes(hint);
     // Allow wrapper tests with distinctive assertion literals even for an internal slice.
     // Count two different status codes as stronger evidence than ordinary shared words.
@@ -867,17 +869,19 @@ function rankTestCases(ast, rel, modules, workspace, hint) {
     for (const target of imported) {
       let hits = 0, codes = 0;
       for (const word of c.evidence) {
-        if (!target.words.has(word) || /^(?:const|export|function|return|import|async|await|throw|false|undefined|string)$/.test(word)) continue;
+        if (!target.words.has(word) || /^(?:const|export|function|return|import|async|await|throw|false|undefined|string|error|value|length|message|object|result)$/i.test(word)) continue;
         hits++;
         if (/^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(word)) codes++;
       }
       overlap = Math.max(overlap, hits + Number(codes >= 2));
     }
-    const indirect = imported.size && c.assertions && (overlap >= 3 || (named && !other));
+    const indirect = c.assertions && (wrapper || (imported.size && !other && (overlap >= 3 || named)));
     if (!direct && !helpers.length && !passed && !indirect) continue;
     const score = (named ? 200 : 0) + (direct ? 36 : helpers.length ? 32 : passed ? 16 : 0) +
       6 * Math.min(overlap, 5) + 2 * Math.min(c.assertions, 10) + (c.mocks ? 28 : 0);
-    ranked.push({ score, line: c.range[0], ranges: [c.range, ...helpers.map(h => h.range)] });
+    // Even omitted long helpers must pass the same redaction check.
+    ranked.push({ score, line: c.range[0], ranges: [c.range, ...short.map(h => h.range)],
+      required: [c.range, ...helpers.map(h => h.range)] });
   }
   return ranked;
 }
@@ -890,7 +894,7 @@ async function collectTestContracts(root, paths, modules, workspace, hint, ig, m
   const dirs = new Set(keys.map(name => path.posix.dirname(name)));
   const words = new Set([...stems].flatMap(s => s.split(/[._-]/).filter(w => w.length >= 3)));
   const affinity = rel => {
-    const stem = pathKey(rel.replace(JS_EXT, '').replace(/\.(test|spec)$/i, ''));
+    const stem = pathKey(rel.replace(JS_EXT, '').replace(/\.(test|spec)(?:\.[^/]*)?$/i, ''));
     const base = path.posix.basename(stem);
     const similar = stems.has(base) ? 4 : base.split(/[._-]/).some(s => words.has(s)) ? 2 : 0;
     return similar + Number(dirs.has(path.posix.dirname(stem)));
@@ -903,7 +907,7 @@ async function collectTestContracts(root, paths, modules, workspace, hint, ig, m
       const ast = await extractTestContracts(source.lines.join('\n'), rel, [...source.redacted]);
       if (!ast) continue;
       for (const candidate of rankTestCases(ast, rel, modules, workspace, hint)) {
-        if (touchesRedaction(source, candidate.ranges)) {
+        if (touchesRedaction(source, candidate.required)) {
           stats.skipped_redacted++;
           continue;
         }

@@ -592,6 +592,140 @@ test('source contracts: exact incremental budgets after A1 and B1, no sacrifice 
   assert.equal(xml(tight).replace(tight.bundle_id, base.bundle_id), xml(base));
 });
 
+test('B1.1: dotted test names stay out of ordinary dependencies and the map', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  const files = ['main.test.unit.ts', 'main.spec.browser.mjs'];
+  for (const file of files) writeRel(root, file, [
+    "import {beta, other} from './main.js';",
+    "test('selected', () => beta());",
+    "test('notSelected', () => other());",
+  ].join('\n'));
+  writeRel(root, 'not.test.tools/normal.js', "import './unused';\nimport '../main.js';\n");
+  const opts = { auto_deps: true, skip_repo_map: false, include_test_contracts: true };
+  const p = await pack(opts);
+  assert.equal(p.test_contract_stats.scanned, 2);
+  assert.equal(p.test_contract_stats.cases, 2);
+  assert.ok(p.skeleton_files.includes('not.test.tools/normal.js'));
+  for (const file of files) {
+    const header = xml(p).split(`<file path="${file}"`)[1].split('>')[0];
+    assert.match(header, /tier="skeleton".*ranges="2-2"/);
+  }
+  assert.doesNotMatch(xml(p), /notSelected/);
+  assert.doesNotMatch(xml(p).split('</repo_map>')[0], /main\.(?:spec|test)\./);
+  const fail = await pack({ ...opts, targets: ['main.js', files[0] + ':missing'] });
+  assert.doesNotMatch(xml(fail), /main\.test\.unit\.ts/);
+  const explicit = await pack({ ...opts, targets: [files[0]] });
+  assert.equal(explicit.coverage.indexed_seeds, 1);
+  assert.ok(explicit.skeleton_files.includes('main.js'));
+  assert.doesNotMatch(xml(explicit), /main\.spec\.browser/);
+});
+
+test('B1.1: a private slice needs a real one-hop wrapper and an assertion', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root,'main.js',[
+    "function check(n) { if (n < 0) throw new Error('negative'); return n; }",
+    'export function query(n) { return check(n); }',
+    'const run = n => check(n);',
+    'export {run as lookup};',
+    'export function fake(check) { return check(-1); }',
+    'export function other() { return 9; }',
+  ].join('\n'));
+  writeRel(root,'main.test.js',[
+    "import {query as read, lookup, fake, other} from './main.js';",
+    "test('needle', () => assert.throws(() => read(-1), /negative/));",
+    "test('alias', () => assert.throws(() => lookup(-1), /negative/));",
+    "test('wrong', () => assert.throws(() => other(), /negative/));",
+    "test('shadow', () => assert.throws(() => fake(), /negative/));",
+    "test('bare', () => read(-1));",
+  ].join('\n'));
+  for (const test_hint of [undefined, 'needle', 'wrong', 'shadow']) {
+    const p = await pack({ targets:['main.js'], slices:{'main.js':[[1,1]]}, include_test_contracts:true, test_hint });
+    assert.equal(p.test_contract_stats.cases,2);
+    assert.match(xml(p),/ranges="2-3"/);
+    assert.doesNotMatch(xml(p),/wrong|shadow|bare/);
+  }
+  writeRel(root,'main.test.js', "import run from './main';\ntest('default', () => assert.equal(run(3), 3));");
+  for (const exp of ['export default query;', 'module.exports = query;']) {
+    writeRel(root,'main.js', `function detail(x) { return x; }\nconst query = x => detail(x);\n${exp}\n`);
+    const p = await pack({ targets:['main.js'], slices:{'main.js':[[1,1]]}, include_test_contracts:true });
+    assert.equal(p.test_contract_stats.cases,1);
+  }
+});
+
+test('B1.1: destructuring, namespace aliases and shadowing resolve per use', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  writeRel(root, 'main.test.cjs', [
+    "const {beta: run = null} = require('./main');",
+    "const mod = require('./main');",
+    "const {beta = null} = mod;",
+    "test('direct', () => run());",
+    "test('two step', () => { const {beta: go} = mod; go(); });",
+    "test('outer', () => { [1].map(() => { const beta = 1; return beta; }); beta(); });",
+    "test('inside', () => [1].map(beta => beta()));",
+    "test('local', () => { const beta = () => 1; beta(); });",
+    "test('other module', () => { const mod = {}; const {beta} = mod; beta(); });",
+  ].join('\n'));
+  const p = await pack({include_test_contracts:true});
+  assert.equal(p.test_contract_stats.cases,3);
+  assert.match(xml(p),/ranges="4-6"/);
+  assert.doesNotMatch(xml(p),/inside|local|other module/);
+});
+
+test('B1.1: generic words cannot override a different called export', async t => {
+  const {root, pack} = referenceFixture(t);
+  writeRel(root, 'main.js', "export function beta(value) { if (!value.length) throw new Error('error'); }\nexport function other() {}\n");
+  writeRel(root, 'main.test.js', [
+    "import {beta, other} from './main.js';",
+    "test('wrong', () => assert.match(other(), /error value length/));",
+    "test('noise', () => assert.match(unknown(), /error value length/));",
+  ].join('\n'));
+  assert.equal((await pack({include_test_contracts:true})).test_contract_stats.cases,0);
+});
+
+test('B1.1: recover isolated masked string rows but not adjacent real errors', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  const label = 'PRIVATE' + ' KEY';
+  for (const end of ["'\\n\\\n'", '``']) {
+    const rows = [
+      "import {beta} from './main.js';",
+      "test('before', () => beta());",
+      'const rows = [', `  '-----BEGIN ${label}-----',`, "  'fixture',",
+      `  ${end[0]}-----END ${label}-----${end.slice(1)}`, "].join('\\n');",
+      "test('after', () => beta());",
+    ];
+    writeRel(root,'main.test.js',rows.join('\r\n'));
+    const p = await pack({include_test_contracts:true});
+    assert.equal(p.test_contract_stats.cases,2);
+    assert.doesNotMatch(xml(p),/REDACTED|redacted_lines|fixture/);
+    rows[6] += ' const broken = ;';
+    writeRel(root,'main.test.js',rows.join('\n'));
+    assert.equal((await pack({include_test_contracts:true})).test_contract_stats.cases,0);
+  }
+  writeRel(root,'main.test.js', [
+    "import {beta} from './main.js';",
+    'const row = `-----BEGIN '+label+'-----','data','-----END '+label+'-----`;',
+    'const broken = ;', "test('clean', () => beta());",
+  ].join('\n'));
+  assert.equal((await pack({include_test_contracts:true})).test_contract_stats.cases,0);
+});
+
+test('B1.1: omit a long helper only for independent direct evidence, never if masked', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  const rows = ["import {beta} from './main.js';", 'function prep() {', ...Array(38).fill('  // padding'),
+    '  return beta(0);', '}', "test('direct', () => { prep(); assert.equal(beta(1),1); });",
+    "test('indirect', () => assert.ok(prep()));"];
+  writeRel(root,'main.test.js',rows.join('\n'));
+  const p = await pack({include_test_contracts:true});
+  assert.equal(p.test_contract_stats.cases,1);
+  assert.match(xml(p), /test\('direct'/);
+  assert.doesNotMatch(xml(p), /padding|indirect|function prep/);
+  rows[2]='  // AKIA'+'2'.repeat(16);
+  writeRel(root,'main.test.js',rows.join('\n'));
+  const q = await pack({include_test_contracts:true});
+  assert.equal(q.test_contract_stats.cases,0);
+  assert.ok(q.test_contract_stats.skipped_redacted > 0);
+});
+
 test('automatic contracts: focused aliases, nested cases and one helper, no evaluation or sibling capture', async t => {
   const { root, pack, xml } = referenceFixture(t);
   const rel = 'specs/nested.spec.ts';
