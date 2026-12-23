@@ -15,13 +15,22 @@ const SAFE_REF_CODES = new Set([
 ]);
 
 export async function bind(workspace,privateParent,...targets) {
-  let tokenBudget;
+  let tokenBudget, testHint, withTests;
   const refs=Object.create(null);
   let refCount=0;
-  while (targets[0]==='--token-budget' || targets[0]==='--ref') {
+  while (['--token-budget','--ref','--with-tests','--test-hint'].includes(targets[0])) {
     const flag=targets.shift();
+    if (flag==='--with-tests') {
+      check(!withTests);
+      withTests=true;
+      continue;
+    }
     const value=targets.shift();
-    if (flag==='--ref') {
+    if (flag==='--test-hint') {
+      check(testHint===undefined && typeof value==='string' && !value.startsWith('--') &&
+        value.length<=160 && value.trim() && value.isWellFormed() && !/[\p{Cc}\u2028\u2029]/u.test(value));
+      testHint=value;
+    } else if (flag==='--ref') {
       const match=typeof value==='string' && /^([^:]{1,512}):([1-9]\d*)-([1-9]\d*)$/.exec(value);
       if (!match || refCount>=128) throw new Error('INVALID_REF');
       const [,file,start,end]=match;
@@ -32,6 +41,7 @@ export async function bind(workspace,privateParent,...targets) {
       tokenBudget=Number(value);
     }
   }
+  check(testHint===undefined || withTests);
   check(path.isAbsolute(workspace) && path.isAbsolute(privateParent) && targets.length && targets.length<=128);
   workspace = fs.realpathSync(workspace);
   privateParent = fs.realpathSync(privateParent);
@@ -40,7 +50,7 @@ export async function bind(workspace,privateParent,...targets) {
   check(privatePath(privateParent) && !privateParent.includes('${PLUGIN_DATA}'));
   const requested = new Map();
   for (const spec of targets) {
-    check(typeof spec==='string' && !/^--(?:ref|token-budget)(?:=|$)/.test(spec));
+    check(typeof spec==='string' && !/^--(?:ref|token-budget|with-tests|test-hint)(?:=|$)/.test(spec));
     const [file,symbol,...rest] = spec.split(':');
     check(!rest.length && !/[\\\p{Cc}]/u.test(file) && file.split('/').every(p=>p && !p.startsWith('.')));
     check(symbol === undefined || /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(symbol));
@@ -51,6 +61,7 @@ export async function bind(workspace,privateParent,...targets) {
   try {
     const p = await packContext({mode:'pack',workspace_root:workspace,plugin_data_dir:data,
       reference_slices:refCount ? refs : undefined,
+      include_test_contracts:withTests,test_hint:testHint,
       token_budget:tokenBudget,soft_warn_tokens:tokenBudget,max_file_bytes:RAW_MAX_FILE_BYTES,
       targets,format:'selective_hashline',auto_deps:false,skip_repo_map:true});
     if (p.warnings.some(w=>w.startsWith('Skipped oversized file ('))) throw new Error(OVERSIZED);
@@ -62,6 +73,7 @@ export async function bind(workspace,privateParent,...targets) {
     const plan = path.join(data,'plan.json');
     atomicWriteBuffer(plan,Buffer.from(JSON.stringify({source})+'\n'),{mode:0o600,exclusive:true});
     return {plan,bundle:p.bundle_path,bundle_id:source.id,estimated_tokens:p.token_count,
+      ...(withTests && {test_contract_stats:p.test_contract_stats}),
       ...(refCount && {reference_stats:p.reference_stats})};
   } catch (err) {
     fs.rmSync(data,{recursive:true,force:true});
@@ -75,7 +87,7 @@ if (isMainModule(import.meta.url)) {
     const reason = err.message==='PACK_WARNINGS' || err.message===OVERSIZED ? err.message :
       err.message==='INVALID_REF' ? 'INVALID_REF' : SAFE_REF_CODES.has(err.code) ? err.code :
       err.message?.startsWith('Bundle exceeds hard token cap') ? 'HARD_CAP' : 'INVALID_BINDING';
-    console.error(`${reason}. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT [--token-budget N] [--ref path:start-end]... path[:symbol] ...`);
+    console.error(`${reason}. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT [--token-budget N] [--ref path:start-end]... [--with-tests [--test-hint TEXT]] path[:symbol] ...`);
     process.exitCode = 1;
   }
 }
