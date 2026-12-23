@@ -3,7 +3,7 @@ import path from 'node:path';
 import childProcess, { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { readFile } from './bound-file.mjs';
-import { DEFAULT_EXCLUDE_DIRS, isBinaryPath, isLikelyBinaryBuffer, loadWorkspaceIgnore } from './paths.mjs';
+import { DEFAULT_EXCLUDE_DIRS, assertNotSymlinkTarget, isBinaryPath, isLikelyBinaryBuffer, loadWorkspaceIgnore } from './paths.mjs';
 import { isBlockedSecretFile } from './secrets.mjs';
 
 const require = createRequire(import.meta.url);
@@ -224,6 +224,92 @@ export function searchWorkspaceNode(workspaceRoot, trimmedQuery,
 
 export function escapeRegexLiteral(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Recognize common expression-start positions, not arbitrary division.
+const REGEX_LITERAL = String.raw`(?:[=(:,;!?]|=>|\breturn)[ \t]*/(?:[^*/\\\r\n]|\\.)(?:[^/\\\r\n]|\\.)*/`;
+const HASH_COMMENTS = /\.(?:pyi?|rb|sh|bash|zsh|ya?ml|toml|pl|r)$/i;
+// The rg prefix is deliberately permissive about # lines across languages;
+// verify using the actual file's comment syntax before scoring.
+const RG_CODE_PREFIX = String.raw`(?m)\A(?:${REGEX_LITERAL}|#[^\n]*\n|[^/"'\x60]|/[^/*]|//[^\n]*\n|` +
+  String.raw`/\*(?:[^*]|\*+[^*/])*\*+/|"(?:[^"\\\n]|\\.)*["\n]|'(?:[^'\\\n]|\\.)*['\n]|` +
+  String.raw`\x60(?:[^\x60\\]|\\.)*\x60)*`;
+
+// Used for both the Node prefilter and the final, redacted declaration field.
+export function* declarationMatches(text, regex, rel) {
+  const starts = HASH_COMMENTS.test(rel) ? /#|["'`]/g :
+    new RegExp(`${REGEX_LITERAL}|/[*/]|["'\x60]`, 'g');
+  let token = starts.exec(text), end = 0;
+  let unpaired = false;
+  for (const match of text.matchAll(regex)) {
+    while (token && token.index < match.index) {
+      const mark = token[0];
+      end = starts.lastIndex;
+      if (mark === '#' || mark === '//' || mark === '/*') {
+        const close = mark === '/*' ? '*/' : '\n';
+        const at = text.indexOf(close, end);
+        end = at < 0 ? text.length : at + close.length;
+      } else if (mark.length === 1 && !(mark === '`' && unpaired)) {
+        let closed = false;
+        while (end < text.length) {
+          const ch = text[end++];
+          if (ch === mark) { closed = true; break; }
+          if (ch === '\n' && mark !== '`') break;
+          if (ch === '\\') end++;
+        }
+        if (!closed && mark === '`') {
+          // Resume after the stray tick, but never rescan the tail for a mate.
+          unpaired = true;
+          end = starts.lastIndex;
+        }
+      }
+      starts.lastIndex = end;
+      token = starts.exec(text);
+    }
+    if (match.index >= end) yield match;
+  }
+}
+
+// Return names only, never lines or match data. A failed batch invalidates
+// every lane; even older rg builds must not retry without the size limit.
+export async function discoverPools(root, listed, batches, { include, exclude }, maxBytes) {
+  if (!batches.length || !listed.files.length) return { pools: [], engine: listed.engine };
+  const rg = listed.engine === 'ripgrep' && resolveRipgrepBinary();
+  if (rg) {
+    try {
+      const key = p => process.platform === 'win32' ? p.toLowerCase() : p;
+      const allowed = new Map(listed.files.map(p => [key(p), p]));
+      const filter = { ignores: p => !allowed.has(key(p)) };
+      const flags = ['--files-with-matches', ...fileFlags, '--no-messages', '--ignore-case',
+        `--max-filesize=${maxBytes}`, ...buildGlobArgs(include, exclude)];
+      const pools = [];
+      for (const {pattern, declarations} of batches) {
+        const args = [...flags];
+        if (declarations) args.push('--multiline');
+        args.push(`--regexp=${declarations ? RG_CODE_PREFIX : ''}${pattern}`, '--', '.');
+        const hits = await rgPaths(rg, args, root, filter, GRAPH_PATH_LIMIT, false);
+        pools.push(hits.files.map(p => allowed.get(key(p))));
+      }
+      return { pools, engine: 'ripgrep' };
+    } catch { /* Discard every channel, not just the failed one. */ }
+  }
+
+  const matchers = batches.map(({pattern, declarations}) => {
+    const rx = new RegExp(pattern, declarations ? 'gimu' : 'imu');
+    return declarations ? (text, rel) => !declarationMatches(text, rx, rel).next().done : text => rx.test(text);
+  });
+  const pools = batches.map(() => []);
+  for (const rel of listed.files) {
+    try {
+      const abs = path.join(root, rel);
+      assertNotSymlinkTarget(root, abs);
+      const bytes = readFile(abs, maxBytes);
+      if (isLikelyBinaryBuffer(bytes) || bytes.includes(0)) continue;
+      const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
+      matchers.forEach((hit, i) => { if (hit(text, rel)) pools[i].push(rel); });
+    } catch { /* Unavailable source. */ }
+  }
+  return { pools, engine: 'node-fallback' };
 }
 
 export async function searchFilesMatchingAny(

@@ -25,7 +25,10 @@ import {
 } from './paths.mjs';
 import { makeBundleLockKey, withLocks } from './locks.mjs';
 import { isBlockedSecretFile, redactSecrets } from './secrets.mjs';
-import { GRAPH_PATH_LIMIT, listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches } from './ripgrep.mjs';
+import {
+  GRAPH_PATH_LIMIT, declarationMatches, discoverPools, escapeRegexLiteral,
+  listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches,
+} from './ripgrep.mjs';
 import { encodeSelectiveHashline, encodeSelectiveHashlineLines } from './hashline.mjs';
 import {
   analyzeFileAst,
@@ -963,6 +966,436 @@ function graphWindow(root, include, exclude) {
 
 function graphCoverage(listed, graph) {
   return { listed: listed.files.length, list_truncated: listed.truncated, ...graph.coverage };
+}
+
+const SEARCH_DEPTH = 256;
+const QUERY_LIMIT = 4096;
+const FRAGMENT_WEIGHT = 0.45;
+const SEARCH_STOP = new Set(`a an and are as at be before by can do does for from how if in into is it its
+  of on or our out the this that to under up using was when where which with without your
+  add build check fix get make read set show find help please improve better more overall whole
+  code issue thing process problem project something everything experience feel feels performance heavy load
+  here there really any should only wrong work working just some way change use used need want reduce
+  feeling elegant delightful friction everywhere smooth smoother intuitive faster cleaner prettier nice
+  easy snappier simple easier much looks look great bug optimize quality design
+  src lib error typeerror exception stack trace failed failure line node module async function const let var
+  js mjs cjs ts tsx jsx py kt java go rs cpp`.split(/\s+/));
+const WEAK_WORDS = new Set(['user','users','file','files','fs','system','app','ui','interface','software','application']);
+const ABSTRACT_CJK = /\u4f53\u9a8c|\u4e1d\u6ed1|\u8212\u670d|\u597d\u770b|\u6d41\u7545|\u4f18\u96c5|\u6574\u4f53|\u611f\u89c9|\u4f18\u5316|\u95ee\u9898|\u65b9\u6848|\u8d28\u91cf/g;
+const GENERIC_CJK = /\u5e2e\u6211|\u4e00\u4e0b|\u8fd9\u4e2a|\u7528\u6237|\u6587\u4ef6|\u7cfb\u7edf|\u68c0\u67e5|\u9879\u76ee|\u770b\u8d77\u6765|\u6709\u6ca1\u6709|\u63d0\u9ad8|[\u8ba9\u66f4\u628a\u8bf7\u7684]/g;
+const SEARCH_ALIASES = [
+  [/\u6587\u4ef6/, 'file fs'], [/\u76ee\u5f55|\u6587\u4ef6\u5939/, 'directory dir folder'], [/\u5199\u5165|\u5199\u9501|\u843d\u76d8|\u5199\u6587\u4ef6/, 'write writer atomic'],
+  [/\u9501/, 'lock mutex acquire'], [/\u8fc7\u671f|\u6b8b\u7559|\u5931\u6548|\u5e9f\u5f03/, 'stale expired orphan orphaned invalidate'],
+  [/\u6e05\u7406|\u5220\u9664|\u79fb\u9664|\u6e05\u9664/, 'cleanup remove delete unlink clean clear'], [/\u7a7a\u9501|\u7a7a\u6587\u4ef6/, 'empty zero'],
+  [/\u8d85\u65f6/, 'timeout deadline timedout etimedout'], [/\u7f51\u7edc|\u8bf7\u6c42/, 'network fetch request http'],
+  [/\u8fde\u63a5/, 'connect connection socket'], [/\u91cd\u8bd5|\u91cd\u8fde/, 'retry retries'], [/\u8fdb\u7a0b|\u5b50\u8fdb\u7a0b/, 'process pid'],
+  [/\u6743\u9650|\u62d2\u7edd\u8bbf\u95ee/, 'permission denied access eacces eperm'], [/\u4e0d\u5b58\u5728|\u627e\u4e0d\u5230/, 'missing enoent'],
+  [/\u7a7a\u95f4\u4e0d\u8db3|\u78c1\u76d8\u6ee1/, 'enospc disk space'], [/\u5df2\u5b58\u5728/, 'eexist exists'],
+  [/\u786c\u94fe/, 'link hardlink'], [/\u8f6f\u94fe|\u7b26\u53f7\u94fe\u63a5/, 'symlink symbolic'], [/\u8def\u5f84/, 'path'],
+  [/\u7f13\u5b58|\u5feb\u53d6/, 'cache cached'], [/\u4f9d\u8d56/, 'dependency dependencies import graph'],
+  [/\u89e3\u6790|\u5256\u6790/, 'parse parser resolve'], [/\u6d4b\u8bd5|\u7528\u4f8b/, 'test tests spec'], [/\u5951\u7ea6/, 'contract contracts'],
+  [/\u8131\u654f|\u63a9\u7801|\u6253\u7801|\u654f\u611f\u4fe1\u606f/, 'redact redaction mask scrub sanitize sensitive'], [/\u5bc6\u94a5|\u79d8\u5bc6|\u5bc6\u7801/, 'secret key password token'],
+  [/\u65e5\u5fd7/, 'log output logs'], [/\u8bed\u6cd5/, 'syntax'], [/\u6821\u9a8c|\u9a8c\u8bc1|\u68c0\u67e5/, 'validate verify check'],
+  [/\u56de\u6eda|\u64a4\u9500/, 'rollback revert'], [/\u8865\u4e01/, 'patch edit'], [/\u5feb\u7167/, 'snapshot'],
+  [/\u641c\u7d22|\u68c0\u7d22/, 'search query match'], [/\u7b26\u53f7/, 'symbol'], [/\u5207\u7247/, 'slice ranges'],
+  [/\u5bfc\u5165|\u5f15\u5165/, 'import imports'], [/\u5bfc\u51fa/, 'export exports'], [/\u54c8\u5e0c|\u6563\u5217/, 'hash digest'],
+  [/\u914d\u7f6e/, 'config configuration'], [/\u7d22\u5f15/, 'index'], [/\u5e8f\u5217\u5316/, 'serialize json'],
+  [/\u538b\u7f29|\u7cbe\u7b80/, 'compress compact'], [/\u6062\u590d/, 'resume restore recovery'], [/\u7ed1\u5b9a/, 'bind binding'],
+  [/\u91cd\u547d\u540d/, 'rename'], [/\u66ff\u6362/, 'replace replacement'], [/\u6362\u884c/, 'newline eol crlf'],
+  [/\u7f29\u8fdb/, 'indent indentation reindent'], [/\u7f16\u7801|\u5b57\u7b26\u96c6/, 'encode encoding'], [/\u8bf7\u6c42\u5934/, 'header headers'],
+  [/\u7f16\u8f91/, 'edit editable editor'], [/\u6743\u9650|\u6388\u6743/, 'grant grants authorize'],
+  [/\u9690\u85cf/, 'hidden hide'], [/\u53ef\u89c1/, 'visible visibility'], [/\u53ea\u8bfb/, 'readonly'],
+  [/\u9aa8\u67b6/, 'skeleton'], [/\u8fb9\u754c/, 'boundary bounds'], [/\u63d2\u5165/, 'insert insertion'],
+  [/\u5408\u5e76/, 'merge join'], [/\u4fee\u8865|\u4fee\u590d\u7a0b\u5e8f/, 'repair fix'], [/\u6267\u884c|\u8fd0\u884c/, 'run execute exec runner'],
+  [/\u547d\u4ee4/, 'command shell'], [/\u7ec8\u7aef|\u989c\u8272/, 'terminal ansi color console'], [/\u8f6c\u4e49/, 'escape'],
+  [/\u901a\u914d\u7b26/, 'glob wildcard'], [/\u6b63\u5219/, 'regex regexp'], [/\u6a21\u7cca/, 'fuzzy approximate'],
+  [/\u5339\u914d/, 'match matching'], [/\u5b57\u7b26\u4e32/, 'string text'], [/\u8ddd\u79bb/, 'distance'],
+  [/\u4e0a\u4e0b\u6587/, 'context'], [/\u6307\u7eb9/, 'fingerprint'], [/\u9650\u5236|\u4e0a\u9650/, 'limit cap max budget'],
+  [/\u4ee4\u724c/, 'token tokens'], [/\u524d\u7f00/, 'prefix prefixes'], [/\u951a\u70b9/, 'anchor anchors'],
+  [/\u8bed\u8a00/, 'language lang'], [/\u5934\u6587\u4ef6/, 'header'], [/\u51fd\u6570/, 'function method'],
+  [/\u4ee3\u7406/, 'proxy agent'], [/\u5e76\u53d1/, 'concurrent parallel'], [/\u961f\u5217/, 'queue'],
+  [/\u63d0\u4ea4/, 'commit'], [/\u4ed3\u5e93/, 'repo repository'], [/\u5206\u652f/, 'branch'],
+  [/\u811a\u672c/, 'script'], [/\u534f\u8bae/, 'protocol'], [/\u526f\u672c/, 'replica copy'], [/\u53c2\u6570/, 'param args'],
+  [/\u91ca\u653e|\u89e3\u9501/, 'release unlock'], [/\u6dd8\u6c70|\u9a71\u9010/, 'evict prune invalidate'], [/\u6e05\u7a7a|\u5237\u65b0/, 'flush clear'],
+  [/\u5907\u4efd/, 'backup'], [/\u51ed\u636e|\u51ed\u8bc1/, 'credential credentials'], [/\u8bbf\u95ee/, 'access'], [/\u62d2\u7edd/, 'denied deny'],
+  [/\u89e3\u7801/, 'decode'], [/\u6e05\u5355/, 'manifest'], [/\u8d85\u9650|\u9884\u7b97/, 'budget limit'], [/\u539f\u5b50/, 'atomic'],
+  [/\u8c03\u5ea6/, 'schedule scheduling'], [/\u540e\u53f0/, 'background'], [/\u4efb\u52a1/, 'task tasks job'], [/\u6307\u6807/, 'metrics metric'],
+  [/\u5f85\u5904\u7406|\u5f85\u63d0\u4ea4/, 'pending'], [/\u5165\u53e3/, 'entry main'], [/\u8c03\u7528\u65b9/, 'caller callers'], [/\u6e90\u4ee3\u7801|\u6e90\u7801/, 'source'],
+  [/\u884c\u53f7|\u884c\u5c3e/, 'line number ending'], [/\u8bca\u65ad/, 'diagnostic diagnostics'], [/\u7247\u6bb5/, 'fragment fragments'],
+  [/\u4e8b\u52a1/, 'transaction transactions'], [/\u4e2d\u65ad/, 'interrupt interrupted'], [/\u8865\u507f/, 'compensate compensation'],
+  [/\u8bfb\u5199|\u8bfb\u53d6/, 'read reader'], [/\u8fc7\u6ee4/, 'filter'], [/\u622a\u65ad/, 'truncate truncated trim'], [/\u6392\u540d|\u6392\u5e8f/, 'rank sort'],
+  [/\u6b67\u4e49/, 'ambiguous ambiguity'], [/\u522b\u540d/, 'alias aliases'], [/\u7c7b\u578b/, 'type'], [/\u8303\u56f4|\u533a\u95f4/, 'range ranges'],
+  [/\u539f\u59cb/, 'raw original'], [/\u4e25\u683c/, 'strict'], [/\u56de\u590d/, 'reply response'], [/\u670d\u52a1\u7aef|\u670d\u52a1\u5668/, 'server'],
+  [/\u69fd\u4f4d/, 'slot slots'], [/\u589e\u91cf/, 'delta deltas'], [/\u6784\u5efa/, 'build'], [/\u8fdb\u5ea6/, 'progress'], [/\u904d\u5386/, 'walk traverse'],
+  [/\u5927\u7eb2/, 'outline'], [/\u53c2\u8003/, 'reference'], [/\u53ef\u7f16\u8f91/, 'editable'], [/\u5757/, 'block blocks'], [/\u5f15\u64ce/, 'engine'],
+  [/\beacces\b|\beperm\b/i, 'permission denied access'], [/\benoent\b/i, 'missing file'],
+  [/\benospc\b/i, 'disk space'], [/\betimedout\b/i, 'timeout deadline'],
+  [/\bpermission denied\b/i, 'eacces eperm'], [/\bno such file\b/i, 'enoent missing'],
+  [/\bno space left\b/i, 'enospc'], [/\btimed out\b/i, 'timeout etimedout'],
+  [/\bdependencies\b/i, 'dependency'], [/\babandoned\b/i, 'stale orphan'], [/\bcleanup\b/i, 'clean unlink'],
+  [/\bcredentials?\b/i, 'secret password'], [/\bmask\b/i, 'redact'], [/\bexpired?\b/i, 'stale ttl'],
+  [/\blisting\b/i, 'list enumerate walk'], [/\brecursive\b/i, 'walk traverse'], [/\binsertion\b/i, 'insert'],
+  [/\bapproved\b/i, 'reviewed approval'], [/\boverwrite\b/i, 'replace'], [/\bpublish\b/i, 'write'],
+  [/\beexist\b/i, 'exists'], [/\beconnrefused\b/i, 'connection refused'],
+];
+// Keep candidate and scoring expressions in sync. A bare call needs a body
+// opener to qualify; a CommonJS property needs assignment, not comparison.
+const CONTROL_HEAD = /^(?:if|for|while|switch|catch|with|function|await)$/i;
+function declarationPattern(names) {
+  const alternatives = ids => ids.map(escapeRegexLiteral).join('|');
+  const name = names ? alternatives(names) : '[\\w$]+';
+  const boundary = names ? '(?:[^a-zA-Z0-9_$]|$)' : '';
+  const start = String.raw`(?:^|[;{}])[ \t]*` +
+    String.raw`(?:(?:export|default|async|declare|public|private|protected|static|pub|suspend|inline|internal|override|final|virtual)[ \t]+)*`;
+  const keyword = String.raw`(?:function|class|interface|const|let|var|type|enum|def|fn|func|fun|val|struct|trait|object|namespace|#define)[* \t]+` +
+    String.raw`(?:\([^\n)]{1,80}\)[ \t]+)?(${name})${boundary}`;
+  const commonJs = String.raw`(?:module\.)?exports\.(${name})[ \t]*=(?:[^=>]|$)`;
+  const type = String.raw`[A-Za-z_$][A-Za-z0-9_$.:<>,\[\]*&?]*`;
+  const heads = names ? alternatives(names.filter(s => !CONTROL_HEAD.test(s))) : name;
+  const method = heads && String.raw`(?:${type}[ \t]+)?(?:[A-Za-z0-9_$]+::)*(${heads})[ \t]*\([^();{}\r\n]*\)` +
+    String.raw`[ \t]*(?:(?:const|override|noexcept|final|:[ \t]*${type})[ \t]*)?(?:\r?\n[ \t]*)?\{`;
+  return `${start}(?:${[keyword,commonJs,method].filter(Boolean).join('|')})`;
+}
+const SEARCH_WORD = /[a-zA-Z0-9_$]+|\p{Script=Han}+/gu;
+const SEARCH_DECL = new RegExp(declarationPattern(), 'gm');
+
+function searchText(text) {
+  return redactSecrets(text).text.replace(/\[REDACTED(?:_\w+)?\]/gi, ' ');
+}
+
+function searchParts(word) {
+  return word.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[ _$-]+/);
+}
+
+function searchStem(word) {
+  if (word.length < 5 || !/^[a-z]+$/.test(word)) return word;
+  if (/i(?:es|ed)$/.test(word)) return word.slice(0, -3) + 'y';
+  if (/(?:ss|sh|ch|[xz])es$/.test(word)) return word.slice(0, -2);
+  if (word.endsWith('s') && !word.endsWith('ss')) return word.slice(0, -1);
+  if (/ing$|ed$/.test(word)) return word.replace(/(?:ing|ed)$/, '').replace(/([bdgmnprt])\1$/, '$1');
+  return word.replace(/(?:ally|ly)$/, '');
+}
+
+function pathAnchor(key, hint, absolute) {
+  if (hint === key) return 10;
+  if (absolute && hint.endsWith('/'+key)) return 8 + key.length / (key.length + 1);
+  if (!absolute && key.endsWith('/'+hint)) return hint.includes('/') ? 7 : 6;
+  return 0;
+}
+
+// Hints are compared only with enumerated names. Never resolve a query against the filesystem.
+function searchHints(query, files) {
+  const paths = new Map(), frames = new Set();
+  let truncated = false;
+  function frame(name) {
+    if (!name || /^(?:anonymous|Object|main|openSync|readFileSync|processTicksAndRejections)$/.test(name)) return;
+    if (frames.size >= 12 && !frames.has(name)) truncated = true;
+    else frames.add(name);
+  }
+  function hint(raw) {
+    let file = raw.trim().replace(/[,;]$/, '').replace(/^["'`]|["'`]$/g, '').replaceAll('\\', '/');
+    if (/^(?:node|https?|data|ftp):/i.test(file) || /(?:^|\/)node_modules\//.test(file)) return;
+    const directory = file.includes('/');
+    file = file.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^(?:\.\/)+/, '')
+      .replace(/(?:#L\d+|:\d+(?::\d+)?)$/, '');
+    const suffix = /^(.+\.[\w-]+):([\w$]+)$/.exec(file);
+    if (suffix) { file = suffix[1]; frame(suffix[2]); }
+    file = file.replace(/["'`]$/, '');
+    const absolute = /^(?:[A-Za-z]:)?\//.test(file);
+    file = file.replace(/^\/?(?:[A-Za-z]:)?\/+/, '');
+    if (!file || file.split('/').some(s => !s || s === '.' || s === '..')) return;
+    if (!directory && !/\.[a-z0-9]{1,12}$/i.test(file)) return;
+    const key = pathKey(file);
+    if (paths.size >= 16 && !paths.has(key)) truncated = true;
+    else paths.set(key, absolute);
+    return key;
+  }
+  const multi = query.includes('\n');
+  const whole = !multi && hint(query);
+  // A sentence ending in a filename is not itself a path. Conversely, don't
+  // turn the tail of a real spaced path into a competing basename.
+  if (whole && (!/\s/.test(query) || /^(["'`])[^"'`]+\1$/.test(query) ||
+      files.some(rel => pathAnchor(pathKey(rel), whole, paths.get(whole))))) {
+    return { paths, frames, truncated, wholePath:true };
+  }
+  paths.clear();
+  for (const line of query.split('\n')) {
+    const js = /^\s*at (?:async )?(?:[\w$]+\.)*([\w$]+)\s*\(([^)]+)\)/.exec(line);
+    const py = /^\s*File "([^"]+)", line \d+(?:, in ([\w$]+))?/.exec(line);
+    if (js || py) {
+      const filename = js ? js[2] : py[1];
+      if (!/^(?:node:|internal\/)|\bnode_modules[/\\]/.test(filename)) {
+        hint(filename);
+        frame(js ? js[1] : py[2]);
+      }
+    } else if (/^\s*at [^\n]+:\d+(?::\d+)?$/.test(line)) {
+      hint(line.replace(/^\s*at /,''));
+    } else if (multi || /\s/.test(line)) {
+      for (const part of line.split(/[\s()"'`]+/)) if (/[/\\]|\.[a-z0-9]{1,12}(?::|[,;]?$)/i.test(part)) hint(part);
+    }
+  }
+  return { paths, frames, truncated, wholePath:false };
+}
+
+function searchPlan(raw, files) {
+  const query = searchText(raw.slice(0, QUERY_LIMIT).toWellFormed()).replace(/\r\n?|\0/g, '\n').trim();
+  const hints = searchHints(query, files);
+  const { paths, frames } = hints;
+  const multi = query.includes('\n');
+  const phrase = (multi ? query.split('\n',1)[0] : query).toLowerCase();
+  const identifier = !multi && /^[a-z_$][\w$]*$/i.test(query);
+  const codeLiteral = !multi && !/\s/.test(query) &&
+    (/[*+?^()[\]{}|./\\]/.test(query) || query.startsWith('--'));
+  const verbatim = codeLiteral || hints.wholePath;
+  const prose = verbatim ? '' : multi ? query.split('\n').filter(line =>
+    !/^\s*(?:at |File "|Traceback )/.test(line)).join(' ') : query;
+  // Keep technical subjects outside the dictionary, but don't expand a
+  // generic request to "check this file" into several unrelated concepts.
+  let words = prose.replace(ABSTRACT_CJK, ' ');
+  if (!/\p{Script=Han}/u.test(words.replace(GENERIC_CJK, ' '))) words = words.replace(/\p{Script=Han}+/gu,' ');
+  const ids = new Set(), terms = new Map();
+  let truncated = hints.truncated || raw.length > QUERY_LIMIT;
+  let expanded = 0;
+  function add(term, group = term, weight = 1) {
+    if (term.length < 2 || /^\d+$/.test(term) || (weight === 1 && SEARCH_STOP.has(term))) return;
+    const prev = terms.get(term);
+    if (prev && prev.weight >= weight) return;
+    if (term.length > 96 || (!prev && (terms.size >= 72 || (weight < 1 && expanded >= 48)))) {
+      truncated = true;
+      return;
+    }
+    if (weight < 1 && !prev) expanded++;
+    terms.set(term,{ term, group, weight });
+  }
+  function symbol(word) {
+    const key = word.toLowerCase();
+    add(key);
+    if (terms.has(key)) ids.add(key);
+  }
+  for (const name of frames) symbol(name);
+  for (const [word] of words.matchAll(SEARCH_WORD)) {
+    if (word.length > 96) { truncated = true; continue; }
+    if (identifier || /[a-z][A-Z]|^E[A-Z]{3,}$|[_$]/.test(word)) symbol(word);
+    for (const part of searchParts(word)) add(part);
+  }
+  for (const term of [...terms.keys()]) {
+    const stem = searchStem(term);
+    if (stem !== term) {
+      add(stem, term, 0.8);
+      if (/ing$|ed$/.test(term)) add(stem+'e', term, 0.65);
+    }
+  }
+  for (const [rx, aliases] of SEARCH_ALIASES) {
+    const hit = rx.exec(words);
+    if (!hit) continue;
+    const group = hit[0].toLowerCase();
+    if (/\p{Script=Han}/u.test(group)) add(group);
+    for (const term of aliases.split(' ')) add(term, group, 0.65);
+  }
+  // Retain native fragments for Chinese comments even outside the dictionary.
+  for (const [run] of words.matchAll(/\p{Script=Han}{3,}/gu)) {
+    for (let i=0; i<run.length-1; i++) add(run.slice(i,i+2), run, FRAGMENT_WEIGHT);
+  }
+  const weakProse = !verbatim && !ids.size && !paths.size &&
+    ![...terms.keys()].some(t => !WEAK_WORDS.has(t));
+  if (weakProse || /^\[?redacted(?:_\w+)?\]?$/i.test(query)) {
+    terms.clear();
+    ids.clear();
+  }
+  let literal = null;
+  const batches = [];
+  if (ids.size) batches.push({ declarations:true, pattern:declarationPattern([...ids]) });
+  if (phrase.length >= 2 && (terms.size || (verbatim && /[\p{L}\d]/u.test(phrase)))) {
+    let pattern = escapeRegexLiteral(phrase);
+    if (!verbatim && /\s/.test(phrase)) {
+      if (/^[a-z0-9]/.test(phrase)) pattern = '(?:^|[^a-z0-9])' + pattern;
+      if (/[a-z0-9]$/.test(phrase)) pattern += '(?:$|[^a-z0-9])';
+    }
+    batches.push({ pattern });
+    literal = new RegExp(pattern, 'imu');
+  }
+  // Share a third batch when declaration and literal searches need their own.
+  const original = [], aliases = [];
+  for (const [term, entry] of terms) (entry.weight === 1 ? original : aliases).push(term);
+  const lanes = batches.length === 2 ? [[...original,...aliases]] : [original, aliases];
+  for (const lane of lanes) {
+    const pattern = lane.map(escapeRegexLiteral).join('|');
+    if (pattern && !batches.some(b => b.pattern === pattern)) batches.push({ pattern });
+  }
+  const compound = !multi && !verbatim && /^[\w -]+$/.test(query) && /[ -]/.test(query)
+    ? phrase.replace(/[ _-]/g,'') : '';
+  return { phrase, terms, ids, paths, batches, truncated, literal, identifier, compound,
+    or: !multi && !verbatim && /\s/.test(query) && terms.size > 1,
+    cjk: [...terms.keys()].filter(t => /\p{Script=Han}/u.test(t)) };
+}
+
+// Count only query terms. No source text or unbounded per-document vocabulary
+// survives into ranking, even for a 2 MiB generated file.
+function searchField(text, plan, declarationFile = '') {
+  const tf = new Map();
+  let length = 0, exact = false, compound = false;
+  function count(key) {
+    // Keep keys from the query, not substrings backed by a large source buffer.
+    const entry = plan.terms.get(key);
+    if (entry) tf.set(entry.term, (tf.get(entry.term) || 0) + 1);
+  }
+  const matches = declarationFile ? declarationMatches(text,SEARCH_DECL,declarationFile) : text.matchAll(SEARCH_WORD);
+  for (const match of matches) {
+    if (match[3] && CONTROL_HEAD.test(match[3])) continue;
+    const word = declarationFile ? match[1] || match[2] || match[3] : match[0];
+    length++;
+    if (plan.cjk.length && word.charCodeAt(0) > 127) {
+      for (const t of plan.cjk) if (word.includes(t)) count(t);
+      continue;
+    }
+    if (word.length > 256) continue;
+    const whole = word.toLowerCase();
+    if (plan.ids.has(whole)) exact = true;
+    if (plan.compound && whole.replace(/_/g,'') === plan.compound) compound = true;
+    count(whole);
+    if (/[_$]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/.test(word)) {
+      for (const part of searchParts(word)) if (part !== whole) count(part);
+    }
+  }
+  return {tf, length, exact, compound};
+}
+
+function pathEvidence(rel, plan) {
+  const key = pathKey(rel);
+  const field = searchField(rel, plan);
+  let anchor = 0;
+  for (const [hint, absolute] of plan.paths) {
+    anchor = Math.max(anchor, pathAnchor(key, hint, absolute));
+  }
+  const score = anchor ? anchor*100 : field.exact ? 90 :
+    [...field.tf.keys()].reduce((s,t) => s + plan.terms.get(t).weight, 0);
+  return { rel, anchor, score, field };
+}
+
+function searchDocument(root, item, plan, maxBytes) {
+  const abs = resolveInsideWorkspace(root, item.rel);
+  assertNotSymlinkTarget(root, abs);
+  const bytes = readBoundFile(abs, maxBytes);
+  if (isLikelyBinaryBuffer(bytes) || bytes.includes(0)) return null;
+  const text = searchText(new TextDecoder('utf-8', { fatal:true }).decode(bytes));
+  const symbols = searchField(text, plan, item.rel), body = searchField(text, plan);
+  const fields = [item.field, symbols, body];
+  const hits = new Set(fields.flatMap(f => [...f.tf.keys()]));
+  const literal = !!plan.literal && (plan.identifier ? body.exact : plan.literal.test(text));
+  const anchor = item.anchor || (symbols.compound || (plan.identifier && symbols.exact) ? 5 :
+    literal ? 4 : symbols.exact ? 3 : body.exact || item.field.exact ? 2 : 0);
+  if (!anchor && !hits.size) return null;
+  return { rel:item.rel, bytes:bytes.length, anchor, literal, fields, hits, score:0 };
+}
+
+function rankSearch(docs, plan) {
+  const n = docs.length;
+  if (!n) return [];
+  const averages = [0,1,2].map(i => docs.reduce((s,d) => s+d.fields[i].length, 0) / n || 1);
+  const df = new Map();
+  for (const d of docs) for (const t of d.hits) df.set(t, (df.get(t) || 0) + 1);
+  let best = 0;
+  for (const d of docs) {
+    // Saturate fields separately; dozens of repetitions cannot turn prose into
+    // a declaration. Synonyms of a single query concept share one vote.
+    const groups = new Map();
+    for (const t of d.hits) {
+      const {group,weight} = plan.terms.get(t);
+      const idf = Math.log((n+1) / (df.get(t)+0.5));
+      let all = 0, structure = 0;
+      for (let i=0; i<3; i++) {
+        const {length,tf} = d.fields[i];
+        const count = tf.get(t) || 0;
+        if (!count) continue;
+        const norm = 0.45 + 0.55 * length / averages[i];
+        const value = [3,3.5,1][i] * weight * idf * count / (count + 1.2 * norm);
+        all += value;
+        if (i < 2) structure += value;
+      }
+      const prev = groups.get(group);
+      groups.set(group, {all:Math.max(all,prev?.all || 0), structure:Math.max(structure,prev?.structure || 0)});
+    }
+    d.bm = 0;
+    d.structure = 0;
+    for (const g of groups.values()) { d.bm += g.all; d.structure += g.structure; }
+    d.groups = groups.size;
+    best = Math.max(best,d.bm);
+  }
+  docs = docs.filter(d => {
+    if (d.anchor) return true;
+    if (d.bm < best * 0.10) return false;
+    if (d.groups > 1) return true;
+    const term = d.hits.values().next().value;
+    const {weight} = plan.terms.get(term);
+    if (d.hits.size === 1 && weight === FRAGMENT_WEIGHT) return false;
+    if (plan.identifier && plan.terms.size > 1 && term !== plan.phrase && weight === 1) return false;
+    if (WEAK_WORDS.has(term)) return false;
+    return d.structure || plan.terms.size < 3 || n < 8 || df.get(term) < n * 0.8;
+  });
+  // Weighted reciprocal rank fusion; tied evidence receives the same rank.
+  for (const [field, weight, k] of [['anchor',2.2,8], ['bm',1,60], ['structure',0.7,40]]) {
+    docs.sort((a,b) => b[field] - a[field]);
+    let rank;
+    docs.forEach((d,i) => {
+      if (!i || d[field] !== docs[i-1][field]) rank = i + 1;
+      if (d[field] > 0) d.score += weight / (k + rank);
+    });
+  }
+  // An explicit path or verified declaration is not negotiable by rank fusion.
+  return docs.sort((a,b) => Math.max(3,b.anchor)-Math.max(3,a.anchor) ||
+    b.score-a.score || byPath(a.rel,b.rel));
+}
+
+function searchLane(pool) {
+  const ordered = pool.sort(byPath);
+  if (ordered.length <= SEARCH_DEPTH) return ordered;
+  // Keep representatives from both ends when the lexical prefilter is noisy.
+  const result = [];
+  for (let i=0, j=ordered.length-1; i<=j; i++, j--) {
+    result.push(ordered[i]);
+    if (j !== i) result.push(ordered[j]);
+  }
+  return result;
+}
+
+async function discoverHybrid(root, listed, query, options, limit, warnings) {
+  const plan = searchPlan(query, listed.files);
+  const maxBytes = Math.min(2 * 1024 * 1024, resolveMaxSourceFileBytes());
+  const { pools, engine } = await discoverPools(root, listed, plan.batches, options, maxBytes);
+  const paths = listed.files.map(rel => pathEvidence(rel, plan)).filter(p => p.score)
+    .sort((a,b) => b.score - a.score || byPath(a.rel,b.rel)).map(p => p.rel);
+  const lanes = [paths, ...pools.map((pool,i) => {
+    const lane = searchLane(pool);
+    if (plan.batches[i].declarations) lane.sort((a,b) => Number(!!detectLanguage(b))-Number(!!detectLanguage(a)));
+    return lane;
+  })];
+  // Only a distinct 257th name proves that a candidate was lost to this budget.
+  const selected = new Set();
+  for (let i=0; selected.size <= SEARCH_DEPTH && lanes.some(l => i < l.length); i++) {
+    for (const lane of lanes) if (i < lane.length) selected.add(lane[i]);
+  }
+  const verified = [];
+  let examined = 0;
+  for (const rel of selected) {
+    if (examined === SEARCH_DEPTH) break;
+    examined++;
+    try {
+      const doc = searchDocument(root, pathEvidence(rel, plan), plan, maxBytes);
+      if (doc) verified.push(doc);
+    } catch { /* Never trust a prefilter hit without a stable, safe snapshot. */ }
+  }
+  const docs = rankSearch(verified, plan);
+  if (docs.length && plan.or && !docs.some(d => d.literal || d.anchor >= 6)) {
+    warnings.push('Literal phrase had 0 hits; matched OR tokens.');
+  }
+  return {
+    files: docs.slice(0,limit).map(d => d.rel), engine,
+    sizes: new Map(docs.map(d => [d.rel, d.bytes])),
+    stats: { listed:listed.files.length, examined, matched:docs.length, list_truncated:listed.truncated,
+      search_truncated:plan.truncated || selected.size > SEARCH_DEPTH, result_truncated:docs.length > limit,
+      low_confidence:!docs.length, static_only:true },
+  };
 }
 
 function resolveEditableFileFormat(formatMode, shownLineCount, fallbackFormat = 'selective_hashline') {
@@ -1957,6 +2390,9 @@ export async function packContext(params = {}) {
         exclude,
         maxFiles: maxDiscover,
       });
+    } else if (queryStr && !params.regex) {
+      listed = await graphWindow(workspaceRoot, include, exclude);
+      searchRes = await discoverHybrid(canonicalWorkspaceRoot, listed, queryStr, graphOptions, maxDiscover, warnings);
     } else if (queryStr) {
       searchRes = await searchFilesWithMatches(workspaceRoot, queryStr, {
         include,
@@ -1964,19 +2400,6 @@ export async function packContext(params = {}) {
         maxFiles: maxDiscover,
         regex: Boolean(params.regex),
       });
-      if (searchRes.files.length === 0 && !params.regex && /\s+/.test(queryStr)) {
-        const tokens = queryStr.split(/\s+/).filter((t) => t.length >= 2);
-        if (tokens.length > 1) {
-          searchRes = await searchFilesMatchingAny(workspaceRoot, tokens, {
-            include,
-            exclude,
-            maxFiles: maxDiscover,
-          });
-          if (searchRes.files.length > 0) {
-            warnings.push(`Literal phrase "${queryStr}" had 0 hits; matched OR tokens [${tokens.join(', ')}].`);
-          }
-        }
-      }
     } else {
       const maxFiles = includeRepoMap ? Math.max(maxDiscover, GRAPH_PATH_LIMIT) : maxDiscover;
       const result = await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles });
@@ -2005,7 +2428,7 @@ export async function packContext(params = {}) {
       const abs = path.join(workspaceRoot, rel);
       let bytes = 0;
       try {
-        bytes = fs.statSync(abs).size;
+        bytes = searchRes.sizes?.get(rel) ?? fs.statSync(abs).size;
       } catch {}
       return {
         path: rel,
@@ -2017,6 +2440,7 @@ export async function packContext(params = {}) {
 
     return {
       mode: 'discover',
+      ...(searchRes.stats && { search_stats:searchRes.stats }),
       ...(graph && { coverage: graphCoverage(listed, graph) }),
       workspace_root: workspaceRoot,
       search_engine: searchRes.engine,
