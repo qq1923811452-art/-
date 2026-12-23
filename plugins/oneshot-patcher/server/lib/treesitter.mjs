@@ -318,6 +318,312 @@ export async function parseSource(source, filePath) {
   return parsed && { tree: parsed.trees[0], langName: parsed.langName, parser: NOOP_PARSER_HANDLE };
 }
 
+// Keep a small set of source facts, never SyntaxNodes or executable module values.
+// A null binding blocks lookup through a shadowed name, even if it cannot be traced.
+export async function sourceContractIndex(lines, rel, redacted = new Set()) {
+  const parsed = await parseSource(lines.join('\n'), rel);
+  if (!parsed) return null;
+  try {
+    const root = parsed.tree.rootNode;
+    // A masked fixture may invalidate a separate top-level statement. Do not
+    // recover through the damaged declaration to manufacture a binding.
+    if (root.hasError && (!redacted.size || root.namedChildren.some(n => n.hasError &&
+        !lines.slice(n.startPosition.row,n.endPosition.row+1).some((_,i) => redacted.has(n.startPosition.row+i+1))))) return null;
+    const scope = (parent, owner = parent?.owner) => ({ parent, owner, names: new Map() });
+    const top = scope(null), exports = new Map(), calls = [], writes = [], invalid = [];
+    const cjs = new Map();
+    const field = (node, name) => node?.childForFieldName(name);
+    const children = node => node?.namedChildren.filter(c => c.type !== 'comment') || [];
+    const fnTypes = new Set(['function_declaration','function_expression','arrow_function','method_definition']);
+    const ident = node => node?.type === 'identifier' ? node.text : null;
+    const property = n => n?.type === 'property_identifier' ? n.text : null;
+    const literal = n => n?.type === 'string' && !n.text.includes('\\') ? n.text.slice(1,-1) : null;
+    const memberName = n => property(field(n, 'property')) || literal(field(n, 'index'));
+    function span(n, limit = 12, body = null) {
+      if (!n) return null;
+      const a = n.startPosition, b = n.endPosition;
+      if (lines[a.row].slice(0, a.column).trim()) return null;
+      if (body && a.row !== b.row) {
+        const { row, column } = body.startPosition;
+        if (body.type === 'statement_block' && !lines[row].slice(column + 1).trim()) {
+          return row - a.row < limit ? [a.row + 1, row + 1] : null;
+        }
+        if (row > a.row && row - a.row <= limit && !lines[row].slice(0, column).trim() &&
+            /(?:=>|\))\s*$/.test(lines[row - 1])) return [a.row + 1, row];
+        return null;
+      }
+      if (body && (lines[a.row].length > 220 ||
+          body.type === 'statement_block' && children(body).length > 1)) return null;
+      const tail = lines[b.row].slice(b.column).trimStart();
+      if (b.row - a.row >= limit || (tail && !tail.startsWith('//'))) return null;
+      return [a.row + 1, b.row + 1];
+    }
+    function statement(n) {
+      for (let i=0; n && i<16; i++, n=n.parent) {
+        if (n.type === 'statement_block' || n.type === 'sequence_expression') return null;
+        if (fnTypes.has(n.type) && !(n.type === 'arrow_function' && n.parent?.type === 'variable_declarator' &&
+            field(n,'body')?.type !== 'statement_block')) return null;
+        if (['return_statement','expression_statement','lexical_declaration','variable_declaration'].includes(n.type)) {
+          if (['lexical_declaration','variable_declaration'].includes(n.type) &&
+              children(n).filter(c => c.type === 'variable_declarator').length !== 1) return null;
+          const fn = n.parent?.parent;
+          if (n.parent?.type === 'statement_block' && n.parent.namedChildCount === 1 &&
+              fnTypes.has(fn?.type) && fn.startPosition.row === fn.endPosition.row) {
+            if (fn.type === 'function_declaration') n = fn;
+            else if (fn.parent?.type === 'variable_declarator') n = fn.parent.parent;
+          }
+          if (n.parent?.type === 'export_statement') n = n.parent;
+          return span(n);
+        }
+      }
+      return null;
+    }
+    function unwrap(n) {
+      while (n && ['await_expression','parenthesized_expression','as_expression','non_null_expression','satisfies_expression'].includes(n.type)) {
+        n = n.firstNamedChild;
+      }
+      return n;
+    }
+    function ref(node) {
+      const n = unwrap(node);
+      if (ident(n)) return { local: n.text };
+      const base = ident(field(n, 'object')), member = memberName(n);
+      return base && member ? { local: base, member } : null;
+    }
+    function value(node, env, range, depth = 0) {
+      const n = unwrap(node);
+      if (!n || depth > 10) return null;
+      const site = { env, range, at: n.startIndex };
+      const next = child => value(child, env, range, depth + 1);
+      if (ident(n) || n.type === 'shorthand_property_identifier') return { ...site, kind:'id', name:n.text };
+      if (n.type === 'member_expression' || n.type === 'subscript_expression') {
+        const key = memberName(n);
+        return key ? { ...site, kind:'get', key, base:next(field(n,'object')) } : null;
+      }
+      if (n.type === 'call_expression') return { ...site, kind:'call', callee:ref(field(n,'function')) };
+      if (n.type === 'new_expression' && ident(field(n,'constructor')) === 'Map' &&
+          !children(field(n,'arguments')).length) return { ...site, kind:'map', sets:[] };
+      if (n.type !== 'object') return null;
+      const fields = new Map();
+      for (const item of children(n)) {
+        const shorthand = item.type === 'shorthand_property_identifier';
+        const key = field(item,'key');
+        const name = shorthand ? item.text : property(key) || literal(key);
+        if (!name || fields.has(name) || (!shorthand && item.type !== 'pair')) return null;
+        fields.set(name, next(shorthand ? item : field(item,'value')));
+      }
+      return { ...site, kind:'object', fields };
+    }
+    function declare(env, name, binding) {
+      if (name) env.names.set(name, env.names.has(name) ? null : binding);
+    }
+    function expose(name, local, range, from = null) {
+      if (name && local) exports.set(name, exports.has(name) ? null : { local, range, from });
+    }
+    function imports(n, env) {
+      const from = literal(field(n,'source'));
+      if (!from || n.children.some(c=>c.type==='type')) return;
+      const clause = children(n).find(c=>c.type==='import_clause');
+      for (const part of children(clause)) {
+        if (ident(part)) declare(env,part.text,{ from, name:'default' });
+        if (part.type === 'namespace_import') declare(env,part.lastNamedChild.text,{ from, name:'*' });
+        if (part.type === 'named_imports') for (const item of children(part)) {
+          if (item.firstChild?.type === 'type') continue;
+          const name = ident(field(item,'name'));
+          declare(env,ident(field(item,'alias')) || name,{ from, name });
+        }
+      }
+    }
+    function pattern(n, env, binding = null) {
+      if (!n) return;
+      if (ident(n) || n.type === 'shorthand_property_identifier_pattern') return declare(env,n.text,binding);
+      if (n.type === 'pair_pattern') {
+        const key = field(n,'key'), dest = field(n,'value');
+        return pattern(dest, env, binding && ident(dest) ? { ...binding, name:property(key) || literal(key) } : null);
+      }
+      if (n.type === 'assignment_pattern') return pattern(field(n,'left'),env);
+      for (const part of children(n)) {
+        const direct = n.type === 'object_pattern' && binding;
+        pattern(part, env, direct && part.type === 'shorthand_property_identifier_pattern'
+          ? { ...binding, name:part.text } : direct && part.type === 'pair_pattern' ? binding : null);
+      }
+    }
+    function procedure(n, env, depth) {
+      const returns = [], inner = scope(env,returns), body = field(n,'body');
+      if (n.type==='function_expression') declare(inner,ident(field(n,'name')),null);
+      for (const p of children(field(n,'parameters'))) pattern(field(p,'pattern') || p,inner);
+      pattern(field(n,'parameter'),inner);
+      if (body?.type !== 'statement_block') returns.push(value(body,inner,statement(n.parent)));
+      visit(body,inner,returns,depth+1);
+      const outer = n.parent?.type === 'export_statement' ? n.parent : n;
+      return { returns, range:n.type === 'function_declaration' ? span(outer,10,body) : null };
+    }
+    function commonJS(n, left, right, depth) {
+      const key = /^(?:module\.)?exports\.([A-Za-z_$][\w$]*)$/.exec(left)?.[1];
+      if (!key && left !== 'module.exports') return false;
+      const register = (name, local, range) => {
+        if (!name || !local) return;
+        cjs.set(name, left.startsWith('module.') ? 'module' : 'exports');
+        expose(name,local,range);
+      };
+      if (!key && right.type === 'object') {
+        const props = children(right);
+        for (const item of props) {
+          const single = props.length === 1 ? span(n.parent,10) : null;
+          if (item.type === 'shorthand_property_identifier') register(item.text, item.text, single);
+          if (item.type === 'pair') register(property(field(item,'key')), ident(field(item,'value')), single);
+        }
+        return false;
+      }
+      const name = key || 'default', fn = fnTypes.has(right.type);
+      const range = span(n.parent, 10, fn ? field(right,'body') : null);
+      if (ident(right)) {
+        register(name, right.text, range);
+        return false;
+      }
+      const local = Symbol(name);
+      const binding = fn ? procedure(right,top,depth) : { expr:value(right,top,range) };
+      declare(top,local,{ ...binding, range });
+      register(name,local,range);
+      return fn;
+    }
+    function visit(n, env, returns, depth) {
+      if (!n || n.hasError && n.type !== 'program') return;
+      if (depth > 80) throw new Error('Contract nesting limit');
+      const type = n.type;
+      if (type === 'import_statement') return imports(n,env);
+      if (type === 'export_statement') {
+        if (n.children.some(c => c.type === 'type')) return;
+        const decl = field(n,'declaration');
+        const local = ident(field(decl,'name')) || ident(field(n,'value'));
+        if (local) expose(n.children.some(c=>c.type==='default') ? 'default' : local,local,span(n,10,field(decl,'body')));
+        const source = field(n,'source'), from = literal(source);
+        if (source && !from) return;
+        const clause = children(children(n).find(c=>c.type==='export_clause'));
+        for (const sp of clause) {
+          if (sp.firstChild?.type === 'type') continue;
+          const id = ident(field(sp,'name'));
+          expose(ident(field(sp,'alias')) || id,id,clause.length === 1 ? span(n,10) : null,from);
+        }
+      }
+      if (fnTypes.has(type)) {
+        const fn = procedure(n,env,depth);
+        if (type==='function_declaration') declare(env,ident(field(n,'name')),fn);
+        return;
+      }
+      if (type === 'statement_block' || type === 'catch_clause' || type === 'for_statement') {
+        env=scope(env);
+        pattern(field(n,'parameter'),env);
+      }
+      if (type === 'for_in_statement') {
+        env=scope(env);
+        pattern(field(n,'left'),env);
+      }
+      if (type === 'class_declaration') declare(env,field(n,'name')?.text,null);
+      if (type === 'variable_declarator') {
+        const id=field(n,'name'), init=unwrap(field(n,'value'));
+        const constant=n.parent.firstChild?.type==='const';
+        const isFn = fnTypes.has(init?.type);
+        const req = memberName(init) ? field(init,'object') : init;
+        const args = req?.type === 'call_expression' && ident(field(req,'function')) === 'require'
+          ? children(field(req,'arguments')) : [];
+        const from = args.length === 1 && literal(args[0]);
+        const exp = n.parent.parent, exported = exp.type === 'export_statement';
+        if (!constant) {
+          let owner = env;
+          if (n.parent.type === 'variable_declaration') {
+            while (owner.parent && owner.parent.owner === env.owner) owner = owner.parent;
+          }
+          pattern(id, owner);
+        } else if (from) {
+          pattern(id,env,{ from, name:memberName(init) || '*', requireScope:env, end:n.endIndex });
+        } else if (ident(id)) {
+          const range = children(n.parent).length === 1
+            ? span(exported ? exp : n.parent, 10, isFn && field(init,'body')) : null;
+          const binding = isFn ? procedure(init,env,depth) : { expr:value(init,env,statement(n)) };
+          declare(env,id.text,{ ...binding, range, end:n.endIndex });
+          if (exported) expose(id.text,id.text,range);
+          if (isFn) return;
+        } else {
+          pattern(id,env);
+        }
+      }
+      if (type === 'return_statement' && returns) {
+        const direct = n.parent.type === 'statement_block' && fnTypes.has(n.parent.parent?.type);
+        returns.push(direct ? value(children(n)[0],env,statement(n)) : null);
+      }
+      if (type === 'assignment_expression' || type === 'augmented_assignment_expression' || type === 'update_expression' ||
+          (type === 'unary_expression' && n.firstChild?.type === 'delete')) {
+        const modified=field(n,'left') || field(n,'argument');
+        let base = modified;
+        while (field(base,'object')) base = field(base,'object');
+        if (ident(base)) invalid.push([env,base.text]);
+        else if (base?.type === 'object_pattern' || base?.type === 'array_pattern') {
+          const assigned = scope(null);
+          pattern(base,assigned);
+          for (const name of assigned.names.keys()) invalid.push([env,name]);
+        }
+        if (env === top && type === 'assignment_expression' && n.parent?.parent?.type === 'program' &&
+            commonJS(n,modified.text,field(n,'right'),depth)) return;
+      }
+      if (type === 'call_expression') {
+        const callee=ref(field(n,'function')), range=statement(n);
+        if (callee) {
+          const args=children(field(n,'arguments'));
+          if (callee.local === 'Object' && ['assign','defineProperty','defineProperties'].includes(callee.member)) {
+            const target = ident(args[0]);
+            if (target) invalid.push([env,target]);
+          }
+          if (['set','delete','clear'].includes(callee.member)) {
+            const write = callee.member === 'set' && args.length === 2 && range ? value(args[1],env,range) : null;
+            writes.push([env,callee.local,write]);
+          }
+          // Retain the call even when its line cannot be shared. It must not
+          // re-enter the bundle as a full automatic dependency.
+          calls.push({ env, callee, range, at:n.startIndex,
+            args:range ? args.slice(0,16).map(a=>value(a,env,range)) : [] });
+        }
+      }
+      for (const child of children(n)) visit(child,env,returns,depth+1);
+    }
+    visit(root,top,null,0);
+    for (const [name, local] of cjs) {
+      if (top.names.has(local)) exports.delete(name);
+    }
+    // Resolve writes after all declarations are known, including lexical
+    // shadows. A mutation through `const b = a` invalidates a as well.
+    function origin(env, name) {
+      for (let i = 0; i < 32; i++) {
+        const owner = contractScope(env,name);
+        if (!owner) return null;
+        const expr = owner.names.get(name)?.expr;
+        if (expr?.kind !== 'id') return { owner, name, expr };
+        env = expr.env;
+        name = expr.name;
+      }
+      return null;
+    }
+    for (const [env, name] of invalid) {
+      const root = origin(env,name);
+      if (root) root.owner.names.set(root.name,null);
+    }
+    for (const [env,name,write] of writes) {
+      const map = origin(env,name)?.expr;
+      if (map?.kind === 'map' && !contractScope(map.env,'Map')) {
+        map.sets.push(map.env.owner === env.owner && write?.at > map.at ? write : null);
+      }
+    }
+    return { top, exports, calls };
+  } finally {
+    parsed.tree.delete();
+  }
+}
+
+export function contractScope(env, name) {
+  for (let s=env; s; s=s.parent) if (s.names.has(name)) return s;
+  return null;
+}
+
 // Resolve the exported names that intersect a manual slice. An explicit symbol is
 // stricter than its padded display range; an internal slice may have no public name.
 export async function contractExports(source, filePath, ranges, symbols) {
@@ -1015,7 +1321,7 @@ export async function analyzeFileAst(source, filePath) {
 export async function buildDependencyGraphAndRepoMap(
   workspaceRoot,
   relFiles,
-  { maxAnalyzeFiles = 350, seedFiles = [], cacheDir, gitHints = false } = {},
+  { maxAnalyzeFiles = 350, seedFiles = [], cacheDir, gitHints = false, snapshots } = {},
 ) {
   const cache = await graphCache(workspaceRoot,cacheDir,maxAnalyzeFiles,gitHints);
   const fileSet = new Set(relFiles);
@@ -1041,7 +1347,7 @@ export async function buildDependencyGraphAndRepoMap(
       assertNotSymlinkTarget(workspaceRoot,abs);
       const st = fs.lstatSync(abs);
       if (!st.isFile() || st.size > 512 * 1024) return null;
-      content = fs.readFileSync(abs,'utf8');
+      content = snapshots?.get(rel)?.safeText ?? fs.readFileSync(abs,'utf8');
     } catch { return null; }
     const hash = sha256Text(content);
     if (keepSource) sourceCache.set(rel, content);

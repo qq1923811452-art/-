@@ -72,6 +72,381 @@ function referenceFixture(t) {
   return { root, local, pack, xml, reference_slices: { 'ref.js': [[5, 5], [2, 3], [1, 1], [2, 2]] } };
 }
 
+test('source contracts: reject sibling, packed and over-budget callers before graph assembly', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'main.js', [
+    "import { helper } from './ordinary.js';",
+    'export function alpha(x) { return helper(x); }',
+    'export function beta(x) { return x; }',
+    'function privateHelper() {}',
+  ].join('\n'));
+  writeRel(root, 'ordinary.js', 'export function helper(x) { return x; }\n');
+  const use = "import { alpha } from './main.js';\n";
+  writeRel(root, 'accepted.js', use + 'alpha({correct: 7});\nfunction ignored() {}\n');
+  writeRel(root, 'packed.js', use + 'function run() { const side = 1; alpha({ sameLine: 1 }); }\n');
+  writeRel(root, 'sibling.js', "import { beta } from './main.js';\nbeta({onlyBeta: 1});\n");
+  writeRel(root, 'large.js', use + `alpha({payload: '${'x'.repeat(2600)}'});\n`);
+  for (let i = 0; i < 265; i++) writeRel(root, `noise/f${i}.js`, 'export const noise = 1;\n');
+  const opts = { targets:['main.js:alpha'], include_contracts:true, auto_deps:true, skip_repo_map:false };
+  const opened = t.mock.method(fs, 'openSync');
+  const read = t.mock.method(fs, 'readFileSync');
+  const p = await pack(opts);
+  for (const f of ['accepted.js','ordinary.js','packed.js','sibling.js','large.js']) {
+    const abs = path.join(root, f);
+    const hits = m => m.mock.calls.filter(c => c.arguments[0] === abs).length;
+    assert.equal(hits(opened) + hits(read), 1, f);
+  }
+  opened.mock.restore();
+  read.mock.restore();
+  assert.equal(p.contract_stats.scanned, 48);
+  assert.equal(p.contract_stats.calls, 1);
+  assert.ok(p.contract_stats.skipped_budget >= 1);
+  assert.ok(p.skeleton_files.includes('ordinary.js'));
+  assert.match(xml(p), /correct: 7/);
+  assert.doesNotMatch(xml(p), /onlyBeta|sameLine|ignored|(?:sibling|packed|large)\.js/);
+  const sliced = await pack({ ...opts, targets:['main.js'], slices:{ 'main.js':[[4,4]] } });
+  assert.equal(sliced.contract_stats.calls, 0);
+  assert.doesNotMatch(xml(sliced), /onlyBeta|sameLine|correct: 7/);
+});
+
+test('source contracts: exported aliases, imported constants, named re-exports and literal indexing', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'model.ts', [
+    'export const limits = { scale: 15 };',
+    'export function readModel() {',
+    '  const selected = { marker: 31 };',
+    '  return { selected };',
+    '}',
+    'const mode = false;',
+    'export { mode as lightweight };',
+    'const unused = 3;',
+  ].join('\n'));
+  writeRel(root, 'index.ts', "export {readModel as fetchModel} from './model.js';\n");
+  writeRel(root, 'opts.cjs', "exports.style = 'short';\nexports.privateField = 14;\n");
+  writeRel(root, 'call.ts', [
+    "import * as api from './main';",
+    "import {fetchModel} from './index';",
+    "import {limits} from './model.js';",
+    "api.beta(fetchModel()['selected']);",
+    'api.beta(limits);',
+    'api.beta(fetchModel()[dynamic]);',
+  ].join('\n'));
+  writeRel(root, 'loop-a.js', "export {spin} from './loop-b';\n");
+  writeRel(root, 'loop-b.js', "export {spin} from './loop-a';\n");
+  const p = await pack({ include_contracts:true, mentioned_refs:[
+    'model.ts:lightweight','opts.cjs:style','loop-a.js:spin',
+  ] });
+  assert.equal(p.contract_stats.mentions, 2);
+  assert.equal(p.contract_stats.shapes, 2);
+  assert.ok(p.contract_stats.unresolved >= 2);
+  assert.match(xml(p), /const mode = false;/);
+  assert.match(xml(p), /mode as lightweight/);
+  assert.match(xml(p), /exports\.style = 'short';/);
+  assert.match(xml(p), /marker: 31/);
+  assert.match(xml(p), /scale: 15/);
+  assert.doesNotMatch(xml(p), /unused|privateField|loop-[ab]\.js/);
+});
+
+test('source contracts: temporal scope, mutation, shadowed factory and hoisted declaration', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'model.js', 'export function create() { return { fakeImported: 1 }; }\n');
+  writeRel(root, 'run.js', [
+    "import {beta} from './main';",
+    "import {create} from './model';",
+    'function local(create) {',
+    '  beta(create());',
+    '  beta(later());',
+    '  const later = () => ({ beforeInit: 1 });',
+    '}',
+    'function old() { return { outdated: 2 }; }',
+    'old = create;',
+    'beta(old());',
+    'const config = { changed: 1 };',
+    'const alias = config;',
+    'alias.changed++;',
+    'beta(config);',
+    'try { run(); } catch (beta) {',
+    '  beta({ shadow: 1 });',
+    '}',
+    'function localMap(Map) {',
+    '  const m = new Map();',
+    '  m.set(1, { shadow: 2 });',
+    '  beta(m);',
+    '}',
+    'beta(hoisted());',
+    'function hoisted() { return { valid: 4 }; }',
+  ].join('\n'));
+  const p = await pack({ include_contracts:true });
+  assert.equal(p.contract_stats.shapes, 1);
+  assert.match(xml(p), /valid: 4/);
+  assert.doesNotMatch(xml(p), /shadow|fakeImported|beforeInit|outdated|changed/);
+});
+
+test('source contracts: no evidence from later, cleared, unrelated or ambiguous map writes', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'map.js', [
+    "import {beta} from './main';",
+    'const first = new Map();',
+    'beta(first);',
+    'first.set(1, { tooLate: 1 });',
+    'const second = new Map();',
+    'second.set(2, { stale: 2 });',
+    'const handle = second;',
+    'handle.clear();',
+    'beta(second);',
+    'const third = new Map();',
+    'function unused() {',
+    '  third.set(1, { elsewhere: 1 });',
+    '}',
+    'beta(third);',
+    'const multi = new Map();',
+    'multi.set(1, { maybe: 1 });',
+    'multi.set(2, { unknown: 1 });',
+    'beta(multi);',
+  ].join('\n'));
+  const p = await pack({ include_contracts:true });
+  assert.equal(p.contract_stats.shapes, 0);
+  assert.equal(p.contract_stats.calls, 4);
+  assert.doesNotMatch(xml(p), /tooLate|stale|elsewhere|maybe|unknown/);
+});
+
+test('source contracts: four factory calls, projection, unrelated maps and graph snapshots', async t => {
+  const { root, pack, xml, local } = referenceFixture(t);
+  const write = (rel, rows) => writeRel(root, rel, rows.join('\r\n') + '\r\n');
+  write('sink.ts', ["import {format} from './ordinary';", 'export function emit(x: unknown) { return format(x); }',
+    'export function neighbor() {}']);
+  write('ordinary.ts', ['export function format(x: unknown) { return x; }']);
+  write('use.ts', [
+    "import {emit as send, neighbor} from './sink';",
+    "import {prepare as assemble} from './bridge';",
+    'async function run() {',
+    '  const records = await assemble();',
+    '  const alias = records;',
+    '  send(alias);',
+    "  neighbor({outOfFocus: true});",
+    '}',
+    "function fake(send: Function) { send({shadow: 1}); }",
+    "const fakeText = `send({textOnly: true});`;",
+  ]);
+  write('bridge.ts', [
+    "import * as api from './storage';",
+    'export async function prepare() {',
+    '  const result = await load();',
+    '  return result;',
+    '}',
+    'function load() { return api.read(); }',
+  ]);
+  write('storage.ts', [
+    'export function read() { return decode().index; }',
+    'function decode() {',
+    '  const wrong = new Map(), selected = new Map();',
+    '  wrong.set(1, { unrelated: 1 });',
+    '  for (const row of rows) {',
+    '    selected.set(row.id, {',
+    '      size: row.n,',
+    "      encoding: ']]>',",
+    '    });',
+    '  }',
+    '  return { index: selected, wrong };',
+    '}',
+    'function HiddenStoreInternal() {}',
+  ]);
+  const opts = { targets: ['sink.ts:emit'], auto_deps: true, skip_repo_map: false, include_contracts: true };
+  const open = t.mock.method(fs, 'openSync');
+  const p = await pack(opts);
+  for (const f of ['storage.ts', 'use.ts', 'bridge.ts', 'ordinary.ts']) {
+    assert.equal(open.mock.calls.filter(c => c.arguments[0] === path.join(root, f)).length, 1, f);
+  }
+  open.mock.restore();
+  assert.ok(p.skeleton_files.includes('ordinary.ts'));
+  assert.equal(p.contract_stats.shapes, 1);
+  assert.match(xml(p), /const records = await assemble\(\);/);
+  assert.match(xml(p), /send\(alias\)/);
+  assert.match(xml(p), /ranges="6-9"/);
+  assert.match(xml(p), /size: row.n/);
+  assert.doesNotMatch(xml(p), /unrelated|shadow|textOnly|outOfFocus|HiddenStoreInternal/);
+  assert.ok(readEditorRestrictions(xml(p), root).isSkeleton('storage.ts'));
+  assert.deepEqual([...readMainGrants(xml(p), root).keys()], ['sink.ts']);
+  const { delta_id } = await packContext({ ...local, append_to_bundle_id: p.bundle_id, need_files: ['storage.ts'] });
+  const result = await applyPatchBatch({ ...local, dry_run: true, bundle_id: p.bundle_id, delta_id,
+    edits: [{ path: 'storage.ts', expected_sha256: p.file_hashes['storage.ts'], format: 'search_replace',
+      search: 'size: row.n', replace: 'size: 0' }] });
+  assert.match(result.failed_hunks[0].reason, /skeleton is read-only/);
+});
+
+test('source contracts: inline, aliases, uncertain provenance and cycles', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'caller.cjs', [
+    "const {beta: draw} = require('./main');",
+    'function uncertain(x) {',
+    '  if (x) return { maybeOne: 1 };',
+    '  return { maybeTwo: 1 };',
+    '}',
+    'function cycle() { return cycle(); }',
+    'function feed() {',
+    '  const row = { size: 9 };',
+    '  draw(row);',
+    '  draw({ kind: 2 });',
+    '  draw(cycle());',
+    '  draw(uncertain(1));',
+    '  let mutable = { oldValue: true };',
+    '  mutable = next();',
+    '  draw(mutable);',
+    '}',
+    'function noop(draw) { draw({ wrong: 3 }); }',
+    'function mockLoader(require) {',
+    "  const {beta: fake} = require('./main');",
+    '  fake({wrongLoader: 3});',
+    '}',
+    'for (const draw of callbacks) {',
+    '  draw({wrongLoop: 3});',
+    '}',
+    'draw({ unsafe: 4 }); const onSameLine = true;',
+  ].join('\n'));
+  writeRel(root, 'other/other.js', "import {beta} from './main';\nbeta({wrongModule: 1});");
+  writeRel(root, 'main.test.js', "import {beta} from './main';\nbeta({notProduction: 1});");
+  const p = await pack({ include_contracts: true });
+  assert.equal(p.contract_stats.shapes, 2);
+  assert.ok(p.contract_stats.unresolved >= 3);
+  assert.match(xml(p), /size: 9/);
+  assert.match(xml(p), /kind: 2/);
+  assert.doesNotMatch(xml(p), /wrong|maybeOne|maybeTwo|oldValue|notProduction|unsafe|onSameLine/);
+});
+
+test('source contracts: never guess a fifth producer or a computed property', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'entry.js', [
+    "import {beta} from './main.js';",
+    'const first = () => second();',
+    'const second = () => third();',
+    'const third = () => fourth();',
+    'const fourth = () => fifth();',
+    'function fifth() { return { tooFar: 1 }; }',
+    'const view = { record: { notProven: 1 } };',
+    'beta(first());',
+    'beta(view[dynamic]);',
+  ].join('\n'));
+  const p = await pack({ include_contracts:true });
+  assert.equal(p.contract_stats.calls, 2);
+  assert.equal(p.contract_stats.shapes, 0);
+  assert.equal(p.contract_stats.unresolved, 2);
+  assert.doesNotMatch(xml(p), /tooFar|notProven/);
+});
+
+test('source contracts: a mention needs a standalone definition, not just an export list', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  writeRel(root, 'opts.js', [
+    'const a = 5; const unwanted = 1;',
+    'export { a as flag };',
+    'export function inspect(',
+    '  text,',
+    ') {',
+    '  return internal(text);',
+    '}',
+    'export function crowded() { const detail = 1; return detail; }',
+  ].join('\n'));
+  writeRel(root, 'local.cjs', "const exports = {};\nexports.config = 'private';\n");
+  const p = await pack({ include_contracts:true, mentioned_refs:[
+    'opts.js:inspect','opts.js:flag','opts.js:crowded','local.cjs:config',
+  ] });
+  assert.equal(p.contract_stats.mentions, 1);
+  assert.equal(p.contract_stats.unresolved, 3);
+  assert.match(xml(p), /export function inspect\(\n  text,\n\) \{/);
+  assert.doesNotMatch(xml(p), /unwanted|as flag|internal|detail|private/);
+});
+
+test('source contracts: literal mentions, declaration only, redactions and explicit priority', async t => {
+  const { root, pack, xml, reference_slices } = referenceFixture(t);
+  const key = 'AKIA' + '1'.repeat(16);
+  writeRel(root, 'flags.mjs', [
+    `export const sensitive = '${key}';`,
+    'export const enabled = false;',
+    'export function preview(v) {',
+    "  return 'do not copy';",
+    '}',
+    'const notExported = 42;',
+  ].join('\n'));
+  const mentioned_refs = ['flags.mjs:enabled','flags.mjs:sensitive','flags.mjs:preview','flags.mjs:notExported',
+    'missing.mjs:unknown','ref.js:contract','main.js:beta'];
+  const opts = { include_contracts: true, mentioned_refs, reference_slices };
+  const p = await pack(opts), q = await pack(opts);
+  assert.deepEqual(p.warnings, []);
+  assert.equal(xml(p).replace(p.bundle_id, q.bundle_id), xml(q));
+  assert.equal(p.contract_stats.mentions, 2);
+  assert.equal(p.contract_stats.unresolved, 4);
+  assert.equal(p.contract_stats.skipped_redacted, 1);
+  assert.equal(p.reference_stats.files, 1);
+  assert.match(xml(p), /ranges="2-3"/);
+  assert.match(xml(p), /export const enabled = false;/);
+  assert.match(xml(p), /function preview\(v\) \{/);
+  assert.doesNotMatch(xml(p), /notExported|do not copy|AKIA|redacted_lines|missing\.mjs/);
+  assert.equal(p.file_hashes['flags.mjs'], sha256Buffer(fs.readFileSync(path.join(root, 'flags.mjs'))));
+  assert.deepEqual(Object.keys(p.contract_stats).filter(k => !Number.isSafeInteger(p.contract_stats[k])), []);
+});
+
+test('source contracts: a masked fixture does not invalidate an independent export or arrow caller', async t => {
+  const { root, pack, xml } = referenceFixture(t);
+  const label = 'PRIVATE' + ' KEY';
+  writeRel(root, 'settings.js', [
+    "import {beta} from './main.js';",
+    'export const call = () => beta({ size: 12 });',
+    `const rows = ['-----BEGIN ${label}-----',`,
+    "  'fixture',",
+    `  '-----END ${label}-----'];`,
+    'export const cap = 12;',
+  ].join('\n'));
+  const p = await pack({ include_contracts:true, mentioned_refs:['settings.js:cap'] });
+  assert.equal(p.contract_stats.mentions, 1);
+  assert.equal(p.contract_stats.shapes, 1);
+  assert.match(xml(p), /ranges="2-2,6-6"/);
+  assert.doesNotMatch(xml(p), /redacted_lines|fixture|REDACTED/);
+});
+
+test('source contracts: options, zero-hit stats, ignored paths and unsafe candidates', async t => {
+  const { root, pack, local, xml } = referenceFixture(t);
+  const base = await pack({}), off = await pack({ include_contracts: false });
+  assert.equal(xml(base).replace(base.bundle_id, off.bundle_id), xml(off));
+  assert.ok(!('contract_stats' in off));
+  for (const o of [{mode:'discover'}, {mode:'resume',bundle_id:base.bundle_id}, {append_to_bundle_id:base.bundle_id}]) {
+    await assert.rejects(packContext({ ...local, ...o, include_contracts: false }));
+  }
+  for (const include_contracts of [1, 'true', null]) await assert.rejects(pack({ include_contracts }));
+  await assert.rejects(pack({ mentioned_refs: ['ref.js:contract'] }));
+  for (const mentioned_refs of [[], 'ref.js:contract', ['ref.js:contract','ref.js:contract'], [null],
+    ...['../outside.js:x','.env.js:x','a\\b.js:x','a.js:1-2','/a.js:x','src/test/a.js:x','a.test.ts:x',
+      'a.js:foo:bar','C:/tmp.js:x','a.js:x\n','a.js:()','a.js:' + 'x'.repeat(129)].map(s => [s])]) {
+    await assert.rejects(pack({ include_contracts:true, mentioned_refs }));
+  }
+  writeRel(root, 'omit.js', 'export const sample = true;');
+  try { fs.symlinkSync(path.join(root, 'omit.js'), path.join(root, 'link.js')); }
+  catch (e) { if (e.code !== 'EPERM') throw e; }
+  const p = await pack({ include_contracts:true, exclude:['omit.js'], mentioned_refs:['omit.js:sample','link.js:sample'] });
+  assert.deepEqual(p.warnings, []);
+  assert.equal(p.contract_stats.files, 0);
+  assert.equal(p.contract_stats.tokens, 0);
+  assert.equal(p.contract_stats.unresolved, 2);
+});
+
+test('source contracts: exact incremental budgets after A1 and B1, no sacrifice of prior grants', async t => {
+  const { root, pack, xml, reference_slices } = referenceFixture(t);
+  writeRel(root, 'main.test.js', "import {beta} from './main';\ntest('keep',()=>beta(1));\n");
+  writeRel(root, 'config.js', `export const large = '${'x'.repeat(2400)}';\nexport const small = 1;\n`);
+  const opts = { token_budget: 4000, reference_slices, include_test_contracts: true };
+  const c = { include_contracts: true, mentioned_refs: ['config.js:large','config.js:small'] };
+  const base = await pack(opts), p = await pack({ ...opts, ...c });
+  assert.deepEqual(p.reference_stats, base.reference_stats);
+  assert.deepEqual(p.test_contract_stats, base.test_contract_stats);
+  assert.deepEqual(readMainGrants(xml(p),root), readMainGrants(xml(base),root));
+  assert.equal(estimateTokens(xml(p)) - estimateTokens(xml(base)), p.contract_stats.tokens);
+  assert.ok(p.contract_stats.tokens <= 240 && p.contract_stats.skipped_budget === 1);
+  assert.match(xml(p), /export const small/);
+  assert.doesNotMatch(xml(p), /export const large/);
+  const tight = await pack({ ...opts, ...c, soft_warn_tokens: base.token_count });
+  assert.deepEqual(tight.warnings, []);
+  assert.equal(tight.contract_stats.files, 0);
+  assert.equal(xml(tight).replace(tight.bundle_id, base.bundle_id), xml(base));
+});
+
 test('automatic contracts: focused aliases, nested cases and one helper, no evaluation or sibling capture', async t => {
   const { root, pack, xml } = referenceFixture(t);
   const rel = 'specs/nested.spec.ts';

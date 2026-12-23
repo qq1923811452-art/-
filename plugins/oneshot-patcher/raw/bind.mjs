@@ -1,7 +1,7 @@
 // Trusted local setup only. The host never exposes this command as an MCP tool.
 import fs from 'node:fs';
 import path from 'node:path';
-import {packContext} from '../server/lib/packer.mjs';
+import {packContext,validContractMentions} from '../server/lib/packer.mjs';
 import {isMainModule,atomicWriteBuffer} from '../server/lib/paths.mjs';
 import {localPlan,checkedRetryGrants} from './verify.mjs';
 import {privatePath} from './strict.mjs';
@@ -15,18 +15,27 @@ const SAFE_REF_CODES = new Set([
 ]);
 
 export async function bind(workspace,privateParent,...targets) {
-  let tokenBudget, testHint, withTests;
+  let tokenBudget, testHint, withTests, withContracts;
+  const mentions=[];
   const refs=Object.create(null);
   let refCount=0;
-  while (['--token-budget','--ref','--with-tests','--test-hint'].includes(targets[0])) {
+  while (['--token-budget','--ref','--with-tests','--test-hint','--with-contracts','--mention'].includes(targets[0])) {
     const flag=targets.shift();
+    if (flag==='--with-contracts') {
+      check(!withContracts);
+      withContracts=true;
+      continue;
+    }
     if (flag==='--with-tests') {
       check(!withTests);
       withTests=true;
       continue;
     }
     const value=targets.shift();
-    if (flag==='--test-hint') {
+    if (flag==='--mention') {
+      check(mentions.length<8 && typeof value==='string' && !value.startsWith('--'));
+      mentions.push(value);
+    } else if (flag==='--test-hint') {
       check(testHint===undefined && typeof value==='string' && !value.startsWith('--') &&
         value.length<=160 && value.trim() && value.isWellFormed() && !/[\p{Cc}\u2028\u2029]/u.test(value));
       testHint=value;
@@ -42,6 +51,7 @@ export async function bind(workspace,privateParent,...targets) {
     }
   }
   check(testHint===undefined || withTests);
+  check(!mentions.length || (withContracts && validContractMentions(mentions)));
   check(path.isAbsolute(workspace) && path.isAbsolute(privateParent) && targets.length && targets.length<=128);
   workspace = fs.realpathSync(workspace);
   privateParent = fs.realpathSync(privateParent);
@@ -50,7 +60,7 @@ export async function bind(workspace,privateParent,...targets) {
   check(privatePath(privateParent) && !privateParent.includes('${PLUGIN_DATA}'));
   const requested = new Map();
   for (const spec of targets) {
-    check(typeof spec==='string' && !/^--(?:ref|token-budget|with-tests|test-hint)(?:=|$)/.test(spec));
+    check(typeof spec==='string' && !/^--(?:ref|token-budget|with-tests|test-hint|with-contracts|mention)(?:=|$)/.test(spec));
     const [file,symbol,...rest] = spec.split(':');
     check(!rest.length && !/[\\\p{Cc}]/u.test(file) && file.split('/').every(p=>p && !p.startsWith('.')));
     check(symbol === undefined || /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(symbol));
@@ -62,6 +72,7 @@ export async function bind(workspace,privateParent,...targets) {
     const p = await packContext({mode:'pack',workspace_root:workspace,plugin_data_dir:data,
       reference_slices:refCount ? refs : undefined,
       include_test_contracts:withTests,test_hint:testHint,
+      include_contracts:withContracts,mentioned_refs:mentions.length ? mentions : undefined,
       token_budget:tokenBudget,soft_warn_tokens:tokenBudget,max_file_bytes:RAW_MAX_FILE_BYTES,
       targets,format:'selective_hashline',auto_deps:false,skip_repo_map:true});
     if (p.warnings.some(w=>w.startsWith('Skipped oversized file ('))) throw new Error(OVERSIZED);
@@ -74,6 +85,7 @@ export async function bind(workspace,privateParent,...targets) {
     atomicWriteBuffer(plan,Buffer.from(JSON.stringify({source})+'\n'),{mode:0o600,exclusive:true});
     return {plan,bundle:p.bundle_path,bundle_id:source.id,estimated_tokens:p.token_count,
       ...(withTests && {test_contract_stats:p.test_contract_stats}),
+      ...(withContracts && {contract_stats:p.contract_stats}),
       ...(refCount && {reference_stats:p.reference_stats})};
   } catch (err) {
     fs.rmSync(data,{recursive:true,force:true});
@@ -87,7 +99,7 @@ if (isMainModule(import.meta.url)) {
     const reason = err.message==='PACK_WARNINGS' || err.message===OVERSIZED ? err.message :
       err.message==='INVALID_REF' ? 'INVALID_REF' : SAFE_REF_CODES.has(err.code) ? err.code :
       err.message?.startsWith('Bundle exceeds hard token cap') ? 'HARD_CAP' : 'INVALID_BINDING';
-    console.error(`${reason}. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT [--token-budget N] [--ref path:start-end]... [--with-tests [--test-hint TEXT]] path[:symbol] ...`);
+    console.error(`${reason}. Use: node bind.mjs ABS_PROJECT ABS_PRIVATE_PARENT [--token-budget N] [--ref path:start-end]... [--with-tests [--test-hint TEXT]] [--with-contracts [--mention path:export]...] path[:symbol] ...`);
     process.exitCode = 1;
   }
 }
