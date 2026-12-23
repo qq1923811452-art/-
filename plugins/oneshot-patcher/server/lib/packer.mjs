@@ -32,6 +32,8 @@ import {
   buildDependencyGraphAndRepoMap,
   detectLanguage,
   contractExports,
+  contractScope,
+  sourceContractIndex,
   extractTestContracts,
   findSymbolLineRange,
   foldToSkeleton,
@@ -456,7 +458,7 @@ function readReference(root, rel, ig, maxBytes) {
   if (lines.length !== source.lineCount) rejectReference('UNSAFE');
   if (source.redacted && !source.redactedLines.length) rejectReference('REDACTED');
   const file = { rel, sha256: source.sha256, lineCount: source.lineCount };
-  return { file, lines, redacted: new Set(source.redactedLines) };
+  return { file, lines, redacted: new Set(source.redactedLines), safeText: source.safeText };
 }
 
 function referenceItem({ file, lines }, ranges) {
@@ -538,6 +540,288 @@ function importedTarget(rel, spec, modules, workspace) {
     const key = pathKey(candidate);
     if (modules.has(key) || workspace.has(key)) return modules.get(key);
   }
+}
+
+export function validContractMentions(refs) {
+  if (!Array.isArray(refs) || !refs.length || refs.length > 8) return false;
+  const seen = new Set();
+  for (const spec of refs) {
+    if (typeof spec !== 'string' || spec.length > 641) return false;
+    const [rel, name, extra] = spec.split(':');
+    if (extra !== undefined || !name || !/^[A-Za-z_$][\w$]{0,127}$/.test(name) ||
+        !validReferencePath(rel) || !JS_EXT.test(rel) || isTestPath(rel)) return false;
+    const key = `${pathKey(rel)}:${name}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
+function contractOptions(params, mode) {
+  const { include_contracts: enabled, mentioned_refs: refs } = params;
+  if (enabled === undefined && refs === undefined) return null;
+  const reject = () => { throw new Error('Invalid include_contracts or mentioned_refs for pack'); };
+  if (mode !== 'pack' || params.append_to_bundle_id !== undefined || typeof enabled !== 'boolean') reject();
+  if (refs === undefined) return enabled ? [] : null;
+  if (!enabled || !validContractMentions(refs)) reject();
+  return refs.map(spec => {
+    const [rel, name] = spec.split(':');
+    return { key:pathKey(rel), name };
+  });
+}
+
+function contractBinding(env, name, at = Infinity) {
+  const binding = contractScope(env, name)?.names.get(name);
+  if (binding?.end > at) return null;
+  if (binding?.requireScope && contractScope(binding.requireScope, 'require')) return null;
+  return binding;
+}
+
+function importedName(binding, member) {
+  if (binding.name === '*') return member || (binding.requireScope && 'default');
+  return !member && binding.name;
+}
+
+// Follow only immutable bindings and unique returns. Carry the requested property
+// backwards: for producer().items the other properties are not candidate maps.
+async function traceArgument(unit, expr, resolve, findExport) {
+  const seen = new Set(), projection = [], bindings = [];
+  const caller = unit;
+  let depth = 0, map = false, mapUse = Infinity;
+  for (let step = 0; expr && step < 32 && !seen.has(expr); step++) {
+    seen.add(expr);
+    if (expr.kind === 'get') {
+      projection.push(expr.key);
+      expr = expr.base;
+    } else if (expr.kind === 'id') {
+      let binding = contractBinding(expr.env, expr.name, expr.at);
+      const imported = !!binding?.from;
+      if (binding?.from) {
+        const name = binding.name === '*' ? projection.pop() : binding.name;
+        const result = await findExport(resolve(unit, binding.from), name);
+        if (!result) return null;
+        ({ unit, binding } = result);
+      }
+      if (!binding?.expr) return null;
+      if (binding.expr.kind === 'map') mapUse = imported ? Infinity : expr.at;
+      expr = binding.expr;
+      if (!depth && unit === caller && expr.range && expr.kind !== 'map') bindings.push(expr.range);
+    } else if (expr.kind === 'call') {
+      if (!expr.callee || ++depth > 4) return null;
+      const { local, member } = expr.callee;
+      let fn = contractBinding(expr.env, local, expr.at);
+      if (fn?.from) {
+        const result = await findExport(resolve(unit, fn.from), importedName(fn, member));
+        if (!result) return null;
+        unit = result.unit;
+        fn = result.binding;
+      } else if (member) return null;
+      if (fn?.returns?.length !== 1) return null;
+      expr = fn.returns[0];
+    } else if (expr.kind === 'map') {
+      if (projection.length || expr.sets.length !== 1 || !expr.sets[0] || expr.sets[0].at >= mapUse) return null;
+      map = true;
+      expr = expr.sets[0];
+    } else if (expr.kind === 'object') {
+      if (projection.length) expr = expr.fields.get(projection.pop());
+      else return expr.range ? { unit, range: expr.range, bindings, map } : null;
+    } else return null;
+  }
+  return null;
+}
+
+async function collectSourceContracts({ root, paths, targetFiles, slices, symbols, entries, mentions, reserved, excluded, ig, maxBytes }) {
+  const stats = { scanned: 0, files: 0, ranges: 0, tokens: 0, mentions: 0, calls: 0, shapes: 0,
+    unresolved: 0, skipped_redacted: 0, skipped_budget: 0 };
+  const snapshots = new Map(targetFiles.map(file => [file.rel, file]));
+  const cache = new Map(), groups = [];
+  const modules = new Map(), focus = new Map();
+  const workspace = new Set(paths.map(pathKey));
+  for (const rel of paths.slice().sort()) {
+    const key = pathKey(rel);
+    if (JS_EXT.test(rel) && !isTestPath(rel) && validReferencePath(rel) && !reserved.has(key) && !excluded.has(key)) modules.set(key, rel);
+  }
+  const targets = new Map();
+  for (const file of targetFiles) {
+    if (!JS_EXT.test(file.rel) || isTestPath(file.rel)) continue;
+    const key = pathKey(file.rel), ranges = slices.get(file.rel);
+    const selected = symbols.has(file.rel) ? entries.get(file.abs)?.symbols : null;
+    const index = await sourceContractIndex(splitLogicalLines(file.safeText), file.rel, new Set(file.redactedLines)).catch(() => null);
+    if (!index) continue;
+    const names = ranges ? await contractExports(file.safeText, file.rel, ranges, selected).catch(() => new Set()) : null;
+    const eligible = [...index.exports].filter(([name, decl]) => decl && (!names || names.has(name)));
+    if (index.exports.size) focus.set(key, new Set(eligible.map(([name]) => name)));
+    targets.set(key, file.rel);
+  }
+  const lookup = new Map([...modules, ...targets]);
+  const resolve = (unit, spec) => {
+    const rel = importedTarget(unit.rel, spec, lookup, workspace);
+    return rel && pathKey(rel);
+  };
+  // Cheap negative filter only. A matching string is never proof of a binding.
+  const stems = [...focus.keys()].map(key => path.posix.basename(key).replace(JS_EXT, ''));
+  function snapshot(key) {
+    if (cache.has(key)) return cache.get(key);
+    if (stats.scanned >= 48 || !modules.has(key)) return null;
+    stats.scanned++;
+    const rel = modules.get(key);
+    cache.set(key, null);
+    try {
+      const source = readReference(root, rel, ig, Math.min(maxBytes, 256 * 1024));
+      if (source.redacted.size) excluded.add(key);
+      snapshots.set(rel, { ...source.file, ok: true, safeText: source.safeText, redacted: false });
+      const unit = { rel, key, source };
+      cache.set(key, unit);
+      return unit;
+    } catch {
+      excluded.add(key);
+      return null;
+    }
+  }
+  async function load(key) {
+    const unit = snapshot(key);
+    if (!unit) return null;
+    if (unit.index === undefined) {
+      unit.index = await sourceContractIndex(unit.source.lines, unit.rel, unit.source.redacted).catch(() => null);
+      if (!unit.index) excluded.add(key);
+    }
+    return unit.index ? unit : null;
+  }
+  function evidence(unit, range) {
+    return { rel: unit.rel, source: unit.source, range };
+  }
+  // Resolve explicit export lists only. A barrel must not make us guess which
+  // wildcard supplied a name, or turn an unlisted path into a file read.
+  async function findExport(key, name) {
+    const seen = new Set(), aliases = [];
+    for (let i = 0; key && name && i < 4; i++) {
+      const id = `${key}:${name}`;
+      if (seen.has(id) || reserved.has(key)) return null;
+      seen.add(id);
+      excluded.add(key);
+      const unit = await load(key);
+      const out = unit?.index.exports.get(name);
+      if (!out) return null;
+      const binding = out.from ? { from:out.from, name:out.local } : contractBinding(unit.index.top, out.local);
+      if (!binding) return null;
+      if (!binding.from) {
+        const range = binding.range;
+        if (range && out.range && (range[0] !== out.range[0] || range[1] !== out.range[1])) {
+          aliases.push(evidence(unit, out.range));
+        }
+        return { unit, binding, range, aliases };
+      }
+      if (out.range) aliases.push(evidence(unit, out.range));
+      key = resolve(unit, binding.from);
+      name = binding.name;
+    }
+    return null;
+  }
+  // Give explicit requests first claim on the shared 48-snapshot allowance.
+  for (const { key } of mentions) snapshot(key);
+  for (const { key, name } of mentions) {
+    const hit = await findExport(key, name);
+    if (!hit?.range) { stats.unresolved++; continue; }
+    const pieces = [evidence(hit.unit, hit.range), ...hit.aliases];
+    if (pieces.reduce((n, p) => n + p.range[1] - p.range[0] + 1, 0) > 10) {
+      stats.unresolved++;
+      continue;
+    }
+    groups.push({ rank: 0, pieces, mention: true });
+  }
+  if (!focus.size) return { groups, snapshots, stats };
+  const dirs = new Set([...targets.keys()].map(p => path.posix.dirname(p)));
+  const words = new Set(stems.flatMap(s => s.split(/[._-]/).filter(w => w.length >= 3)));
+  const ordered = [...modules].map(([key,rel]) => {
+    const stem = path.posix.basename(key).replace(JS_EXT, '');
+    const rank = 2 * Number(dirs.has(path.posix.dirname(key))) + Number(stem.split(/[._-]/).some(w => words.has(w)));
+    return { key, rel, rank };
+  }).sort((a,b) => b.rank - a.rank || byPath(a.rel, b.rel));
+  let remaining = 96;
+  for (const { key, rel } of ordered) {
+    const unit = snapshot(key);
+    if (!unit) continue;
+    const text = pathKey(unit.source.safeText);
+    if (!stems.some(stem => stem === 'index' || text.includes('/' + stem))) continue;
+    const caller = await load(key);
+    if (!caller) continue;
+    for (const call of caller.index.calls) {
+      const { local, member } = call.callee;
+      const binding = contractBinding(call.env, local, call.at);
+      if (!binding?.from) continue;
+      const target = resolve(caller, binding.from);
+      if (!focus.has(target)) continue;
+      // Fence callers before filtering for focus, line isolation and budget.
+      // Otherwise the ordinary reverse graph can undo the rejection.
+      excluded.add(caller.key);
+      const name = importedName(binding, member);
+      if (!focus.get(target).has(name)) continue;
+      if (!call.range || !remaining) { stats.unresolved++; continue; }
+      remaining--;
+      const site = evidence(caller, call.range);
+      if (touchesRedaction(caller.source,[call.range])) { stats.skipped_redacted++; continue; }
+      const callId = `${rel}:${call.at}`;
+      let proven = false;
+      for (const arg of call.args) {
+        if (!arg) continue;
+        const shape = await traceArgument(caller, arg, resolve, findExport);
+        if (!shape) continue;
+        const pieces = [site, ...shape.bindings.map(r => evidence(caller,r)), evidence(shape.unit,shape.range)];
+        groups.push({ rank: shape.map ? 1 : 2, target, callId, pieces, shape: true });
+        proven = true;
+      }
+      if (!proven) stats.unresolved++;
+      groups.push({ rank: 3, target, callId, pieces: [site] });
+    }
+  }
+  groups.sort((a,b) => a.rank-b.rank || byPath(a.pieces[0].rel,b.pieces[0].rel) ||
+    a.pieces[0].range[0]-b.pieces[0].range[0]);
+  return { groups, snapshots, stats };
+}
+
+function fitSourceContracts(contracts, prior, editable, baseTokens, tokenBudget, softWarnTokens, render) {
+  const { stats, groups } = contracts;
+  const limit = Math.min(600, Math.floor(tokenBudget * 0.06), tokenBudget - baseTokens, softWarnTokens - baseTokens,
+    MAX_REFERENCE_TOKENS - prior.tokens);
+  const calls = new Set(), shapes = new Set();
+  let selected = new Map(), items = [];
+  for (const group of groups) {
+    if (group.target && !editable.has(group.target)) continue;
+    if (group.rank === 3 && calls.has(group.callId)) continue;
+    const next = new Map(selected);
+    let blocked = false;
+    for (const { source, rel, range } of group.pieces) {
+      if (touchesRedaction(source,[range])) { blocked = true; break; }
+      const ranges = mergeLineRanges([...(next.get(rel)?.ranges || []), range]);
+      next.set(rel, { source, ranges });
+    }
+    if (blocked) { stats.skipped_redacted++; continue; }
+    const ranges = [...next.values()].reduce((sum,x) => sum+x.ranges.length,0);
+    if (limit <= 0 || next.size > 4 || ranges > 12 || next.size + prior.files > 32 || ranges + prior.ranges > 128 ||
+        [...next.values()].some(x => x.ranges.some(([a,b]) => b - a >= 12))) {
+      stats.skipped_budget++;
+      continue;
+    }
+    const trial = [...next.keys()].sort().map(rel => referenceItem(next.get(rel).source, next.get(rel).ranges));
+    if (trial.some(x => estimateTokens(x.body) > limit)) { stats.skipped_budget++; continue; }
+    if (trial.some(x => findInvalidXml10Char(x.file.rel) || findInvalidXml10Char(x.body))) continue;
+    const delta = estimateTokens(render(trial)) - baseTokens;
+    if (delta > limit) { stats.skipped_budget++; continue; }
+    selected = next;
+    items = trial;
+    stats.files = next.size;
+    stats.ranges = ranges;
+    stats.tokens = delta;
+    if (group.mention) stats.mentions++;
+    if (group.callId) calls.add(group.callId);
+    if (group.shape) {
+      const last = group.pieces.at(-1);
+      shapes.add(`${last.rel}:${last.range.join('-')}`);
+    }
+  }
+  stats.calls = calls.size;
+  stats.shapes = shapes.size;
+  return items;
 }
 
 function rankTestCases(ast, rel, modules, workspace, hint) {
@@ -1631,6 +1915,7 @@ export async function packContext(params = {}) {
   if (params.reference_slices !== undefined && (mode !== 'pack' || params.append_to_bundle_id !== undefined)) {
     rejectReference('MODE');
   }
+  const mentions = contractOptions(params, mode);
   const { include_test_contracts: withTests = false, test_hint: hint } = params;
   if (params.include_test_contracts !== undefined || hint !== undefined) {
     if (mode !== 'pack' || params.append_to_bundle_id !== undefined || typeof withTests !== 'boolean') {
@@ -2104,12 +2389,12 @@ export async function packContext(params = {}) {
   // The graph reads root alias configs independently of its file list.
   const reservedConfig = refs && ['tsconfig.json', 'jsconfig.json'].some(p => refs.excluded.has(p));
   const needGraph = !reservedConfig && (params.auto_deps !== false || includeRepoMap);
-  const listed = needGraph || withTests
+  const listed = needGraph || withTests || mentions
     ? await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 }) : null;
   const excluded = new Set(refs?.excluded.keys());
   const testPaths = [];
-  if (withTests) {
-    const reserved = new Set();
+  const reserved = new Set();
+  if (withTests || mentions) {
     function reserve(abs) {
       reserved.add(pathKey(toPosixRel(workspaceRoot, abs)));
       try { reserved.add(pathKey(toPosixRel(workspaceRoot, fs.realpathSync(abs)))); } catch {}
@@ -2119,17 +2404,22 @@ export async function packContext(params = {}) {
     // Partition before the scan cap: even unselected or failed tests cannot re-enter via the graph.
     for (const rel of listed.files.filter(isTestPath).sort()) {
       const key = pathKey(rel);
-      if (!excluded.has(key) && !reserved.has(key) && validReferencePath(rel)) testPaths.push(rel);
+      if (withTests && !excluded.has(key) && !reserved.has(key) && validReferencePath(rel)) testPaths.push(rel);
       excluded.add(key);
     }
   }
+  const contracts = mentions ? await collectSourceContracts({
+    root: workspaceRoot, paths: listed.files, targetFiles, slices: slicesMap, symbols: symbolSlicedFiles,
+    entries: targetEntries, mentions, reserved, excluded, ig, maxBytes,
+  }) : null;
   if (needGraph) {
     const maxAnalyzeFiles = 260;
-    const candidates = refs || withTests
+    const candidates = refs || withTests || contracts
       ? await referenceGraphFiles(listed.files, excluded, targetFiles, maxAnalyzeFiles)
       : listed.files;
     graph = await buildDependencyGraphAndRepoMap(workspaceRoot, candidates, {
       ...graphOptions, maxAnalyzeFiles,
+      snapshots: contracts?.snapshots,
       seedFiles: targetFiles.map((f) => f.rel),
     });
     if (params.auto_deps !== false && targetFiles.length > 0) {
@@ -2151,7 +2441,10 @@ export async function packContext(params = {}) {
   const skeletonSeen = new Set();
   for (const s of [...rawSkeletons, ...autoDeps]) {
     if (refs?.excluded.has(pathKey(s)) || (withTests && isTestPath(s) && !rawSkeletons.includes(s))) continue;
-    const readRes = readSafeSourceFile(workspaceRoot, s, ig, { rejectSymlinks: !!refs || (withTests && !rawSkeletons.includes(s)), maxBytes });
+    if (contracts && !rawSkeletons.includes(s) && excluded.has(pathKey(s))) continue;
+    const readRes = contracts?.snapshots.get(s) ?? readSafeSourceFile(workspaceRoot, s, ig, {
+      rejectSymlinks: !!refs || ((withTests || !!contracts) && !rawSkeletons.includes(s)), maxBytes,
+    });
     if (!readRes.ok) {
       if (rawSkeletons.includes(s)) warnings.push(readRes.warning);
       continue;
@@ -2442,6 +2735,20 @@ export async function packContext(params = {}) {
       publishedSkeletons = publishedSkeletons.concat(items);
     }
   }
+  if (contracts) {
+    const prior = { files: 0, ranges: 0, tokens: 0 };
+    for (const stats of [refs?.stats, testStats]) {
+      if (stats) for (const key of Object.keys(prior)) prior[key] += stats[key];
+    }
+    const editable = new Set(renderedTargets.filter(t => t.tier === 'editable').map(t => pathKey(t.file.rel)));
+    const render = items => rebuildBundleXml(renderedOutlines, publishedSkeletons.concat(items));
+    const items = fitSourceContracts(contracts, prior, editable, actualTokenCount, tokenBudget, softWarnTokens, render);
+    if (items.length) {
+      xml = render(items);
+      actualTokenCount = estimateTokens(xml);
+      publishedSkeletons = publishedSkeletons.concat(items);
+    }
+  }
   const { editFormat, mixed: mixedFormats } = formatSummary;
 
   if (actualTokenCount > softWarnTokens) {
@@ -2516,6 +2823,7 @@ export async function packContext(params = {}) {
     mode: 'pack',
     ...(refs && { reference_stats: refs.stats }),
     ...(testStats && { test_contract_stats: testStats }),
+    ...(contracts && { contract_stats: contracts.stats }),
     bundle_id: bundleId,
     bundle_path: bundlePath,
     token_count: actualTokenCount,

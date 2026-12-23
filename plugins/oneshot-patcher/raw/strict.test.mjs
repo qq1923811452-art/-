@@ -267,3 +267,84 @@ test('automatic test options reject incomplete, duplicate and misplaced flags wi
   }
   assert.deepEqual(fs.readdirSync(parent),before);
 });
+
+test('source contracts: bind keeps caller, provider and mentions out of Raw and Strict grants',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source,parent=path.dirname(f.plan);
+  const put=(rel,code)=>fs.writeFileSync(path.join(workspace,rel),code);
+  put('use.mjs',"import {n} from './value.js';\nimport {make} from './source.mjs';\nconst row = make();\nn(row);\n");
+  put('source.mjs',"export function make() {\n  return { sentinel: 42 };\n}\n");
+  put('modes.js','export const capability = false;\n');
+  put('note.js','// manual\n');
+  put('value.test.js',"import {n} from './value.js';\ntest('contract',()=>n());\n");
+  const out=await bind(workspace,parent,'--mention','modes.js:capability','--test-hint','contract','--ref','note.js:1-1',
+    '--with-contracts','--token-budget','12000','--with-tests','value.js:n');
+  const xml=fs.readFileSync(out.bundle,'utf8');
+  assert.equal(out.contract_stats.mentions,1);
+  assert.equal(out.contract_stats.shapes,1);
+  assert.equal(out.reference_stats.files,1);
+  assert.equal(out.test_contract_stats.cases,1);
+  assert.match(xml,/sentinel: 42/);
+  assert.match(xml,/const capability/);
+  const plan=JSON.parse(fs.readFileSync(out.plan,'utf8'));
+  assert.deepEqual(Object.keys(plan),['source']);
+  assert.deepEqual([...readMainGrants(xml,workspace).keys()],['value.js']);
+  const reply=f.reply.replace(f.source.id,out.bundle_id);
+  for (const rel of ['use.mjs','source.mjs','modes.js']) {
+    await assert.rejects(preflight(plan.source,Buffer.from(reply.replace('value.js',rel))),/read-only/);
+  }
+  assert.deepEqual(await verifyReplica(plan,Buffer.from(reply)),{stage:'APPLY',status:'STAGED_ONLY',changed:1});
+  const client=new Client({name:'strict-source',version:'1'},{capabilities:{}});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport(await hostConfig('stdio',out.plan,'--share-context')));
+  const view=await client.callTool({name:'read_context',arguments:{}});
+  assert.deepEqual(view.structuredContent.targets.map(item=>item.path),['value.js']);
+  assert.doesNotMatch(JSON.stringify(view),/use\.mjs|source\.mjs|modes\.js|sentinel|capability/);
+});
+
+test('source contracts: MCP accepts canonical export mentions and rejects malformed requests',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source;
+  fs.writeFileSync(path.join(workspace,'flags.js'),'export const $mode = false;\n');
+  const client=new Client({name:'contract-test',version:'1'},{capabilities:{}});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport({
+    command:process.execPath,
+    args:[fileURLToPath(new URL('../server/index.mjs',import.meta.url))],
+    env:{...process.env,PLUGIN_DATA_DIR:path.join(path.dirname(f.plan),'data-c1')},
+  }));
+  const tool=(await client.listTools()).tools.find(t=>t.name==='pack_context');
+  const props=tool.inputSchema.properties;
+  assert.equal(props.include_contracts.type,'boolean');
+  assert.equal(props.mentioned_refs.maxItems,8);
+  const call=options=>client.callTool({name:'pack_context',arguments:{
+    workspace_root:workspace,targets:['value.js:n'],auto_deps:false,skip_repo_map:true,...options,
+  }});
+  const valid='flags.js:$mode';
+  const good=await call({include_contracts:true,mentioned_refs:[valid]});
+  assert.ok(!good.isError);
+  assert.equal(good.structuredContent.contract_stats.mentions,1);
+  for (const options of [
+    {include_contracts:'true'},{mentioned_refs:[valid]},{mode:'discover',include_contracts:false},
+    ...[[],[valid,valid],['bad.test.ts:t'],['../NO_ECHO.js:x'],['a.js:x()'],Array(9).fill(valid)]
+      .map(mentioned_refs=>({include_contracts:true,mentioned_refs})),
+  ]) {
+    const res=await call(options);
+    assert.equal(res.isError,true);
+    assert.doesNotMatch(JSON.stringify(res),/NO_ECHO/);
+  }
+});
+
+test('source contracts: invalid CLI combinations never echo input or leave a plan',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source,parent=path.dirname(f.plan),before=fs.readdirSync(parent);
+  for (const args of [['--mention','a.js:n','value.js'],['--with-contracts','--mention'],['value.js','--with-contracts'],
+    ['--with-contracts','--with-contracts','value.js'],['--with-contracts','--mention','a.js:n','--mention','a.js:n','value.js'],
+    ['--with-contracts','--mention=bad','value.js']]) await assert.rejects(bind(workspace,parent,...args));
+  const cli=fileURLToPath(new URL('./bind.mjs',import.meta.url));
+  const r=spawnSync(process.execPath,[cli,workspace,parent,'--with-contracts','--mention','../HIDDEN_HINT.js:unsafe','value.js'],{encoding:'utf8'});
+  assert.equal(r.status,1);
+  assert.equal(r.stdout,'');
+  assert.doesNotMatch(r.stderr,/HIDDEN_HINT|unsafe/);
+  assert.deepEqual(fs.readdirSync(parent),before);
+});
