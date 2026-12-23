@@ -31,6 +31,8 @@ import {
   analyzeFileAst,
   buildDependencyGraphAndRepoMap,
   detectLanguage,
+  contractExports,
+  extractTestContracts,
   findSymbolLineRange,
   foldToSkeleton,
 } from './treesitter.mjs';
@@ -407,6 +409,12 @@ function rejectReference(reason) {
   throw Object.assign(new Error(`reference_slices: ${reason}`), { code: `REF_${reason}` });
 }
 
+function validReferencePath(rel) {
+  return rel.length <= 512 && rel.isWellFormed() && !/[:\\*?"<>|\p{Cc}]/u.test(rel) &&
+    rel !== 'constructor' && rel !== 'prototype' &&
+    rel.split('/').every(p => p && !p.startsWith('.') && !/[. ]$/.test(p) && p !== '__proto__' && !DEVICE_NAME.test(p));
+}
+
 // Validate the complete request before opening any reference. Never reuse editable slices.
 function parseReferences(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -417,11 +425,7 @@ function parseReferences(input) {
   const specs = new Map();
   let requested = 0;
   for (const rel of paths.sort()) {
-    if (rel.length > 512 || !rel.isWellFormed() || /[:\\*?"<>|\p{Cc}]/u.test(rel) ||
-        rel === 'constructor' || rel === 'prototype' ||
-        rel.split('/').some(p => !p || p.startsWith('.') || /[. ]$/.test(p) || p === '__proto__' || DEVICE_NAME.test(p))) {
-      rejectReference('PATH');
-    }
+    if (!validReferencePath(rel)) rejectReference('PATH');
     const key = pathKey(rel);
     if (specs.has(key)) rejectReference('CONFLICT');
     const raw = Object.getOwnPropertyDescriptor(input, rel).value;
@@ -439,6 +443,35 @@ function parseReferences(input) {
   return specs;
 }
 
+function readReference(root, rel, ig, maxBytes) {
+  let source;
+  try {
+    source = readSafeSourceFile(root, rel, ig, { reference: true, maxBytes });
+  } catch {
+    rejectReference('UNSAFE');
+  }
+  if (source.code === 'OVERSIZED') rejectReference('OVERSIZED');
+  if (!source.ok || source.rel !== rel || /\r(?!\n)/.test(source.safeText)) rejectReference('UNSAFE');
+  const lines = splitLogicalLines(source.safeText);
+  if (lines.length !== source.lineCount) rejectReference('UNSAFE');
+  if (source.redacted && !source.redactedLines.length) rejectReference('REDACTED');
+  const file = { rel, sha256: source.sha256, lineCount: source.lineCount };
+  return { file, lines, redacted: new Set(source.redactedLines) };
+}
+
+function referenceItem({ file, lines }, ranges) {
+  const body = ranges.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join('\n// ... [slice gap] ...\n');
+  return { file, body, rangeAttr: ` ranges="${formatRequestedRanges(ranges)}"` };
+}
+
+function touchesRedaction(source, ranges) {
+  if (!source.redacted.size) return false;
+  for (const [a, b] of ranges) {
+    for (let i = a; i <= b; i++) if (source.redacted.has(i)) return true;
+  }
+  return false;
+}
+
 function prepareReferences(root, specs, targets, skeletons, ig, maxBytes) {
   const conflicts = abs => specs.has(pathKey(toPosixRel(root, abs)));
   function reserve(abs) {
@@ -450,31 +483,190 @@ function prepareReferences(root, specs, targets, skeletons, ig, maxBytes) {
   const items = [];
   const stats = { files: specs.size, ranges: 0, tokens: 0, outside_redacted_files: 0 };
   for (const { rel, ranges } of specs.values()) {
-    let source;
-    try {
-      source = readSafeSourceFile(root, rel, ig, { reference: true, maxBytes });
-    } catch {
-      rejectReference('UNSAFE');
-    }
-    if (source.code === 'OVERSIZED') rejectReference('OVERSIZED');
-    if (!source.ok || source.rel !== rel || /\r(?!\n)/.test(source.safeText)) rejectReference('UNSAFE');
-    if (ranges.at(-1)[1] > source.lineCount) rejectReference('RANGE');
-    if (source.redacted) {
-      if (!source.redactedLines.length || source.redactedLines.some(n => ranges.some(([a, b]) => a <= n && n <= b))) {
-        rejectReference('REDACTED');
-      }
-      stats.outside_redacted_files++;
-    }
-    const lines = splitLogicalLines(source.safeText);
-    if (lines.length !== source.lineCount) rejectReference('UNSAFE');
-    const body = ranges.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join('\n// ... [slice gap] ...\n');
-    if (estimateTokens(body) > MAX_REFERENCE_TOKENS) rejectReference('TOKEN_LIMIT');
-    // Never carry hidden line numbers or the full source into the XML renderer.
-    const file = { rel, sha256: source.sha256, lineCount: source.lineCount };
-    items.push({ file, body, rangeAttr: ` ranges="${formatRequestedRanges(ranges)}"` });
+    const source = readReference(root, rel, ig, maxBytes);
+    if (ranges.at(-1)[1] > source.file.lineCount) rejectReference('RANGE');
+    if (touchesRedaction(source, ranges)) rejectReference('REDACTED');
+    if (source.redacted.size) stats.outside_redacted_files++;
+    const item = referenceItem(source, ranges);
+    if (estimateTokens(item.body) > MAX_REFERENCE_TOKENS) rejectReference('TOKEN_LIMIT');
+    items.push(item);
     stats.ranges += ranges.length;
   }
   return { items, excluded: specs, stats };
+}
+
+const JS_EXT = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
+const isTestPath = rel => JS_EXT.test(rel) &&
+  (/\.(?:test|spec)$/i.test(rel.replace(JS_EXT, '')) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(rel));
+const byPath = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+async function contractFocus(targets, symbolFiles, entries) {
+  const modules = new Map();
+  for (const { file, editableRanges, tier } of targets) {
+    if (tier !== 'editable' || !JS_EXT.test(file.rel)) continue;
+    const visible = editableRanges ? sliceTextByRanges(file.safeText, editableRanges).map(s => s.text).join('\n') : file.safeText;
+    const words = new Set(visible.match(/[A-Za-z_$][\w$]{4,}/g));
+    const symbols = symbolFiles.has(file.rel) ? entries.get(file.abs)?.symbols : null;
+    let names = null;
+    if (editableRanges) {
+      names = await contractExports(file.safeText, file.rel, editableRanges, symbols).catch(() => new Set(symbols));
+    }
+    modules.set(pathKey(file.rel), { names, words });
+  }
+  return modules;
+}
+
+const TEST_EXTENSIONS = ['.js', '.ts', '.tsx', '.jsx', '.mjs', '.cjs', '.mts', '.cts'];
+const SOURCE_EXTENSIONS = new Map([['.js', ['.ts', '.tsx']], ['.jsx', ['.tsx']], ['.mjs', ['.mts']], ['.cjs', ['.cts']]]);
+
+// Resolve against the enumerated workspace, not just targets: an existing .js
+// sibling must win over the corresponding TypeScript fallback.
+function importedTarget(rel, spec, modules, workspace) {
+  if (!/^\.\.?(?:\/|$)/.test(spec)) return;
+  const joined = path.posix.join(path.posix.dirname(rel), spec.split(/[?#]/)[0]).replace(/\/+$/, '');
+  if (joined === '..' || joined.startsWith('../')) return;
+  const ext = path.posix.extname(joined);
+  const candidates = [joined];
+  if (JS_EXT.test(joined)) {
+    for (const suffix of SOURCE_EXTENSIONS.get(ext) || []) candidates.push(joined.slice(0, -ext.length) + suffix);
+  } else {
+    for (const base of [joined, path.posix.join(joined, 'index')]) {
+      for (const suffix of TEST_EXTENSIONS) candidates.push(base + suffix);
+    }
+  }
+  for (const candidate of candidates) {
+    const key = pathKey(candidate);
+    if (modules.has(key) || workspace.has(key)) return modules.get(key);
+  }
+}
+
+function rankTestCases(ast, rel, modules, workspace, hint) {
+  function resolve(imports) {
+    const map = new Map();
+    for (const { from, local, name } of imports) {
+      map.set(local, { name, target: importedTarget(rel, from, modules, workspace) });
+    }
+    return map;
+  }
+  const top = resolve(ast.imports);
+  function usage(block) {
+    const local = resolve(block.bindings);
+    let hit = false, other = false, passed = false;
+    for (const call of [...block.calls, ...block.passed]) {
+      const [base, member] = call.split('.');
+      const binding = local.get(base) || top.get(base);
+      if (!binding?.target) continue;
+      const { name, target } = binding;
+      if (target.names && !target.names.has(name === '*' ? member || 'default' : name)) other = true;
+      else if (block.calls.has(call)) hit = true;
+      else passed = true;
+    }
+    return { hit, other, passed };
+  }
+  const imported = new Set([...top.values()].map(b => b.target).filter(Boolean));
+  const helperHits = new Map();
+  const ranked = [];
+  for (const c of ast.cases) {
+    const helpers = [];
+    for (const call of new Set([...c.calls, ...c.passed])) {
+      const helper = c.helpers.get(call);
+      if (!helper) continue;
+      if (!helperHits.has(helper)) helperHits.set(helper, usage(helper).hit);
+      if (helperHits.get(helper)) helpers.push(helper);
+    }
+    if (helpers.some(h => !h.range) || helpers.length > 4) continue;
+    const { hit: direct, other, passed } = usage(c);
+    const named = hint && c.title.toLowerCase().includes(hint);
+    // Allow wrapper tests with distinctive assertion literals even for an internal slice.
+    // Count two different status codes as stronger evidence than ordinary shared words.
+    let overlap = 0;
+    for (const target of imported) {
+      let hits = 0, codes = 0;
+      for (const word of c.evidence) {
+        if (!target.words.has(word) || /^(?:const|export|function|return|import|async|await|throw|false|undefined|string)$/.test(word)) continue;
+        hits++;
+        if (/^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(word)) codes++;
+      }
+      overlap = Math.max(overlap, hits + Number(codes >= 2));
+    }
+    const indirect = imported.size && c.assertions && (overlap >= 3 || (named && !other));
+    if (!direct && !helpers.length && !passed && !indirect) continue;
+    const score = (named ? 200 : 0) + (direct ? 36 : helpers.length ? 32 : passed ? 16 : 0) +
+      6 * Math.min(overlap, 5) + 2 * Math.min(c.assertions, 10) + (c.mocks ? 28 : 0);
+    ranked.push({ score, line: c.range[0], ranges: [c.range, ...helpers.map(h => h.range)] });
+  }
+  return ranked;
+}
+
+async function collectTestContracts(root, paths, modules, workspace, hint, ig, maxBytes, stats) {
+  const ranked = [];
+  if (!modules.size) return ranked;
+  const keys = [...modules.keys()];
+  const stems = new Set(keys.map(name => path.posix.basename(name).replace(JS_EXT, '')));
+  const dirs = new Set(keys.map(name => path.posix.dirname(name)));
+  const words = new Set([...stems].flatMap(s => s.split(/[._-]/).filter(w => w.length >= 3)));
+  const affinity = rel => {
+    const stem = pathKey(rel.replace(JS_EXT, '').replace(/\.(test|spec)$/i, ''));
+    const base = path.posix.basename(stem);
+    const similar = stems.has(base) ? 4 : base.split(/[._-]/).some(s => words.has(s)) ? 2 : 0;
+    return similar + Number(dirs.has(path.posix.dirname(stem)));
+  };
+  paths.sort((a, b) => affinity(b) - affinity(a) || byPath(a, b));
+  for (const rel of paths.slice(0, 32)) {
+    stats.scanned++;
+    try {
+      const source = readReference(root, rel, ig, Math.min(maxBytes, 256 * 1024));
+      const ast = await extractTestContracts(source.lines.join('\n'), rel, [...source.redacted]);
+      if (!ast) continue;
+      for (const candidate of rankTestCases(ast, rel, modules, workspace, hint)) {
+        if (touchesRedaction(source, candidate.ranges)) {
+          stats.skipped_redacted++;
+          continue;
+        }
+        ranked.push({ ...candidate, source, rel });
+      }
+    } catch {
+      // Optional unreadable, unsafe or unparseable candidates are never retried as skeletons.
+    }
+  }
+  return ranked.sort((a, b) => b.score - a.score || byPath(a.rel, b.rel) || a.line - b.line);
+}
+
+// Price whole cases against the exact final XML. A failed trial must leave no partial helper.
+function fitTestContracts(ranked, stats, refs, tokenBudget, softWarnTokens, baseTokens, render) {
+  const manual = refs?.stats;
+  const limit = Math.min(Math.floor(tokenBudget * 0.12), MAX_REFERENCE_TOKENS - (manual?.tokens || 0),
+    tokenBudget - baseTokens, softWarnTokens - baseTokens);
+  const selected = new Map();
+  for (const { source, rel, ranges } of ranked) {
+    const prev = selected.get(rel);
+    if (prev?.cases >= 3 || (!prev && selected.size >= 3)) continue;
+    const merged = mergeLineRanges((prev?.ranges || []).concat(ranges));
+    const count = stats.ranges + merged.length - (prev?.ranges.length || 0);
+    if (limit <= 0 || (!prev && selected.size + (manual?.files || 0) >= 32) || count + (manual?.ranges || 0) > 128) {
+      stats.skipped_budget++;
+      continue;
+    }
+    const item = referenceItem(source, merged);
+    if (findInvalidXml10Char(item.body) || findInvalidXml10Char(rel)) continue;
+    if (estimateTokens(item.body) > limit) {
+      stats.skipped_budget++;
+      continue;
+    }
+    const trial = new Map(selected);
+    trial.set(rel, { item, ranges: merged, cases: (prev?.cases || 0) + 1 });
+    const tokens = estimateTokens(render([...trial.values()].map(v => v.item))) - baseTokens;
+    if (tokens > limit) {
+      stats.skipped_budget++;
+      continue;
+    }
+    selected.set(rel, trial.get(rel));
+    stats.files = selected.size;
+    stats.cases++;
+    stats.ranges = count;
+    stats.tokens = tokens;
+  }
+  return [...selected.values()].map(v => v.item).sort((a,b) => byPath(a.file.rel, b.file.rel));
 }
 
 // Above the analysis cap the graph issues a workspace-wide search outside its file list.
@@ -1439,6 +1631,16 @@ export async function packContext(params = {}) {
   if (params.reference_slices !== undefined && (mode !== 'pack' || params.append_to_bundle_id !== undefined)) {
     rejectReference('MODE');
   }
+  const { include_test_contracts: withTests = false, test_hint: hint } = params;
+  if (params.include_test_contracts !== undefined || hint !== undefined) {
+    if (mode !== 'pack' || params.append_to_bundle_id !== undefined || typeof withTests !== 'boolean') {
+      throw new Error('include_test_contracts requires a boolean in pack mode');
+    }
+    if (hint !== undefined && (!withTests || typeof hint !== 'string' || !hint.trim() ||
+        hint.length > 160 || !hint.isWellFormed() || /[\p{Cc}\u2028\u2029]/u.test(hint))) {
+      throw Object.assign(new Error('Invalid test_hint or missing include_test_contracts'), { code: 'TEST_CONTRACT_HINT' });
+    }
+  }
   // Bind pack/append_delta permanently to the canonical physical directory (H02);
   // keep resolved display path in discover mode for host/UI compatibility.
   const workspaceRoot = mode === 'discover' ? displayWorkspaceRoot : canonicalWorkspaceRoot;
@@ -1901,11 +2103,30 @@ export async function packContext(params = {}) {
   let autoDeps = [];
   // The graph reads root alias configs independently of its file list.
   const reservedConfig = refs && ['tsconfig.json', 'jsconfig.json'].some(p => refs.excluded.has(p));
-  if (!reservedConfig && (params.auto_deps !== false || includeRepoMap)) {
-    const listed = await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 });
+  const needGraph = !reservedConfig && (params.auto_deps !== false || includeRepoMap);
+  const listed = needGraph || withTests
+    ? await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 }) : null;
+  const excluded = new Set(refs?.excluded.keys());
+  const testPaths = [];
+  if (withTests) {
+    const reserved = new Set();
+    function reserve(abs) {
+      reserved.add(pathKey(toPosixRel(workspaceRoot, abs)));
+      try { reserved.add(pathKey(toPosixRel(workspaceRoot, fs.realpathSync(abs)))); } catch {}
+    }
+    for (const abs of targetEntries.keys()) reserve(abs);
+    for (const name of rawSkeletons) reserve(resolveInsideWorkspace(workspaceRoot, name));
+    // Partition before the scan cap: even unselected or failed tests cannot re-enter via the graph.
+    for (const rel of listed.files.filter(isTestPath).sort()) {
+      const key = pathKey(rel);
+      if (!excluded.has(key) && !reserved.has(key) && validReferencePath(rel)) testPaths.push(rel);
+      excluded.add(key);
+    }
+  }
+  if (needGraph) {
     const maxAnalyzeFiles = 260;
-    const candidates = refs
-      ? await referenceGraphFiles(listed.files, refs.excluded, targetFiles, maxAnalyzeFiles)
+    const candidates = refs || withTests
+      ? await referenceGraphFiles(listed.files, excluded, targetFiles, maxAnalyzeFiles)
       : listed.files;
     graph = await buildDependencyGraphAndRepoMap(workspaceRoot, candidates, {
       ...graphOptions, maxAnalyzeFiles,
@@ -1929,8 +2150,8 @@ export async function packContext(params = {}) {
   const skeletonFiles = [];
   const skeletonSeen = new Set();
   for (const s of [...rawSkeletons, ...autoDeps]) {
-    if (refs?.excluded.has(pathKey(s))) continue;
-    const readRes = readSafeSourceFile(workspaceRoot, s, ig, { rejectSymlinks: !!refs, maxBytes });
+    if (refs?.excluded.has(pathKey(s)) || (withTests && isTestPath(s) && !rawSkeletons.includes(s))) continue;
+    const readRes = readSafeSourceFile(workspaceRoot, s, ig, { rejectSymlinks: !!refs || (withTests && !rawSkeletons.includes(s)), maxBytes });
     if (!readRes.ok) {
       if (rawSkeletons.includes(s)) warnings.push(readRes.warning);
       continue;
@@ -2202,9 +2423,25 @@ export async function packContext(params = {}) {
     if (tokensWithOutlines <= hardCapTokens) {
       xml = xmlWithOutlines;
       actualTokenCount = tokensWithOutlines;
+    } else {
+      renderedOutlines.length = 0;
     }
   }
 
+  let testStats;
+  if (withTests) {
+    testStats = { scanned: 0, files: 0, cases: 0, ranges: 0, tokens: 0, skipped_redacted: 0, skipped_budget: 0 };
+    const focus = await contractFocus(renderedTargets, symbolSlicedFiles, targetEntries);
+    const workspace = new Set(listed.files.map(pathKey));
+    const ranked = await collectTestContracts(workspaceRoot, testPaths, focus, workspace, hint?.trim().toLowerCase(), ig, maxBytes, testStats);
+    const render = items => rebuildBundleXml(renderedOutlines, publishedSkeletons.concat(items));
+    const items = fitTestContracts(ranked, testStats, refs, tokenBudget, softWarnTokens, actualTokenCount, render);
+    if (items.length) {
+      xml = render(items);
+      actualTokenCount = estimateTokens(xml);
+      publishedSkeletons = publishedSkeletons.concat(items);
+    }
+  }
   const { editFormat, mixed: mixedFormats } = formatSummary;
 
   if (actualTokenCount > softWarnTokens) {
@@ -2278,6 +2515,7 @@ export async function packContext(params = {}) {
   return {
     mode: 'pack',
     ...(refs && { reference_stats: refs.stats }),
+    ...(testStats && { test_contract_stats: testStats }),
     bundle_id: bundleId,
     bundle_path: bundlePath,
     token_count: actualTokenCount,

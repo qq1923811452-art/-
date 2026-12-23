@@ -318,6 +318,228 @@ export async function parseSource(source, filePath) {
   return parsed && { tree: parsed.trees[0], langName: parsed.langName, parser: NOOP_PARSER_HANDLE };
 }
 
+// Resolve the exported names that intersect a manual slice. An explicit symbol is
+// stricter than its padded display range; an internal slice may have no public name.
+export async function contractExports(source, filePath, ranges, symbols) {
+  const names = new Set(symbols);
+  const parsed = await parseSource(normalizeToLf(source), filePath);
+  if (!parsed) return names;
+  try {
+    const declarations = new Map();
+    const visible = node => {
+      const start = node.startPosition.row + 1, end = node.endPosition.row + 1;
+      return ranges.some(([a, b]) => start <= b && end >= a);
+    };
+    const statements = parsed.tree.rootNode.namedChildren;
+    for (const stmt of statements) {
+      const decl = stmt.childForFieldName('declaration') || stmt;
+      const name = decl.childForFieldName('name');
+      if (name) declarations.set(name.text, stmt);
+      for (const part of decl.namedChildren) {
+        if (part.type === 'variable_declarator') declarations.set(part.childForFieldName('name').text, part);
+      }
+    }
+    function add(local, exported, node) {
+      const matches = symbols ? symbols.has(local) || symbols.has(exported)
+        : visible(node) || (declarations.has(local) && visible(declarations.get(local)));
+      if (matches) names.add(exported);
+    }
+    for (const stmt of statements) {
+      if (stmt.type === 'export_statement') {
+        const decl = stmt.childForFieldName('declaration');
+        const name = decl?.childForFieldName('name')?.text || stmt.childForFieldName('value')?.text;
+        if (stmt.children.some(c => c.type === 'default')) add(name, 'default', stmt);
+        else if (name) add(name, name, stmt);
+        for (const part of decl?.namedChildren || []) {
+          if (part.type !== 'variable_declarator') continue;
+          const local = part.childForFieldName('name').text;
+          add(local, local, part);
+        }
+        const clause = stmt.namedChildren.find(c => c.type === 'export_clause');
+        for (const item of clause?.namedChildren || []) {
+          const local = item.childForFieldName('name')?.text;
+          if (local) add(local, item.childForFieldName('alias')?.text || local, item);
+        }
+      } else if (stmt.firstNamedChild?.type === 'assignment_expression') {
+        const expr = stmt.firstNamedChild, right = expr.childForFieldName('right');
+        const out = /^(?:module\.exports|exports)(?:\.([\w$]+))?$/.exec(expr.childForFieldName('left').text);
+        if (!out) continue;
+        if (right.type === 'object' && !out[1]) {
+          for (const item of right.namedChildren) {
+            if (item.type === 'shorthand_property_identifier') add(item.text, item.text, item);
+            if (item.type === 'pair') add(item.childForFieldName('value').text, item.childForFieldName('key').text, item);
+          }
+        } else add(right.childForFieldName('name')?.text || right.text, out[1] || 'default', stmt);
+      }
+    }
+    return names;
+  } finally {
+    parsed.tree.delete();
+  }
+}
+
+// Collect data, not live tree nodes. Only descend into suites, never into fixture strings
+// or arbitrary callbacks that happen to contain a test-shaped call.
+export async function extractTestContracts(source, filePath, redactedLines) {
+  const text = normalizeToLf(source);
+  const parsed = await parseSource(text, filePath);
+  if (!parsed) return null;
+  try {
+    const root = parsed.tree.rootNode;
+    // A masked multiline fixture can break another test's syntax. Accept only
+    // errors confined to masked rows, never the damaged test or helper itself.
+    if (root.hasError) {
+      const masked = new Set(redactedLines), pending = [root];
+      if (!masked.size) return null;
+      while (pending.length) {
+        const node = pending.pop();
+        if (node.isMissing || node.type === 'ERROR') {
+          for (let i = node.startPosition.row; i <= node.endPosition.row; i++) if (!masked.has(i + 1)) return null;
+        } else {
+          for (const child of node.children) if (child.hasError || child.isMissing) pending.push(child);
+        }
+      }
+    }
+    const lines = text.split('\n');
+    const imports = [], cases = [];
+    const field = (n, name) => n?.childForFieldName(name);
+    const callback = n => n?.type === 'arrow_function' || n?.type === 'function_expression';
+    const literal = n => n?.type === 'string' ||
+      (n?.type === 'template_string' && !n.namedChildren.some(c => c.type === 'template_substitution'));
+    function unwrap(n) {
+      while (n && ['await_expression', 'as_expression', 'non_null_expression', 'parenthesized_expression'].includes(n.type)) {
+        n = n.firstNamedChild;
+      }
+      return n;
+    }
+    function span(n, limit) {
+      const a = n.startPosition, b = n.endPosition;
+      if (b.row - a.row >= limit || lines[a.row].slice(0, a.column).trim()) return null;
+      const tail = lines[b.row].slice(b.column).trimStart();
+      if (tail && !tail.startsWith('//')) return null;
+      return [a.row + 1, b.row + 1];
+    }
+    function requireBindings(decl, out) {
+      const id = field(decl, 'name');
+      let value = unwrap(field(decl, 'value')), property;
+      if (value?.type === 'member_expression') {
+        property = field(value, 'property').text;
+        value = unwrap(field(value, 'object'));
+      }
+      if (value?.type !== 'call_expression' || !['require','import'].includes(field(value, 'function')?.text)) return;
+      const src = field(value, 'arguments')?.firstNamedChild;
+      if (!literal(src)) return;
+      const from = stripOuterQuotes(src.text);
+      if (id.type === 'identifier') out.push({ from, local: id.text, name: property || '*' });
+      if (id.type === 'object_pattern' && !property) {
+        for (const item of id.namedChildren) {
+          if (item.type === 'pair_pattern') out.push({ from, local: field(item, 'value').text, name: field(item, 'key').text });
+          if (item.type === 'shorthand_property_identifier_pattern') out.push({ from, local: item.text, name: item.text });
+        }
+      }
+    }
+    function facts(body) {
+      const calls = new Set(), evidence = new Set(), passed = new Set();
+      const local = new Set(), bindings = [];
+      for (const decl of body.descendantsOfType(['variable_declarator', 'function_declaration'])) {
+        const name = field(decl, 'name');
+        if (name?.type === 'identifier') local.add(name.text);
+        if (name?.type === 'object_pattern') {
+          for (const item of name.namedChildren) local.add((field(item, 'value') || item).text);
+        }
+        if (decl.type === 'variable_declarator') requireBindings(decl, bindings);
+      }
+      for (const param of field(body, 'parameters')?.namedChildren || []) {
+        local.add((field(param, 'pattern') || param).text);
+      }
+      if (field(body, 'parameter')) local.add(field(body, 'parameter').text);
+      const imported = new Set(bindings.map(b => b.local));
+      const external = name => !local.has(name) || imported.has(name);
+      let assertions = 0, mocks = 0;
+      for (const call of body.descendantsOfType(['call_expression', 'new_expression'])) {
+        const fn = unwrap(field(call, 'function') || field(call, 'constructor'));
+        if (!fn || fn.endIndex - fn.startIndex > 256) continue;
+        const name = fn.text.replace(/\?\./g, '.').replace(/\s/g, '');
+        const base = name.split('.')[0];
+        if (external(base)) calls.add(name);
+        if (/(?:^|\.)(?:mock|spyOn|stub|mockImplementation)(?:\.|$)/.test(name)) mocks++;
+        if (!/^(?:assert|expect)(?:\.|\(|$)/.test(name)) continue;
+        assertions++;
+        for (const arg of field(call, 'arguments')?.namedChildren || []) {
+          if (arg.type === 'identifier' && external(arg.text)) passed.add(arg.text);
+          if (arg.type !== 'regex' && arg.type !== 'string') continue;
+          for (const word of arg.text.match(/[a-zA-Z_$][\w$]{4,}/g) || []) evidence.add(word);
+        }
+      }
+      return { calls, passed, evidence, assertions, mocks, bindings };
+    }
+    function bind(src, local, name) {
+      if (src?.type === 'string' && local) imports.push({ from: stripOuterQuotes(src.text), local, name });
+    }
+    for (const stmt of root.namedChildren) {
+      if (stmt.hasError) continue;
+      if (stmt.type === 'import_statement') {
+        if (stmt.children.some(c => c.type === 'type')) continue;
+        const src = field(stmt, 'source');
+        const clause = stmt.namedChildren.find(c => c.type === 'import_clause');
+        for (const part of clause?.namedChildren || []) {
+          if (part.type === 'identifier') bind(src, part.text, 'default');
+          if (part.type === 'namespace_import') bind(src, part.lastNamedChild.text, '*');
+          if (part.type === 'named_imports') {
+            for (const item of part.namedChildren) {
+              if (item.firstChild?.type === 'type') continue;
+              const name = field(item, 'name')?.text;
+              if (name) bind(src, field(item, 'alias')?.text || name, name);
+            }
+          }
+        }
+      } else if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
+        for (const decl of stmt.namedChildren) if (decl.type === 'variable_declarator') requireBindings(decl, imports);
+      }
+    }
+    function visit(block, depth, inherited, prefix) {
+      if (depth > 12 || !block) return;
+      const helpers = new Map(inherited), stmts = block.namedChildren;
+      for (const stmt of stmts) {
+        if (stmt.hasError) continue;
+        const decl = stmt.type === 'function_declaration' ? stmt :
+          stmt.namedChildCount === 1 && stmt.firstNamedChild?.type === 'variable_declarator' ? stmt.firstNamedChild : null;
+        const name = field(decl, 'name');
+        if (name?.type !== 'identifier') continue;
+        const fn = decl === stmt ? stmt : unwrap(field(decl, 'value'));
+        if (decl === stmt || callback(fn)) helpers.set(name.text, { range: span(stmt, 40), ...facts(fn) });
+      }
+      for (const stmt of stmts) {
+        if (stmt.type !== 'expression_statement') continue;
+        const call = unwrap(stmt.firstNamedChild);
+        if (call?.type !== 'call_expression') continue;
+        const name = field(call, 'function')?.text;
+        if (!/^(?:describe|test\.describe|suite|it|test)(?:\.only)?$/.test(name)) continue;
+        const args = field(call, 'arguments').namedChildren.filter(n => n.type !== 'comment');
+        const fn = args.find(callback);
+        if (!literal(args[0]) || !fn || args.length > 3) continue;
+        if (args[1]?.type === 'object' && args[1].namedChildren.some(option =>
+          /^(skip|todo)$/.test(stripOuterQuotes((field(option, 'key') || option).text)) &&
+          field(option, 'value')?.type !== 'false')) continue;
+        const title = prefix + stripOuterQuotes(args[0].text);
+        if (/^(?:describe|test\.describe|suite)/.test(name)) {
+          const body = field(fn, 'body');
+          if (body?.type === 'statement_block' && !body.lastChild?.isMissing) {
+            visit(body, depth + 1, helpers, title + ' ');
+          }
+        } else if (!stmt.hasError) {
+          const range = span(stmt, 120);
+          if (range) cases.push({ title, range, helpers, ...facts(fn) });
+        }
+      }
+    }
+    visit(root, 0, null, '');
+    return { imports, cases };
+  } finally {
+    parsed.tree.delete();
+  }
+}
+
 function findDirectBodyChild(node) {
   for (let i = 0; i < node.namedChildCount; i++) {
     const child = node.namedChild(i);

@@ -226,3 +226,44 @@ test('bind CLI exposes only a fixed reason for a refused reference',async t=>{
   for (const text of [workspace,parent,'sensitive.js',secret]) assert.ok(!out.stderr.includes(text));
   assert.deepEqual(fs.readdirSync(parent),before);
 });
+
+test('automatic tests are evidence only, including through the CLI and Strict sharing',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source, parent=path.dirname(f.plan);
+  const rel='value.test.mjs';
+  fs.writeFileSync(path.join(workspace,rel),"import {n} from './value.js';\ntest('ONLY_EVIDENCE', () => assert.equal(n(),1));\n");
+  fs.writeFileSync(path.join(workspace,'note.js'),'// manual\n');
+  const cmd=fileURLToPath(new URL('./bind.mjs',import.meta.url));
+  const res=spawnSync(process.execPath,[cmd,workspace,parent,'--test-hint','ONLY','--ref','note.js:1-1',
+    '--with-tests','--token-budget','12000','value.js:n'],{encoding:'utf8'});
+  assert.equal(res.status,0,res.stderr);
+  const out=JSON.parse(res.stdout);
+  assert.equal(out.reference_stats.files,1);
+  assert.equal(out.test_contract_stats.cases,1);
+  const xml=fs.readFileSync(out.bundle,'utf8');
+  assert.match(xml,/ONLY_EVIDENCE/);
+  assert.match(xml,/manual/);
+  const plan=JSON.parse(fs.readFileSync(out.plan,'utf8'));
+  assert.deepEqual(Object.keys(plan),['source']);
+  assert.deepEqual([...readMainGrants(xml,workspace).keys()],['value.js']);
+  const reply=f.reply.replace(f.source.id,out.bundle_id);
+  await assert.rejects(preflight(plan.source,Buffer.from(reply.replace('value.js',rel))),/read-only/);
+  assert.deepEqual(await verifyReplica(plan,Buffer.from(reply)),{stage:'APPLY',status:'STAGED_ONLY',changed:1});
+  const client=new Client({name:'strict-auto',version:'1'},{capabilities:{}});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport(await hostConfig('stdio',out.plan,'--share-context')));
+  const view=await client.callTool({name:'read_context',arguments:{}});
+  assert.deepEqual(view.structuredContent.targets.map(v=>v.path),['value.js']);
+  assert.doesNotMatch(JSON.stringify(view),/ONLY_EVIDENCE|value\.test|note\.js/);
+});
+
+test('automatic test options reject incomplete, duplicate and misplaced flags without residue',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source, parent=path.dirname(f.plan), before=fs.readdirSync(parent);
+  for (const args of [['--test-hint','a','value.js'],['value.js','--with-tests'],['--with-tests','--test-hint'],
+    ['--with-tests','--with-tests','value.js'],['--with-tests','--test-hint','a','--test-hint','b','value.js'],
+    ['--with-tests','--test-hint','--ref','value.js'],['--with-tests','--test-hint','bad\nhint','value.js']]) {
+    await assert.rejects(bind(workspace,parent,...args));
+  }
+  assert.deepEqual(fs.readdirSync(parent),before);
+});
