@@ -3,7 +3,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import Parser from 'web-tree-sitter';
 import {graphCache} from './graph-cache.mjs';
-import { assertNotSymlinkTarget, resolveInsideWorkspace, estimateTokens, normalizeToLf, sha256Text } from './paths.mjs';
+import {readFile} from './bound-file.mjs';
+import { assertNotSymlinkTarget, resolveInsideWorkspace, estimateTokens, isLikelyBinaryBuffer, normalizeToLf, sha256Text } from './paths.mjs';
 import { redactSecrets, scrubKnownSecrets } from './secrets.mjs';
 import { searchFilesMatchingAny } from './ripgrep.mjs';
 
@@ -1236,14 +1237,27 @@ function extractPackageName(source, langName) {
   return '';
 }
 
-function loadTsPathAliases(workspaceRoot) {
+const GRAPH_FILE_BYTES = 512 * 1024;
+const SCRIPT_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs', '.jsx'];
+const TS_SOURCES = { '.js':['.ts','.tsx'], '.jsx':['.tsx','.ts'], '.mjs':['.mts'], '.cjs':['.cts'] };
+const graphKey = rel => process.platform === 'win32' ? rel.toLowerCase() : rel;
+
+function graphPath(name) {
+  if (typeof name !== 'string') return '';
+  const rel = (process.platform === 'win32' ? name.replaceAll('\\', '/') : name).replace(/^(?:\.\/)+/, '');
+  if (/[\\\p{Cc}\u2028\u2029\ufffd]/u.test(rel) || path.isAbsolute(rel)) return '';
+  return rel.split('/').every(s => s && s !== '.' && s !== '..') ? rel : '';
+}
+
+function loadTsPathAliases(workspaceRoot, snapshots) {
   const aliases = [];
   for (const cfgName of ['tsconfig.json', 'jsconfig.json']) {
     const cfgPath = path.join(workspaceRoot, cfgName);
     if (!fs.existsSync(cfgPath)) continue;
     try {
-      if (!fs.lstatSync(cfgPath).isFile()) continue;
-      const raw = fs.readFileSync(cfgPath, 'utf8')
+      const snapshot = snapshots?.get(cfgName);
+      if (snapshot && Buffer.byteLength(snapshot.safeText) > GRAPH_FILE_BYTES) continue;
+      const raw = (snapshot?.safeText ?? readFile(cfgPath, GRAPH_FILE_BYTES).toString('utf8'))
         .replace(/\/\*[\s\S]*?\*\//g, '')
         .replace(/^\s*\/\/.*$/gm, '')
         .replace(/,\s*([}\]])/g, '$1');
@@ -1314,25 +1328,68 @@ export async function analyzeFileAst(source, filePath) {
   return { filePath, language: langName, packageName, imports, symbols };
 }
 
-/**
- * Builds a local file dependency graph and runs PageRank to score architectural centrality.
- * Content-addressed analysis; only the optional private cache survives a restart.
- */
+// Restart and dangling mass have the same distribution. With no seeds this
+// reduces to ordinary forward PageRank with uniform teleportation.
+function graphRanks(nodes, adjOut, adjIn, seeds, penalty) {
+  const starts = seeds.length ? seeds : nodes;
+  const links = new Map();
+  for (const u of nodes) {
+    const forward = adjOut.get(u), reverse = adjIn.get(u);
+    const total = forward.size + (seeds.length ? 0.45 * reverse.size : 0);
+    const row = [];
+    for (const v of forward) row.push([v, (seeds.length ? penalty.get(v) : 1) / total]);
+    if (seeds.length) for (const v of reverse) row.push([v, 0.45 * penalty.get(v) / total]);
+    // Return the hub discount to the restart pool instead of normalizing it away.
+    const loss = Math.max(0, 1 - row.reduce((sum, [,share]) => sum + share, 0));
+    links.set(u, {row, loss});
+  }
+  const zero = () => new Map(nodes.map(u => [u, 0]));
+  let ranks = zero();
+  for (const u of starts) ranks.set(u, 1 / starts.length);
+  const d = 0.85;
+  for (let i = 0; i < (seeds.length ? 20 : 15); i++) {
+    const next = zero();
+    let restart = 1 - d;
+    for (const [u, {row, loss}] of links) {
+      const mass = d * ranks.get(u);
+      restart += mass * loss;
+      for (const [v, share] of row) next.set(v, next.get(v) + mass * share);
+    }
+    for (const u of starts) next.set(u, next.get(u) + restart / starts.length);
+    ranks = next;
+  }
+  return ranks;
+}
+
 export async function buildDependencyGraphAndRepoMap(
   workspaceRoot,
   relFiles,
-  { maxAnalyzeFiles = 350, seedFiles = [], cacheDir, gitHints = false, snapshots } = {},
+  { maxAnalyzeFiles = 350, seedFiles = [], cacheDir, gitHints = false, snapshots,
+    allowReverseSearch = true, include = [], exclude = [], isTestPath = () => false } = {},
 ) {
-  const cache = await graphCache(workspaceRoot,cacheDir,maxAnalyzeFiles,gitHints);
-  const fileSet = new Set(relFiles);
+  const limit = Number.isSafeInteger(maxAnalyzeFiles) && maxAnalyzeFiles > 0 ? maxAnalyzeFiles : 0;
+  const cache = await graphCache(workspaceRoot,cacheDir,limit,gitHints);
+  const fileSet = new Map();
+  for (const name of relFiles) {
+    const rel = graphPath(name), key = graphKey(rel);
+    if (rel && !fileSet.has(key) && detectLanguage(rel)) fileSet.set(key, rel);
+  }
+  const lookup = name => fileSet.get(graphKey(name));
+  const canonical = name => {
+    const rel = graphPath(name);
+    return lookup(rel) ?? graphKey(rel);
+  };
+  if (snapshots && process.platform === 'win32') {
+    snapshots = new Map([...snapshots].map(([rel, file]) => [graphKey(rel), file]));
+  }
   const analyses = new Map();
   const sourceCache = new Map();
   const byStem = new Map();
   const byPackageSymbol = new Map();
   const byPackageDir = new Map();
-  const tsAliases = loadTsPathAliases(workspaceRoot);
+  const tsAliases = limit && fileSet.size ? loadTsPathAliases(workspaceRoot, snapshots) : [];
 
-  const allCodeFiles = relFiles.filter((f) => detectLanguage(f) !== null);
+  const allCodeFiles = [...fileSet.values()];
   for (const rel of allCodeFiles) {
     const stem = path.posix.basename(rel, path.posix.extname(rel));
     if (!byStem.has(stem)) byStem.set(stem, []);
@@ -1345,12 +1402,18 @@ export async function buildDependencyGraphAndRepoMap(
     try {
       abs = resolveInsideWorkspace(workspaceRoot,rel);
       assertNotSymlinkTarget(workspaceRoot,abs);
-      const st = fs.lstatSync(abs);
-      if (!st.isFile() || st.size > 512 * 1024) return null;
-      content = snapshots?.get(rel)?.safeText ?? fs.readFileSync(abs,'utf8');
+      const snapshot = snapshots?.get(graphKey(rel));
+      if (snapshot?.safeText !== undefined) {
+        const st = fs.lstatSync(abs);
+        if (!st.isFile() || st.size > GRAPH_FILE_BYTES || Buffer.byteLength(snapshot.safeText) > GRAPH_FILE_BYTES) return null;
+        content = snapshot.safeText;
+      } else {
+        const bytes = readFile(abs, GRAPH_FILE_BYTES);
+        if (isLikelyBinaryBuffer(bytes)) return null;
+        content = bytes.toString('utf8');
+      }
     } catch { return null; }
     const hash = sha256Text(content);
-    if (keepSource) sourceCache.set(rel, content);
     const cached = astFileCache.get(abs);
     let info;
     if (cached?.hash === hash) {
@@ -1378,6 +1441,7 @@ export async function buildDependencyGraphAndRepoMap(
     analyses.set(rel, info);
 
     if (info.packageName) {
+      if (keepSource) sourceCache.set(rel, content);
       if (!byPackageDir.has(info.packageName)) byPackageDir.set(info.packageName, []);
       byPackageDir.get(info.packageName).push(rel);
       for (const sym of info.symbols) {
@@ -1389,61 +1453,85 @@ export async function buildDependencyGraphAndRepoMap(
     return info;
   }
 
-  const priorityQueue = new Set();
-  const reverseSearchTerms = new Set();
+  const requested = new Set(Array.from(seedFiles || [], canonical).filter(Boolean));
+  const seeds = [...requested].filter(s => lookup(s)).slice(0, limit);
+  const priorityQueue = new Set(seeds);
+  const looseImports = new Set();
 
-  for (const s of seedFiles || []) {
-    if (!fileSet.has(s)) continue;
-    priorityQueue.add(s);
+  for (const s of seeds) {
     const info = await analyzeAndIndex(s, true);
     if (!info) continue;
 
-    const stem = path.posix.basename(s, path.posix.extname(s));
-    if (stem.length >= 3 && !GENERIC_STEMS.has(stem.toLowerCase())) {
-      reverseSearchTerms.add(stem);
-    }
-    for (const sym of info.symbols.slice(0, 4)) {
-      if (sym.name.length >= 4 && !GENERIC_STEMS.has(sym.name.toLowerCase())) {
-        reverseSearchTerms.add(sym.name);
-      }
-    }
-
-    const seedDir = path.posix.dirname(s);
-    for (const rel of allCodeFiles) {
-      if (path.posix.dirname(rel) === seedDir) priorityQueue.add(rel);
-    }
     for (const imp of info.imports) {
+      const exact = pathImport(s, info.language, imp);
+      if (exact) {
+        priorityQueue.add(exact);
+        continue;
+      }
+      if (imp.startsWith('.')) continue;
       const cleaned = imp.replace(/\.\*$/, '');
-      const seg = cleaned.includes('::')
-        ? cleaned.split('::').pop()
-        : path.posix.basename(cleaned, path.posix.extname(cleaned)).split(/[./\\]/).pop();
+      const ext = path.posix.extname(cleaned);
+      const seg = (EXT_TO_LANG[ext.toLowerCase()] ? cleaned.slice(0, -ext.length) : cleaned).split(/::|[./\\]/).pop();
       if (seg && byStem.has(seg)) {
-        for (const c of byStem.get(seg).slice(0, 6)) priorityQueue.add(c);
+        for (const c of byStem.get(seg).slice(0, 6)) looseImports.add(c);
       }
     }
   }
 
-  if (reverseSearchTerms.size > 0 && allCodeFiles.length > maxAnalyzeFiles) {
+  const indexed = seeds.filter(s => analyses.has(s));
+  const preferOrdinary = indexed.some(s => !isTestPath(s));
+  function reverseTerms() {
+    // Use stems first, then round-robin symbols so one large file cannot use all eight terms.
+    const terms = new Set();
+    for (let i = -1; i < 4; i++) {
+      for (const s of indexed) {
+        const name = i < 0 ? path.posix.basename(s, path.posix.extname(s)) : analyses.get(s).symbols[i]?.name;
+        if (name?.length >= (i < 0 ? 3 : 4) && !GENERIC_STEMS.has(name.toLowerCase())) terms.add(name);
+        if (terms.size === 8) return [...terms];
+      }
+    }
+    return [...terms];
+  }
+  const terms = allowReverseSearch && fileSet.size > limit && priorityQueue.size < limit ? reverseTerms() : [];
+  if (terms.length) {
     try {
-      const terms = [...reverseSearchTerms].slice(0, 8);
       const rev = await searchFilesMatchingAny(workspaceRoot, terms, {
-        maxFiles: 60,
+        include, exclude, maxFiles: 60,
         caseSensitive: true,
       });
-      for (const f of rev.files) {
-        if (fileSet.has(f)) priorityQueue.add(f);
-      }
+      const hits = rev.files.map(lookup).filter(Boolean);
+      if (preferOrdinary) hits.sort((a,b) => Number(isTestPath(a)) - Number(isTestPath(b)));
+      for (const f of hits) priorityQueue.add(f);
     } catch {}
   }
 
-  const orderedToAnalyze = [
-    ...priorityQueue,
-    ...allCodeFiles.filter((f) => !priorityQueue.has(f)),
-  ].slice(0, maxAnalyzeFiles);
-
-  const seedSetForSource = new Set(seedFiles || []);
-  for (const rel of orderedToAnalyze) {
-    await analyzeAndIndex(rel, seedSetForSource.has(rel));
+  for (const rel of looseImports) priorityQueue.add(rel);
+  // A single expansion of the first wave can fill spare slots, never enlarge the budget.
+  const wave = [...priorityQueue].slice(seeds.length, limit);
+  for (const rel of wave) {
+    const info = await analyzeAndIndex(rel);
+    if (!info || priorityQueue.size >= limit) continue;
+    for (const imp of info.imports) {
+      const dep = pathImport(rel, info.language, imp);
+      if (dep) priorityQueue.add(dep);
+      if (priorityQueue.size >= limit) break;
+    }
+  }
+  const remaining = new Map(seeds.map(s => [path.posix.dirname(s), 12]));
+  for (const rel of allCodeFiles) {
+    if (priorityQueue.size >= limit || !remaining.size) break;
+    const dir = path.posix.dirname(rel);
+    if (!remaining.get(dir) || priorityQueue.has(rel)) continue;
+    priorityQueue.add(rel);
+    remaining.set(dir, remaining.get(dir) - 1);
+  }
+  for (const rel of allCodeFiles) {
+    if (priorityQueue.size >= limit) break;
+    priorityQueue.add(rel);
+  }
+  // Failed attempts occupy their slots too.
+  for (const rel of [...priorityQueue].slice(seeds.length + wave.length, limit)) {
+    await analyzeAndIndex(rel);
   }
 
   const adjOut = new Map();
@@ -1459,65 +1547,67 @@ export async function buildDependencyGraphAndRepoMap(
     adjIn.get(to).add(from);
   }
 
-  const resolveCandidatePath = (joined) => {
-    const clean = path.posix.normalize(joined).replace(/^\.\//, '');
-    const candidates = [
-      clean,
-      `${clean}.ts`, `${clean}.tsx`, `${clean}.mts`,
-      `${clean}.js`, `${clean}.mjs`, `${clean}.cjs`, `${clean}.jsx`,
-      `${clean}.py`, `${clean}.kt`, `${clean}.java`, `${clean}.rs`,
-      `${clean}/index.ts`, `${clean}/index.tsx`, `${clean}/index.js`, `${clean}/index.mjs`,
-      `${clean}/__init__.py`, `${clean}/mod.rs`,
-    ];
-    for (const c of candidates) {
-      if (fileSet.has(c)) return c;
+  function resolveCandidatePath(joined, script = false) {
+    const clean = path.posix.normalize(joined).replace(/\/$/, '');
+    if (!clean || clean === '..' || clean.startsWith('../') || clean.startsWith('/')) return null;
+    const candidates = [];
+    if (clean !== '.' && !joined.endsWith('/')) {
+      candidates.push(clean);
+      const ext = graphKey(path.posix.extname(clean));
+      if (script && TS_SOURCES[ext]) {
+        for (const src of TS_SOURCES[ext]) candidates.push(clean.slice(0, -ext.length) + src);
+      }
+      for (const suffix of SCRIPT_EXTS) candidates.push(clean + suffix);
+      if (!script) for (const suffix of ['.py','.kt','.java','.rs']) candidates.push(clean + suffix);
     }
+    const dir = clean === '.' ? '' : `${clean}/`;
+    for (const suffix of SCRIPT_EXTS) candidates.push(`${dir}index${suffix}`);
+    if (!script) candidates.push(`${dir}__init__.py`, `${dir}mod.rs`);
+    for (const c of candidates) if (lookup(c)) return lookup(c);
     return null;
-  };
+  }
 
-  const resolveRelativeImport = (fromRel, spec) => {
+  function resolveRelativeImport(fromRel, spec, script) {
     const baseDir = path.posix.dirname(fromRel);
-    return resolveCandidatePath(path.posix.join(baseDir, spec));
-  };
+    return resolveCandidatePath(path.posix.join(baseDir, spec), script);
+  }
 
-  const resolvePythonRelativeImport = (fromRel, spec) => {
+  function resolvePythonRelativeImport(fromRel, spec) {
     const m = spec.match(/^(\.+)(.*)$/);
     if (!m) return null;
     const dotCount = m[1].length;
     const rest = m[2].replace(/\./g, '/');
     const upPrefix = dotCount <= 1 ? './' : '../'.repeat(dotCount - 1);
     return resolveRelativeImport(fromRel, upPrefix + rest);
-  };
+  }
 
-  const reusable = cache.reuse(relFiles,tsAliases,seedFiles);
+  // Use exactly the same path resolution for scheduling and for edges.
+  function pathImport(rel, language, imp) {
+    const script = ['typescript', 'tsx', 'javascript', 'vue'].includes(language);
+    if (imp.startsWith('.')) {
+      return language === 'python' ? resolvePythonRelativeImport(rel, imp) : resolveRelativeImport(rel, imp, script);
+    }
+    if (script) {
+      for (const al of tsAliases) {
+        if (!imp.startsWith(al.prefix)) continue;
+        const resolved = resolveCandidatePath(path.posix.join(al.targetBase, imp.slice(al.prefix.length)), true);
+        if (resolved) return resolved;
+      }
+    }
+    return null;
+  }
+
+  const reusable = cache.reuse(allCodeFiles, tsAliases, indexed);
   for (const [rel, info] of analyses.entries()) {
     if (reusable.has(rel)) {
       for (const to of reusable.get(rel).edges) addEdge(rel,to);
       continue;
     }
     for (const imp of info.imports) {
-      if (imp.startsWith('.')) {
-        const resolved = info.language === 'python'
-          ? resolvePythonRelativeImport(rel, imp)
-          : resolveRelativeImport(rel, imp);
+      const resolved = pathImport(rel, info.language, imp);
+      if (resolved || imp.startsWith('.')) {
         if (resolved) addEdge(rel, resolved);
         continue;
-      }
-
-      if (info.language === 'typescript' || info.language === 'tsx' || info.language === 'javascript' || info.language === 'vue') {
-        let aliasMatched = false;
-        for (const al of tsAliases) {
-          if (imp.startsWith(al.prefix)) {
-            const rest = imp.slice(al.prefix.length);
-            const resolved = resolveCandidatePath(path.posix.join(al.targetBase, rest));
-            if (resolved) {
-              addEdge(rel, resolved);
-              aliasMatched = true;
-              break;
-            }
-          }
-        }
-        if (aliasMatched) continue;
       }
 
       if (info.language === 'c' || info.language === 'cpp') {
@@ -1611,55 +1701,51 @@ export async function buildDependencyGraphAndRepoMap(
 
   const nodes = [...analyses.keys()];
   const n = nodes.length;
-  const ranks = new Map();
-  if (n && reusable.size === n) {
-    for (const u of nodes) ranks.set(u,reusable.get(u).rank);
-    cache.stats.ranks_reused = true;
-  } else if (n > 0) {
-    for (const u of nodes) ranks.set(u, 1 / n);
-    const d = 0.85;
-    for (let iter = 0; iter < 15; iter++) {
-      const next = new Map();
-      let sinkMass = 0;
-      for (const u of nodes) {
-        if (adjOut.get(u).size === 0) sinkMass += ranks.get(u);
-      }
-      for (const u of nodes) {
-        let sum = sinkMass / n;
-        for (const v of adjIn.get(u)) {
-          const outDeg = adjOut.get(v).size || 1;
-          sum += ranks.get(v) / outDeg;
-        }
-        next.set(u, (1 - d) / n + d * sum);
-      }
-      for (const [k, v] of next.entries()) ranks.set(k, v);
-    }
+  const active = new Set(indexed);
+  const penalty = new Map();
+  for (const v of nodes) {
+    let unrelated = 0;
+    for (const u of adjIn.get(v)) if (!active.has(u)) unrelated++;
+    penalty.set(v, 1 / Math.sqrt(1 + unrelated));
   }
+  const ranks = cache.stats.ranks_reused
+    ? new Map(nodes.map(u => [u, reusable.get(u).rank]))
+    : graphRanks(nodes, adjOut, adjIn, indexed, penalty);
+  const comparePaths = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 
   function getNeighbors(seeds, maxCount = 12) {
-    const seedSet = new Set(seeds);
+    const seedSet = new Set(Array.from(seeds, canonical));
     const score = new Map();
-    for (const seed of seeds) {
+    const callers = new Set(), deps = new Set();
+    for (const seed of seedSet) {
       for (const out of adjOut.get(seed) || []) {
-        if (!seedSet.has(out)) score.set(out, (score.get(out) || 0) + 2 + (ranks.get(out) || 0));
+        deps.add(out);
+        if (!seedSet.has(out)) score.set(out, (score.get(out) || 0) + 2 * penalty.get(out) + ranks.get(out));
       }
       for (const inc of adjIn.get(seed) || []) {
-        if (!seedSet.has(inc)) score.set(inc, (score.get(inc) || 0) + 1.5 + (ranks.get(inc) || 0));
+        callers.add(inc);
+        if (!seedSet.has(inc)) score.set(inc, (score.get(inc) || 0) + 1.5 * penalty.get(inc) + ranks.get(inc));
       }
     }
-    return [...score.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, maxCount)
-      .map(([f]) => f);
+    const ordered = [...score.keys()].sort((a, b) => score.get(b) - score.get(a) ||
+      (preferOrdinary && Number(isTestPath(a)) - Number(isTestPath(b))) || comparePaths(a,b));
+    const chosen = ordered.slice(0, Math.max(0, maxCount));
+    // Reserve one ordinary caller slot only if test callers crowded it out.
+    if (preferOrdinary && chosen.length < ordered.length) {
+      const caller = ordered.findIndex(p => callers.has(p) && !isTestPath(p));
+      const slot = chosen.findLastIndex(p => !deps.has(p) && isTestPath(p));
+      if (slot >= 0 && caller >= chosen.length) chosen[slot] = ordered[caller];
+    }
+    return chosen;
   }
 
   function formatRepoMap({ maxTokens = 1500, priorityFiles = [] } = {}) {
-    const prio = new Set(priorityFiles);
+    const prio = new Set(Array.from(priorityFiles, canonical));
     const ordered = [...nodes].sort((a, b) => {
       const pa = prio.has(a) ? 1 : 0;
       const pb = prio.has(b) ? 1 : 0;
       if (pa !== pb) return pb - pa;
-      return (ranks.get(b) || 0) - (ranks.get(a) || 0);
+      return ranks.get(b) - ranks.get(a) || comparePaths(a,b);
     });
 
     const lines = [];
@@ -1680,7 +1766,9 @@ export async function buildDependencyGraphAndRepoMap(
   }
 
   cache.save(adjOut,ranks);
-  return { analyses, adjOut, adjIn, ranks, getNeighbors, formatRepoMap, stats:cache.stats };
+  const coverage = { eligible: fileSet.size, analyzed: n, seeds: requested.size,
+    indexed_seeds: indexed.length, limit, analysis_truncated: fileSet.size > limit };
+  return { analyses, adjOut, adjIn, ranks, getNeighbors, formatRepoMap, stats:cache.stats, coverage };
 }
 
 function collectSyntaxErrors(rootNode, source, redactedSource) {
