@@ -36,7 +36,7 @@ export async function bind(workspace,privateParent,...targets) {
       check(mentions.length<8 && typeof value==='string' && !value.startsWith('--'));
       mentions.push(value);
     } else if (flag==='--test-hint') {
-      check(testHint===undefined && typeof value==='string' && !value.startsWith('--') &&
+      check(testHint===undefined && typeof value==='string' && !/^--\S*$/.test(value.trim()) &&
         value.length<=160 && value.trim() && value.isWellFormed() && !/[\p{Cc}\u2028\u2029]/u.test(value));
       testHint=value;
     } else if (flag==='--ref') {

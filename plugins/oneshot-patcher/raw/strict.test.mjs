@@ -257,6 +257,21 @@ test('automatic tests are evidence only, including through the CLI and Strict sh
   assert.doesNotMatch(JSON.stringify(view),/ONLY_EVIDENCE|value\.test|note\.js/);
 });
 
+test('B1.1: CLI hint accepts a literal flag phrase but never consumes a standalone option',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source,parent=path.dirname(f.plan);
+  fs.writeFileSync(path.join(workspace,'value.test.unit.js'),
+    "import {n} from './value.js';\ntest('--with-tests flag', () => assert.equal(n(),1));\n");
+  const out=spawnSync(process.execPath,[fileURLToPath(new URL('./bind.mjs',import.meta.url)),
+    workspace,parent,'--with-tests','--test-hint','--with-tests flag','value.js'],{encoding:'utf8'});
+  assert.equal(out.status,0,out.stderr);
+  assert.equal(JSON.parse(out.stdout).test_contract_stats.cases,1);
+  assert.doesNotMatch(out.stdout+out.stderr,/--with-tests flag/);
+  for(const flag of ['--mention','--ref','--with-contracts','--unknown']) {
+    await assert.rejects(bind(workspace,parent,'--with-tests','--test-hint',flag,'value.js'));
+  }
+});
+
 test('automatic test options reject incomplete, duplicate and misplaced flags without residue',async t=>{
   const f=await setup(t);
   const {workspace}=f.source, parent=path.dirname(f.plan), before=fs.readdirSync(parent);
