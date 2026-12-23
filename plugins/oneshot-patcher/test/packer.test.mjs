@@ -1946,3 +1946,308 @@ test('mixed or invalid Delta metadata is rejected without sorting or repairing i
     env.cleanup();
   }
 });
+
+function discoverFixture(t) {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const root = fs.realpathSync(env.root);
+  const put = (rel, text) => writeRel(root, rel, text);
+  const run = (query, opts = {}) => packContext({ mode:'discover', workspace_root:root,
+    plugin_data_dir:env.dataDir, skip_repo_map:true, query, ...opts });
+  return { root, put, run };
+}
+
+test('discover: late declaration survives noisy references, depth and result caps are separate', async t => {
+  const {put, run} = discoverFixture(t);
+  for (let i=0; i<255; i++) put(`a${i}.txt`, '// resolveXMLSchema() '.repeat(5));
+  put('z.js', 'export async function resolveXMLSchema() {}');
+  const exact = await run('resolveXMLSchema', {max_discover:1});
+  assert.equal(exact.candidates[0].path, 'z.js');
+  assert.equal(exact.matched_count, 1);
+  assert.deepEqual(exact.search_stats, {listed:256, examined:256, matched:256, list_truncated:false,
+    search_truncated:false, result_truncated:true, low_confidence:false, static_only:true});
+  put('b.txt', 'resolveXMLSchema();');
+  const extra = await run('resolveXMLSchema', {max_discover:256});
+  assert.equal(extra.candidates[0].path, 'z.js');
+  assert.equal(extra.candidates.length, 256);
+  assert.equal(extra.search_stats.search_truncated, true);
+  assert.equal(extra.search_stats.result_truncated, false);
+});
+
+test('discover: exact paths, stack frames, symbol suffix and graph-independent order', async t => {
+  const {put, run} = discoverFixture(t);
+  put('a/view.ts', "// src/view.ts");
+  put('src/view.ts', 'export const showResult = 1;');
+  put('z/view.ts', 'export function refreshDisplay() {}');
+  const paths = p => p.candidates.map(c => c.path);
+  for (const query of ['./src/view.ts', 'src/view.ts:refreshDisplay', 'Error: stopped\r\n at app (src\\view.ts:4:7)']) {
+    const plain = await run(query);
+    assert.equal(plain.candidates[0].path, 'src/view.ts');
+    assert.ok(plain.candidates.every(c => c.rank === 0));
+    assert.ok(!('coverage' in plain));
+    const mapped = await run(query, {skip_repo_map:false});
+    assert.deepEqual(paths(plain), paths(mapped));
+    assert.equal(mapped.coverage.seeds, Math.min(12, mapped.matched_count));
+    assert.ok(mapped.repo_map.includes('src/view.ts'));
+    assert.ok(mapped.repo_map_tokens <= 1400);
+  }
+  put('ui/paint-box.ts', '');
+  assert.equal((await run('paint box')).candidates[0].path, 'ui/paint-box.ts');
+});
+
+test('discover: engineering terms, acronyms, error codes and literal phrases', async t => {
+  const {put, run} = discoverFixture(t);
+  put('a.js', 'const file = "timeout"; // request');
+  put('b.js', 'function retryHTTPRequestTimeout() {}');
+  put('c.js', 'function cleanup_stale_lock() { unlink(file); }');
+  put('d.js', 'throw new Error("EACCES");');
+  put('e.js', '// request timeout');
+  for (const [query, want] of [['request timeout','e.js'], ['retry http request timeout','b.js'],
+    ['网络请求超时重试','b.js'], ['清理残留的锁文件','c.js'], ['stale lock cleanup','c.js'], ['EACCES','d.js']]) {
+    const p = await run(query);
+    assert.equal(p.candidates[0]?.path, want, query);
+    assert.equal(p.search_stats.low_confidence, false);
+  }
+  const p = await run('stale invisibleNeedle');
+  assert.match(p.warnings.join(' '), /OR/);
+  assert.doesNotMatch(JSON.stringify(p), /invisibleNeedle/);
+});
+
+test('discover: no guesses, no interpolation of regex syntax and legacy modes remain separate', async t => {
+  const {put, run} = discoverFixture(t);
+  put('a.js', 'export function process() { return get(); }\n// foxLongTail');
+  put('b.js', 'const x = "fox.*Tail";');
+  put('c.js', 'const y = 42;');
+  for (const query of ['get set read check', '让一切感觉更好', 'noSuchWidget', '   improve the whole experience   ']) {
+    const p = await run(query, {skip_repo_map:false});
+    assert.deepEqual(p.candidates, []);
+    assert.equal(p.search_stats.low_confidence, true);
+    assert.equal(p.coverage.seeds, 0);
+  }
+  assert.deepEqual((await run('fox.*Tail')).candidates.map(c => c.path), ['b.js']);
+  for (const [query,options,n] of [['fox.*Tail',{regex:true},2],['ignored',{queries:[' ', '42','fox.*Tail'],regex:true},2],[' ',{},3]]) {
+    const legacy = await run(query, options);
+    assert.equal(legacy.matched_count, n);
+    assert.ok(!('search_stats' in legacy));
+  }
+  const capped = await run('q'.repeat(1500));
+  assert.equal(capped.search_stats.search_truncated, true);
+});
+
+test('discover: paths and coarse hits must pass snapshot, ignore, binary and redaction checks', async t => {
+  const {root,put,run} = discoverFixture(t);
+  put('.gitignore', 'hidden/\n');
+  for (const f of ['.env','hidden/unsafe.js','build/p.js','skipped/p.js','n.min.js','bad.pem']) put(f, 'onlyMarker');
+  const privatePart = 'onlyMarker' + 'x'.repeat(19);
+  put('src/code.js', `const api_key = "${privatePart}";\nexport const safeNotice = 42;`);
+  put('src/onlyMarker.js', Buffer.from([0,1,2]));
+  put('src/bad.js', Buffer.from([0xff,0x61]));
+  put('src/big.js', Buffer.alloc(2*1024*1024+1, 97));
+  try { fs.symlinkSync(path.join(root,'src/code.js'), path.join(root,'src/link.js')); }
+  catch (e) { if (!['EPERM','EACCES'].includes(e.code)) throw e; }
+  const opts = {exclude:['skipped/**']};
+  for (const query of ['onlyMarker', privatePart, 'REDACTED_SECRET', 'src/onlyMarker.js', 'src/bad.js', 'src/big.js', 'src/link.js']) {
+    const p = await run(query,opts);
+    assert.deepEqual(p.candidates, [], query);
+    assert.ok(!JSON.stringify(p).includes(privatePart));
+  }
+  assert.deepEqual((await run('safeNotice',opts)).candidates.map(c => c.path), ['src/code.js']);
+  assert.equal((await run('safeNotice',{include:['**/*.ts']})).matched_count, 0);
+});
+
+test('discover: failed content channel discards previous lanes and recomputes with Node', async t => {
+  if (!resolveRipgrepBinary()) return t.skip('ripgrep unavailable');
+  const {put,run} = discoverFixture(t);
+  put('late.js','export function fetchUserProfile() {}');
+  put('other.js','// nothing');
+  const query = 'fetchUserProfile';
+  const native = await run(query);
+  assert.equal(native.search_engine, 'ripgrep');
+  const spawn = childProcess.spawn;
+  let calls = 0;
+  t.mock.method(childProcess, 'spawn', function(cmd,args,opts) {
+    if (!args.includes('--files-with-matches')) return spawn.call(this,cmd,args,opts);
+    if (++calls > 1) throw new Error('unavailable');
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdout.end('other.js\0');
+    setImmediate(() => child.emit('close',0));
+    return child;
+  });
+  const fallback = await run(query);
+  assert.equal(fallback.search_engine, 'node-fallback');
+  assert.deepEqual(fallback.candidates, native.candidates);
+  assert.deepEqual(fallback.search_stats, native.search_stats);
+});
+
+test('discover: block comments cannot crowd a real declaration out of the middle of the window', async t => {
+  const {put,run} = discoverFixture(t);
+  const name = 'compileReceipt';
+  const fake = 'export function compileReceipt() {}';
+  for (let i=0; i<300; i++) {
+    put(`${i<150?'a':'z'}${i}.ts`, `// ${fake}\r\n/*\r\n${fake}\r\n*/\r\n`);
+  }
+  put('mid.ts', `const msg = "/*";\r\n// don't skip this declaration\r\n${fake}`);
+  const native = await run(name, {max_discover:1});
+  assert.equal(native.candidates[0]?.path, 'mid.ts');
+  assert.equal(native.search_stats.examined, 256);
+  assert.ok(native.search_stats.search_truncated);
+  assert.ok(native.search_stats.result_truncated);
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, 'spawn', function(cmd,args,opts) {
+    if (args.includes('--files-with-matches')) throw new Error('unavailable');
+    return spawn.call(this,cmd,args,opts);
+  });
+  const node = await run(name, {max_discover:1});
+  assert.equal(node.search_engine, 'node-fallback');
+  assert.deepEqual(node.candidates, native.candidates);
+  assert.deepEqual(node.search_stats, native.search_stats);
+});
+
+test('discover: exact names with spaces, path suffixes, long stacks and moved frames', async t => {
+  const {put,run} = discoverFixture(t);
+  put('pkg/client/directory map.ts', '');
+  put('src/client/widget.ts', '');
+  put('other/widget.ts', '');
+  put('src/guard.py', '');
+  put('src/beta.rs', 'pub fn clean_old_handles() {}');
+  const trace = 'Error: closed\r\n' + '    at Object.openSync (node:internal/modules:10:1)\r\n'.repeat(25);
+  for (const [q,want] of [
+    ['pkg/client/directory map.ts:8:2', 'pkg/client/directory map.ts'],
+    ['client/widget.ts','src/client/widget.ts'],
+    ['C:\\ci\\src\\client\\widget.ts:8:4','src/client/widget.ts'],
+    ['  File "/build/runner/src/guard.py", line 4, in main\nValueError: closed','src/guard.py'],
+    [trace + '    at dispatch (/ci/build/src/client/widget.ts:6:3)','src/client/widget.ts'],
+    [trace + '    at clean_old_handles (/old/moved.rs:18:4)','src/beta.rs'],
+  ]) {
+    const p = await run(q);
+    assert.equal(p.candidates[0]?.path,want,q);
+    assert.deepEqual(p.warnings,[]);
+    assert.equal(p.search_stats.search_truncated,false);
+  }
+});
+
+test('discover: abstract requests abstain, native words and technical descriptions still work', async t => {
+  const {put,run} = discoverFixture(t);
+  put('src/user.js','import fs from "node:fs";\nexport function loadUser() {}');
+  put('src/state.rs', 'pub fn evict_expired_cache_entries() {}');
+  put('src/action.py', '# 只负责保管库存和补货');
+  for (const query of ['让这个文件看起来更舒服','make the user experience smoother and prettier',
+    'make it faster and cleaner', 'fix the bug', '让整体体验更丝滑']) {
+    const p = await run(query);
+    assert.equal(p.search_stats.low_confidence,true,query);
+    assert.deepEqual(p.candidates,[]);
+  }
+  for (const [q,want] of [['loadUser','src/user.js'], ['清理过期缓存项','src/state.rs'],
+    ['evict expired cache entries','src/state.rs'], ['库存补货','src/action.py']]) {
+    assert.equal((await run(q)).candidates[0]?.path,want);
+  }
+});
+
+test('discover: exact error text, declaration structure and strict code literals', async t => {
+  const {put,run} = discoverFixture(t);
+  put('noise.js', '// tax | calculate;\n'.repeat(30) + 'const BUSY_QUEUE = 1;\n// foxLongTail');
+  put('impl.js', 'export function calculateTax(input) { return input * 0.2; }');
+  put('msg.js', 'throw new Error("BUSY_QUEUE: cannot retry publication");\n// --no-require-git');
+  for (const [q,want] of [['calculate tax','impl.js'], ['BUSY_QUEUE: cannot retry publication','msg.js'],
+    ['--no-require-git','msg.js']]) {
+    assert.equal((await run(q)).candidates[0]?.path,want);
+  }
+  for (const q of ['fox.*Tail','lock','(x+)+$']) assert.deepEqual((await run(q)).candidates,[]);
+});
+
+test('discover: pre-existing masks, multiline redactions and late binary bytes are not evidence', async t => {
+  const {put,run} = discoverFixture(t);
+  const marker = ['[','REDACTED_GITHUB_TOKEN',']'].join('');
+  const boundary = side => `-----${side} PRIVATE KEY-----`;
+  put('fixture.js', [
+    `// ${marker}`, 'const pem = `' + boundary('BEGIN'),
+    'syntheticHiddenFixture', boundary('END') + '`;', 'export const visibleBillingHook = 3;',
+  ].join('\r\n'));
+  put('late.js',Buffer.concat([Buffer.alloc(8192,65),Buffer.of(0)]));
+  for (const q of ['github',marker,'syntheticHiddenFixture','late.js']) {
+    const p = await run(q);
+    assert.deepEqual(p.candidates, [], q);
+    if (q === 'late.js') assert.equal(p.search_stats.examined, 1);
+  }
+  assert.equal((await run('visibleBillingHook')).candidates[0]?.path,'fixture.js');
+});
+
+test('discover: filename hints preserve prose, while a real spaced path stays intact', async t => {
+  const {put,run} = discoverFixture(t);
+  put('pkg/locks.mjs', '');
+  put('core.js', 'function cleanupStaleLock() {}\nconst locks = [];');
+  put('io.go', 'func retryTimeout() {}');
+  put('foo.ts', 'export function refresh() {}');
+  put('src/my foo.ts', '');
+  for (const [query,want] of [
+    ['where is stale lock cleanup in locks.mjs','pkg/locks.mjs'],
+    ['check locks.mjs please','pkg/locks.mjs'],
+    ['where is stale lock cleanup in missing.mjs','core.js'],
+    ['fix timeout retry in dialer.go','io.go'], ['清理残留锁在 writer.js','core.js'],
+    ['src/my foo.ts:5:7','src/my foo.ts'], ['src/my foo.ts:refresh','src/my foo.ts'],
+    ['file:///C:/repo/src/my foo.ts:4:1','src/my foo.ts'],
+  ]) assert.equal((await run(query)).candidates[0]?.path,want,query);
+});
+
+test('discover: a substring crossing word edges cannot claim a phrase anchor', async t => {
+  const {put,run} = discoverFixture(t);
+  put('a.js','// block filename');
+  put('z.js','export function acquireLockFile() {}');
+  const p = await run('lock file');
+  assert.deepEqual(p.candidates.map(c=>c.path),['z.js']);
+  assert.match(p.warnings.join(' '), /OR/);
+  put('a.js','// block file and lock filename');
+  put('b.js','// block filename; foo_lock file!');
+  assert.equal((await run('lock file')).candidates[0]?.path,'b.js');
+});
+
+test('discover: request filler neither suppresses native subjects nor expands generic checks', async t => {
+  const {put,run} = discoverFixture(t);
+  put('a.ts','function checkFile() { return validate(); }');
+  put('z.py','# 只负责保管库存和补货');
+  for (const q of ['优化库存补货','库存补货问题']) assert.equal((await run(q)).candidates[0]?.path,'z.py');
+  for (const q of ['帮我检查一下这个文件','请检查这个文件有没有问题']) {
+    assert.equal((await run(q)).search_stats.low_confidence,true);
+  }
+});
+
+test('discover: hash comments and JS regexes cannot hide definitions behind 300 calls', async t => {
+  const {put,run} = discoverFixture(t);
+  for (let i=0; i<300; i++) put(`${i<150?'a':'z'}${i}.js`, 'parseInvoice();');
+  put('mid.py','# ignore build/*\r\ndef parseInvoice(): pass');
+  put('mid.sh','# `\nparseInvoice() { echo ok; }');
+  put('mid.js','const re = /`/g;\nexport function parseInvoice() {}');
+  put('mid.ts','const re = /`foo`/g;\nexport function parseInvoice() {}');
+  const check = async () => {
+    const p = await run('parseInvoice',{max_discover:4});
+    assert.deepEqual(p.candidates.map(c=>c.path).sort(),['mid.js','mid.py','mid.sh','mid.ts']);
+    assert.equal(p.search_stats.examined,256);
+    assert.equal(p.search_stats.search_truncated,true);
+    return p;
+  };
+  const first = await check();
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, 'spawn', function(cmd,args,opts) {
+    if (args.includes('--files-with-matches')) throw new Error('unavailable');
+    return spawn.call(this,cmd,args,opts);
+  });
+  const fallback = await check();
+  assert.equal(fallback.search_engine,'node-fallback');
+  assert.deepEqual(fallback.candidates,first.candidates);
+});
+
+test('discover: method bodies and CommonJS assignments outrank calls, comparisons and examples', async t => {
+  const {put,run} = discoverFixture(t);
+  put('a.js','computeTax(x);\nexports.computeTax === f;\nconst s = `\ncomputeTax() {}\n`;');
+  put('b.js','class Bill { computeTax(x) { return x; } }');
+  put('c.ts','class Bill { async computeTax(): Promise<number> { return 0; } }');
+  put('d.java','public int computeTax(int x) { return x; }');
+  put('e.cs','public static int computeTax(int x)\r\n{ return x; }');
+  put('f.cpp','int Bill::computeTax(int x) const { return x; }');
+  put('g.cjs','exports.computeTax = x => x;');
+  put('h.js','module.exports.computeTax = f;');
+  const p = await run('computeTax',{max_discover:7});
+  assert.deepEqual(p.candidates.map(c=>c.path).sort(),['b.js','c.ts','d.java','e.cs','f.cpp','g.cjs','h.js']);
+});
