@@ -24,7 +24,7 @@ import {
   validateBundleId,
 } from './paths.mjs';
 import { makeBundleLockKey, withLocks } from './locks.mjs';
-import { isBlockedSecretFile, redactSecrets } from './secrets.mjs';
+import { containsRedactedPlaceholder, isBlockedSecretFile, redactSecrets } from './secrets.mjs';
 import {
   GRAPH_PATH_LIMIT, declarationMatches, discoverPools, escapeRegexLiteral,
   listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches,
@@ -38,6 +38,7 @@ import {
   detectLanguage,
   contractExports,
   contractScope,
+  kotlinContractIndex,
   sourceContractIndex,
   extractTestContracts,
   findSymbolLineRange,
@@ -503,6 +504,9 @@ function prepareReferences(root, specs, targets, skeletons, ig, maxBytes) {
 }
 
 const JS_EXT = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
+const KT_EXT = /\.kt$/i;
+const kotlinTest = rel => KT_EXT.test(rel) && (/(?:^|\/)(?:tests?|androidTest|__tests__|specs?)\//i.test(rel) ||
+  /(?:Tests?|Spec)$/.test(rel.slice(0,-3)) || /\.(?:test|spec)\./i.test(path.posix.basename(rel)));
 const isTestPath = rel => JS_EXT.test(rel) &&
   (/\.(?:test|spec)\./i.test(path.posix.basename(rel)) || /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(rel));
 const byPath = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -557,8 +561,10 @@ export function validContractMentions(refs) {
   for (const spec of refs) {
     if (typeof spec !== 'string' || spec.length > 641) return false;
     const [rel, name, extra] = spec.split(':');
-    if (extra !== undefined || !name || !/^[A-Za-z_$][\w$]{0,127}$/.test(name) ||
-        !validReferencePath(rel) || !JS_EXT.test(rel) || isTestPath(rel)) return false;
+    if (extra !== undefined || !name || !validReferencePath(rel)) return false;
+    if (KT_EXT.test(rel)) {
+      if (kotlinTest(rel) || rel.startsWith('--') || !/^[A-Za-z_]\w{0,127}$/.test(name)) return false;
+    } else if (!JS_EXT.test(rel) || isTestPath(rel) || !/^[A-Za-z_$][\w$]{0,127}$/.test(name)) return false;
     const key = `${pathKey(rel)}:${name}`;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -639,16 +645,444 @@ async function traceArgument(unit, expr, resolve, findExport) {
   return null;
 }
 
+function kotlinModule(rel) {
+  const m = /^(.*\/)?src\/main\//.exec(rel);
+  return pathKey(m?.[1] ?? '');
+}
+
+async function collectKotlinContracts({files, paths, slices, symbols, entries, mentions, snapshot, allowance,
+  groups, stats, excluded, evidence}) {
+  const targets = [], others = [];
+  const stems = new Set(), dirs = new Set(), modules = new Set(), packages = new Set();
+  async function index(unit, target) {
+    const facts = await kotlinContractIndex(unit.source.lines,unit.rel,target).catch(()=>null);
+    if (!facts) {
+      if (!target) excluded.add(unit.key);
+      return null;
+    }
+    const module = kotlinModule(unit.key);
+    return {...unit,...facts,module,target};
+  }
+  for (const f of files) {
+    if (kotlinTest(f.rel)) continue;
+    const source = {lines:splitLogicalLines(f.safeText),redacted:new Set(f.redactedLines)};
+    if (containsRedactedPlaceholder(f.safeText)) {
+      source.lines.forEach((s,i)=>{ if (containsRedactedPlaceholder(s)) source.redacted.add(i+1); });
+    }
+    const u = await index({rel:f.rel,key:pathKey(f.rel),source},true);
+    if (!u) continue;
+    const ranges = slices.get(f.rel)?.map(r=>normalizeExplicitRange(r,f.lineCount)).filter(Boolean);
+    const matches = symbols.has(f.rel) ? entries.get(f.abs)?.kotlinMatches ?? new Map() : null;
+    const inside = line => !source.redacted.has(line) && (!ranges || ranges.some(([a,b])=>a<=line && line<=b));
+    // Match the locator's unpadded AST result, not the first spelling in the
+    // merged ranges. Text fallback may identify only a unique nonlocal declaration.
+    const focus = new Map();
+    if (matches) for (const d of u.scopesByName) {
+      const m = matches.get(d.name);
+      if (!m || !inside(d.line)) continue;
+      if (m.kind) {
+        if (d.depth>4 || d.kind!==m.kind || d.startLine!==m.startLine || d.endLine!==m.endLine || focus.has(d.name)) continue;
+      } else if (!d.memberPath || d.line<m.startLine || d.line>m.endLine) continue;
+      focus.set(d.name,focus.has(d.name) ? null : d);
+    }
+    const selected = [...focus.values()].filter(Boolean);
+    // A padded symbol slice can contain another declaration on the same line.
+    u.visible = ({line,at}) => inside(line) && (!matches || selected.some(d=>d.start<=at && at<d.end));
+    targets.push(u);
+    dirs.add(path.posix.dirname(u.key));
+    modules.add(u.module);
+    const addPackage = p => { if (p) packages.add(pathKey(p.replaceAll('.','/'))); };
+    addPackage(u.pkg);
+    for (const p of u.stars) addPackage(p);
+    for (const full of u.imports.values()) if (full) {
+      const parts = full.split('.');
+      stems.add(pathKey(parts.pop()));
+      addPackage(parts.join('.'));
+    }
+    for (const use of u.uses) if (u.visible(use)) stems.add(pathKey(use.name.split('.').at(-1)));
+  }
+  const requests = mentions.filter(m=>KT_EXT.test(m.key));
+  const wanted = new Set(requests.map(m=>m.key));
+  const ordered = [];
+  for (const [key,rel] of paths) {
+    if (wanted.has(key) || !modules.has(kotlinModule(key))) continue;
+    const dir = path.posix.dirname(key);
+    const rank = 8*Number(stems.has(key.slice(key.lastIndexOf('/')+1,-3))) + 4*Number(dirs.has(dir)) +
+      2*Number(packages.has(dir.replace(/^(?:.*\/)?src\/main\/(?:java|kotlin)\//,'')));
+    ordered.push({key,rel,rank});
+  }
+  ordered.sort((a,b)=>b.rank-a.rank || byPath(a.rel,b.rel));
+  const candidates = [...wanted,...ordered.slice(0,allowance).map(o=>o.key)];
+  const window = candidates.map(snapshot).filter(Boolean);
+  // Skip empty files and unreferenced bare classes only. Even an otherwise
+  // inert declaration can make a star import or an inferred subtype ambiguous.
+  const bare = new Map(), needed = new Set();
+  for (const {key,source} of window) {
+    const match = /^(?:\s*package\s+[\w.]+;?)?\s*(?:class|interface|object)\s+(\w+)(?:\s*\{\s*\})?\s*$/.exec(source.safeText);
+    if (match && !wanted.has(key)) bare.set(key,match[1]);
+  }
+  if (bare.size) for (const {key,source} of [...targets,...window]) {
+    if (bare.has(key)) continue;
+    const text = source.safeText ?? source.lines.join('\n');
+    for (const name of bare.values()) if (!needed.has(name) && text.includes(name)) needed.add(name);
+  }
+  for (const unit of window) {
+    const {key,source} = unit;
+    if (wanted.has(key)) excluded.add(key);
+    else if (!source.safeText.trim() || (bare.has(key) && !needed.has(bare.get(key)))) continue;
+    const u = await index(unit,false);
+    if (u) others.push(u);
+  }
+  for (const {key,name} of requests) {
+    const u = others.find(x=>x.key===key);
+    const hits = u?.declarations.filter(d=>!d.owner && d.name===name);
+    const d = hits?.length === 1 && hits[0];
+    const range = d?.range && d.range[1]-d.range[0]<10 ? d.range : d?.head;
+    if (!range || d.private || range[1]-range[0]>=10) { stats.unresolved++; continue; }
+    const ranges = typeParts(u,d,range,[],10);
+    groups.push({rank:0,mention:true,pieces:ranges.map(r=>evidence(u,r))});
+  }
+  if (!targets.length) return;
+
+  // Resolve only after the last snapshot. A later declaration can invalidate
+  // an earlier apparent match (including a pair of star imports).
+  const table = new Map(), providers = new Map(), targetSlots = new Set(), extensions = [];
+  const scalar = /^(?:String|Int|Long|Boolean|Double|Float|Char|Short|Byte)$/;
+  const builtin = t=>typeof t==='string' && t.startsWith('kotlin.') && scalar.test(t.slice(7));
+  const put = (map,key,d) => map.set(key,map.has(key) ? null : d);
+  const qualify = (pkg,name) => pkg ? `${pkg}.${name}` : name;
+  const keyOf = (u,full,slot='type') => `${u.module}:${slot}:${full}`;
+  const uniqueType = d => table.get(keyOf(d.unit,d.full))===d;
+  function register(d,slot,value=d) {
+    const u = d.unit;
+    if (!d.owner) put(u.locals,`${slot}:${d.name}`,value);
+    if (d.private) return;
+    const add = full => {
+      const key = keyOf(u,full,slot);
+      put(table,key,value);
+      if (u.target) targetSlots.add(key);
+    };
+    add(d.full);
+    if (d.companion && !d.owner.nested.has(d.companion)) add(`${d.owner.full}.${d.companion}.${d.name}`);
+  }
+  for (const u of [...targets,...others]) {
+    u.locals = new Map();
+    for (const d of u.declarations) {
+      d.unit = u;
+      d.full = qualify(d.owner?.full ?? u.pkg,d.name);
+      if (d.isType) {
+        const key = keyOf(u,d.full);
+        if (!providers.has(key)) providers.set(key,{types:[],fenced:false});
+        providers.get(key).types.push(d);
+      }
+      // Own properties are handled by the lexical walk (including the
+      // initializer exception); foreign properties still block a lookup.
+      if (d.property) { register(d,'value'); continue; }
+      // An interface can coexist with a factory. A concrete constructor
+      // competes with functions, but not with receiver-specific extensions.
+      if (!d.isFun) register(d,'type');
+      if (d.receiver) {
+        if (!d.owner) extensions.push(d);
+      } else if (!d.isType || d.construct) register(d,'call');
+    }
+  }
+  function extensionSlot(u,name,type) {
+    if (type!==undefined) return type?.isType && uniqueType(type) && `ext:${type.full}`;
+    const full = externalType(u,name);
+    if (full && table.has(keyOf(u,full))) return;
+    if (!name.includes('.') && !u.imports.has(name) && u.renamed.has(full)) return;
+    return full && `ext:${full}`;
+  }
+  for (const d of extensions) {
+    const type = resolve(d.unit,d.receiver);
+    const slot = extensionSlot(d.unit,d.receiver,type);
+    if (slot) register(d,slot);
+    // An ambiguous receiver can block a slot, never prove an extension.
+    else if (type===null) for (const full of candidatesFor(d.unit,d.receiver)) register(d,`ext:${full}`,null);
+  }
+  function resolve(u,name,slot='type',protect=false,seen) {
+    if (!name) return;
+    const get = full => {
+      const key = keyOf(u,full,slot);
+      // Fence even ambiguous or inaccessible type definitions before graph
+      // assembly. An unresolved edge is not permission to show a whole file.
+      const group = protect && providers.get(key);
+      if (group && !group.fenced) {
+        for (const d of group.types) if (!d.unit.target) excluded.add(d.unit.key);
+        group.fenced = true;
+      }
+      let d = table.get(key);
+      if (slot==='type' || slot==='call') {
+        const value = table.get(keyOf(u,full,'value'));
+        if (value!==undefined && value?.unit!==u) d = d===undefined ? value : null;
+      }
+      if (d!==undefined) seen?.add(full);
+      for (let p=d?.owner;p;p=p.owner) if (!uniqueType(p)) {
+        if (protect) get(p.full);
+        return null;
+      }
+      return d;
+    };
+    const dot = name.indexOf('.');
+    if (dot>=0) {
+      const first = name.slice(0,dot);
+      const owner = resolve(u,first);
+      if (owner===undefined && !u.imports.has(first)) return get(name);
+      if (owner===null) {
+        if (protect || seen) {
+          const owners = new Set();
+          resolve(u,first,'type',protect,owners);
+          for (const full of owners) get(full+name.slice(dot));
+        }
+        return null;
+      }
+      if (!owner?.isType) return;
+      const member = get(owner.full+name.slice(dot));
+      if (!member) return member;
+      for (let p=member.owner;p;p=p.owner) if (p===owner) return member;
+      return;
+    }
+    const local = u.locals.get(`${slot}:${name}`);
+    if (local===null) {
+      const full = qualify(u.pkg,name);
+      if (table.get(keyOf(u,full,slot))===null) get(full);
+      return null;
+    }
+    if (local) return local.private ? local : get(local.full);
+    if (u.conflicts.has(name)) {
+      if (protect || seen) for (const full of u.conflicts.get(name)) get(full);
+      return null;
+    }
+    if (u.imports.has(name)) return get(u.imports.get(name));
+    const implicit = full => u.renamed.has(full) ? undefined : get(full);
+    let hit = implicit(qualify(u.pkg,name));
+    if (hit !== undefined) return hit;
+    for (const pkg of u.stars) {
+      const match = implicit(qualify(pkg,name));
+      if (match === undefined) continue;
+      hit = hit === undefined ? match : null;
+    }
+    return hit;
+  }
+  // Trace rejected lookups only against the in-memory index. A shared
+  // spelling is not a reason to remove an unrelated dependency from the graph.
+  function candidatesFor(u,name,slot) {
+    const seen = new Set();
+    resolve(u,name,slot,false,seen);
+    return seen;
+  }
+  function targetType(key,accept) {
+    return providers.get(key)?.types.some(d=>d.unit.target && !d.private && accept(d));
+  }
+  function contested(u,name,slot,accept) {
+    for (const full of candidatesFor(u,name,slot)) {
+      const key = keyOf(u,full,slot);
+      if (targetSlots.has(key) && (!accept || targetType(key,accept))) return true;
+    }
+    return false;
+  }
+  // Optional siblings must never turn an otherwise usable header or branch
+  // into a contiguous range longer than the selector can accept.
+  function shortParts(u,candidates,required = [],cap = 12) {
+    let ranges = required;
+    for (const r of candidates) {
+      if (!r || touchesRedaction(u.source,[r])) continue;
+      const next = mergeLineRanges([...ranges,r]);
+      if (next.length<=4 && next.reduce((n,[a,b])=>n+b-a+1,0)<=cap) ranges = next;
+    }
+    return ranges;
+  }
+  function typeParts(u,d,range,priority,cap) {
+    if (!d.head || !touchesRedaction(u.source,[range]) || touchesRedaction(u.source,[d.head])) {
+      return shortParts(u,priority,[range],cap);
+    }
+    // Never cut around a secret inside a child. Rebuild from independently
+    // delimited declarations of this compact state, referenced variants first.
+    const core = shortParts(u,priority,[d.head],cap);
+    const children = u.declarations.filter(s=>s.owner===d && (s.entry || s.isType) && !s.private &&
+      s.range && range[0]<=s.range[0] && s.range[1]<=range[1]).map(s=>s.range);
+    return shortParts(u,children,core,cap);
+  }
+  const shapes = new Map();
+  let remaining = 160;
+  for (const u of targets) for (const use of u.uses) {
+    let hit = resolve(u,use.name,'type',true);
+    if (use.construct && hit?.construct && resolve(u,use.name,'call')!==hit) hit = null;
+    if (!hit?.isType || hit.unit.target || (use.construct && !hit.construct) || (use.variant && !hit.owner)) {
+      if (hit === null && u.visible(use) && candidatesFor(u,use.name).size) stats.unresolved++;
+      continue;
+    }
+    const d = hit.owner ?? hit;
+    excluded.add(d.unit.key);
+    const key = `${u.key}:${d.full}`;
+    if (!u.visible(use)) continue;
+    if (!shapes.has(key)) shapes.set(key,{u,d,refs:new Set()});
+    shapes.get(key).refs.add(hit);
+  }
+  for (const {u,d,refs} of shapes.values()) {
+    if (!d.range || remaining<=0) { stats.unresolved++; continue; }
+    const extras = [];
+    if (d.sealed) {
+      for (const sub of d.unit.declarations) {
+        if (sub.private || !sub.range || (sub.owner && sub.owner!==d) || refs.has(sub) ||
+            !uniqueType(sub) || !sub.bases?.some(base=>resolve(d.unit,base)===d)) continue;
+        extras.push(sub.range);
+      }
+    }
+    const priority = [...refs].filter(s=>s!==d).map(s=>s.range);
+    const core = typeParts(d.unit,d,d.range,priority);
+    if (!refs.has(d) && !priority.some(r=>r && core.some(([a,b])=>a<=r[0] && r[1]<=b))) {
+      if (priority.some(r=>r && touchesRedaction(d.unit.source,[r]))) stats.skipped_redacted++;
+      else stats.unresolved++;
+      continue;
+    }
+    const ranges = shortParts(d.unit,extras,core);
+    remaining--;
+    groups.push({target:u.key,rank:1,shape:true,shapeId:`${d.unit.rel}:${d.full}`,
+      pieces:ranges.map(r=>evidence(d.unit,r))});
+  }
+  function externalType(u,name) {
+    if (name.includes('.')) return name;
+    if (u.imports.has(name)) return u.imports.get(name);
+    if (scalar.test(name)) return `kotlin.${name}`;
+    if (!u.stars.size) return qualify(u.pkg,name);
+  }
+  function argumentType(u,name) {
+    if (!name) return;
+    const d = resolve(u,name);
+    return d===undefined ? externalType(u,name) : d?.isType ? d : undefined;
+  }
+  function parents(u,name) {
+    const sub = resolve(u,name);
+    if (!sub?.isType || sub.private) return [];
+    if (sub.entry) return [sub.owner];
+    return sub.families ??= sub.bases.map(base=>resolve(sub.unit,base))
+      .filter(d=>d?.sealed && uniqueType(d));
+  }
+  function contestedFamily(u,name) {
+    for (const full of candidatesFor(u,name)) {
+      const group = providers.get(keyOf(u,full));
+      if (!group) continue;
+      group.related ??= group.types.some(sub=>!sub.private && sub.bases.some(base=>contested(sub.unit,base,'type',d=>d.sealed)));
+      if (group.related) return true;
+    }
+    return false;
+  }
+  function callable(u,path,slot='call') {
+    const d = resolve(u,path,slot);
+    return d===null && !contested(u,path,slot) ? undefined : d;
+  }
+  // null means a rejected edge to a target; undefined means no such edge.
+  function consumer(u,call) {
+    const {parts,receiver} = call;
+    if (call.branches) {
+      if (!receiver) {
+        // Only real type tests may infer a subject. Do not let the first
+        // branch win when a later witness points to a different state family.
+        let family, invalid = false, related = false;
+        for (const name of call.checked) {
+          const hits = parents(u,name);
+          if (hits.some(d=>d.unit.target) || (!hits.length && contestedFamily(u,name))) related = true;
+          if (hits.length!==1 || !hits[0].sealed || (family && family!==hits[0])) invalid = true;
+          else family = hits[0];
+        }
+        if (!related) return;
+        if (invalid) return null;
+        if (call.initializer) {
+          const init = resolve(u,call.initializer,'call');
+          if (init===null || (init?.construct && !parents(u,call.initializer).includes(family))) return null;
+        }
+        return family;
+      }
+      const d = resolve(u,receiver);
+      const state = x=>x?.sealed || x?.enumeration;
+      if (d===null && contested(u,receiver,'type',state)) return null;
+      if (state(d)) return d;
+      return;
+    }
+    const name = parts.at(-1);
+    if (receiver === undefined) {
+      const path = parts.join('.');
+      const d = callable(u,path);
+      if (d===null || d?.isFun) return d;
+      if (!d?.construct || !d.unit.target) return;
+      return resolve(u,path)===d ? d : null;
+    }
+    if (!receiver || parts.length!==2) return;
+    const type = resolve(u,receiver);
+    if (type===null) {
+      for (const full of candidatesFor(u,receiver)) {
+        if (name==='copy' && targetType(keyOf(u,full),d=>d.data)) return null;
+        const ext = callable(u,name,`ext:${full}`);
+        if (ext===null || ext?.unit.target) return null;
+      }
+      return;
+    }
+    if (call.inferred && !type?.construct) return;
+    if (type?.members?.has(name)) return;
+    const slot = extensionSlot(u,receiver,type);
+    const d = type?.data && name==='copy' ? type : slot ? callable(u,name,slot) : undefined;
+    if (d?.unit.target && call.inferred && resolve(u,receiver,'call')!==type) return null;
+    if (d?.unit.target && d.args) {
+      if (d.args.length!==call.args?.length) return null;
+      const known = t=>t?.isType || builtin(t);
+      let unknown = false;
+      for (const [i,arg] of d.args.entries()) {
+        const expected = argumentType(d.unit,arg), actual = argumentType(u,call.args[i]);
+        if (expected && expected===actual) continue;
+        // Different concrete arguments in an invariant slot are unrelated,
+        // unlike a projection, an ambiguous name or an unknown type variable.
+        if (builtin(expected) && builtin(actual)) return;
+        if (type?.invariant===d.args.length && known(expected) && known(actual)) return;
+        unknown = true;
+      }
+      if (unknown) return null;
+    }
+    return d;
+  }
+  for (const u of others) for (const call of u.calls) {
+    const d = consumer(u,call);
+    // Even an inadmissible caller must not return as a full graph skeleton.
+    if (!d?.unit.target) {
+      if (d===null) { excluded.add(u.key); stats.unresolved++; }
+      continue;
+    }
+    excluded.add(u.key);
+    if (d.private || d.owner?.private || !d.unit.visible(d)) continue;
+    let ranges = [call.range];
+    if (call.branches) {
+      const matches = call.branches.filter(b=>b.conditions.length && b.conditions.every(c=>parents(u,c).includes(d)));
+      if (!matches.length) { stats.unresolved++; continue; }
+      if (!call.range || matches.length !== call.branches.length || touchesRedaction(u.source,[call.range])) {
+        const partial = matches.map(m=>m.range).filter(Boolean);
+        ranges = shortParts(u,partial);
+        if (!ranges.length && partial.length) { stats.skipped_redacted++; continue; }
+        if (ranges.length && call.head) ranges = shortParts(u,[call.head],ranges);
+      }
+    }
+    if (!ranges.length || !ranges.every(Boolean) || remaining<=0) { stats.unresolved++; continue; }
+    remaining--;
+    groups.push({target:d.unit.key,rank:call.branches ? 1 : 2,callId:`${u.rel}:${call.at}`,
+      pieces:ranges.map(r=>evidence(u,r))});
+  }
+}
+
 async function collectSourceContracts({ root, paths, targetFiles, slices, symbols, entries, mentions, reserved, excluded, ig, maxBytes }) {
   const stats = { scanned: 0, files: 0, ranges: 0, tokens: 0, mentions: 0, calls: 0, shapes: 0,
     unresolved: 0, skipped_redacted: 0, skipped_budget: 0 };
   const snapshots = new Map(targetFiles.map(file => [file.rel, file]));
   const cache = new Map(), groups = [];
-  const modules = new Map(), focus = new Map();
+  const modules = new Map(), focus = new Map(), kotlin = new Map();
+  const ktFiles = targetFiles.filter(file=>KT_EXT.test(file.rel));
+  const withKotlin = ktFiles.length>0 || mentions.some(m=>KT_EXT.test(m.key));
   const workspace = new Set(paths.map(pathKey));
   for (const rel of paths.slice().sort()) {
     const key = pathKey(rel);
     if (JS_EXT.test(rel) && !isTestPath(rel) && validReferencePath(rel) && !reserved.has(key) && !excluded.has(key)) modules.set(key, rel);
+    if (withKotlin && KT_EXT.test(rel) && !reserved.has(key) && !excluded.has(key)) {
+      if (kotlinTest(rel) || !validReferencePath(rel)) excluded.add(key);
+      else kotlin.set(key,rel);
+    }
   }
   const targets = new Map();
   for (const file of targetFiles) {
@@ -671,12 +1105,15 @@ async function collectSourceContracts({ root, paths, targetFiles, slices, symbol
   const stems = [...focus.keys()].map(key => path.posix.basename(key).replace(JS_EXT, ''));
   function snapshot(key) {
     if (cache.has(key)) return cache.get(key);
-    if (stats.scanned >= 48 || !modules.has(key)) return null;
+    const rel = modules.get(key) ?? kotlin.get(key);
+    if (stats.scanned >= 48 || !rel) return null;
     stats.scanned++;
-    const rel = modules.get(key);
     cache.set(key, null);
     try {
       const source = readReference(root, rel, ig, Math.min(maxBytes, 256 * 1024));
+      if (kotlin.has(key) && containsRedactedPlaceholder(source.safeText)) {
+        source.lines.forEach((s,i)=>{ if (containsRedactedPlaceholder(s)) source.redacted.add(i+1); });
+      }
       if (source.redacted.size) excluded.add(key);
       snapshots.set(rel, { ...source.file, ok: true, safeText: source.safeText, redacted: false });
       const unit = { rel, key, source };
@@ -688,6 +1125,7 @@ async function collectSourceContracts({ root, paths, targetFiles, slices, symbol
     }
   }
   async function load(key) {
+    if (kotlin.has(key)) return null;
     const unit = snapshot(key);
     if (!unit) return null;
     if (unit.index === undefined) {
@@ -729,6 +1167,7 @@ async function collectSourceContracts({ root, paths, targetFiles, slices, symbol
   // Give explicit requests first claim on the shared 48-snapshot allowance.
   for (const { key } of mentions) snapshot(key);
   for (const { key, name } of mentions) {
+    if (KT_EXT.test(key)) continue;
     const hit = await findExport(key, name);
     if (!hit?.range) { stats.unresolved++; continue; }
     const pieces = [evidence(hit.unit, hit.range), ...hit.aliases];
@@ -738,10 +1177,15 @@ async function collectSourceContracts({ root, paths, targetFiles, slices, symbol
     }
     groups.push({ rank: 0, pieces, mention: true });
   }
-  if (!focus.size) return { groups, snapshots, stats };
+  if (withKotlin) {
+    const left = 48-stats.scanned;
+    const js = focus.size ? modules.size - [...cache.keys()].filter(key=>modules.has(key)).length : 0;
+    await collectKotlinContracts({files:ktFiles,paths:kotlin,slices,symbols,entries,mentions,snapshot,
+      allowance:left-Math.min(js,Math.floor(left/2)),groups,stats,excluded,evidence});
+  } else if (!focus.size) return { groups, snapshots, stats };
   const dirs = new Set([...targets.keys()].map(p => path.posix.dirname(p)));
   const words = new Set(stems.flatMap(s => s.split(/[._-]/).filter(w => w.length >= 3)));
-  const ordered = [...modules].map(([key,rel]) => {
+  const ordered = (focus.size ? [...modules] : []).map(([key,rel]) => {
     const stem = path.posix.basename(key).replace(JS_EXT, '');
     const rank = 2 * Number(dirs.has(path.posix.dirname(key))) + Number(stem.split(/[._-]/).some(w => words.has(w)));
     return { key, rel, rank };
@@ -785,7 +1229,7 @@ async function collectSourceContracts({ root, paths, targetFiles, slices, symbol
   }
   groups.sort((a,b) => a.rank-b.rank || byPath(a.pieces[0].rel,b.pieces[0].rel) ||
     a.pieces[0].range[0]-b.pieces[0].range[0]);
-  return { groups, snapshots, stats };
+  return { groups, snapshots, stats, withKotlin };
 }
 
 function fitSourceContracts(contracts, prior, editable, baseTokens, tokenBudget, softWarnTokens, render) {
@@ -825,7 +1269,7 @@ function fitSourceContracts(contracts, prior, editable, baseTokens, tokenBudget,
     if (group.callId) calls.add(group.callId);
     if (group.shape) {
       const last = group.pieces.at(-1);
-      shapes.add(`${last.rel}:${last.range.join('-')}`);
+      shapes.add(group.shapeId ?? `${last.rel}:${last.range.join('-')}`);
     }
   }
   stats.calls = calls.size;
@@ -2857,8 +3301,10 @@ export async function packContext(params = {}) {
     if (!slicesMap.has(readRes.rel) && !wholeFile) {
       const ranges = [];
       const matched = params.include_navigation ? new Set() : null;
+      const kotlinMatches = mentions && KT_EXT.test(readRes.rel) ? new Map() : null;
+      if (kotlinMatches) targetEntries.get(abs).kotlinMatches = kotlinMatches;
       for (const symbol of symbols) {
-        const found = await findSymbolLineRange(readRes.safeText, readRes.rel, symbol);
+        const found = await findSymbolLineRange(readRes.safeText, readRes.rel, symbol, kotlinMatches);
         const range = normalizeExplicitRange(found, readRes.lineCount);
         if (range) { ranges.push(range); matched?.add(symbol); }
         else warnings.push(`Symbol "${symbol}" not found in ${readRes.rel}; skipped.`);
@@ -2911,7 +3357,8 @@ export async function packContext(params = {}) {
     const isolated = Boolean(refs || withTests || contracts);
     const candidates = isolated ? listed.files.filter(p => !excluded.has(pathKey(p))) : listed.files;
     graph = await buildDependencyGraphAndRepoMap(workspaceRoot, candidates, {
-      ...graphOptions, maxAnalyzeFiles: 260, allowReverseSearch: !isolated, isTestPath,
+      ...graphOptions, maxAnalyzeFiles: 260, allowReverseSearch: !isolated,
+      isTestPath: contracts?.withKotlin ? rel=>isTestPath(rel) || kotlinTest(rel) : isTestPath,
       snapshots: contracts?.snapshots ?? new Map(targetFiles.map(f => [f.rel, f])),
       seedFiles: targetFiles.map((f) => f.rel),
     });

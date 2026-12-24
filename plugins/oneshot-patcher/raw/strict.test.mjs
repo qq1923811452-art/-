@@ -363,3 +363,69 @@ test('source contracts: invalid CLI combinations never echo input or leave a pla
   assert.doesNotMatch(r.stderr,/HIDDEN_HINT|unsafe/);
   assert.deepEqual(fs.readdirSync(parent),before);
 });
+
+test('Kotlin contracts: bind and Strict expose only original grants',async t=>{
+  const f=await setup(t);
+  const {workspace}=f.source,parent=path.dirname(f.plan);
+  const put=(name,code)=>fs.writeFileSync(path.join(workspace,name),'package lib\n'+code+'\n');
+  put('Wire.kt','data class Item(val weight: Int = 7)\nprivate fun hidden() = 1');
+  put('Edit.kt','fun save(item: Item) = item');
+  put('Call.kt','fun run(x: Item) = save(item = x)');
+  const out=await bind(workspace,parent,'--mention','Wire.kt:Item','--with-contracts','Edit.kt:save');
+  assert.equal(out.contract_stats.mentions,1);
+  assert.equal(out.contract_stats.shapes,1);
+  assert.equal(out.contract_stats.calls,1);
+  const xml=fs.readFileSync(out.bundle,'utf8');
+  assert.equal(xml.split('data class Item').length,2);
+  assert.deepEqual([...readMainGrants(xml,workspace).keys()],['Edit.kt']);
+  const plan=JSON.parse(fs.readFileSync(out.plan,'utf8'));
+  assert.deepEqual(Object.keys(plan),['source']);
+  for (const rel of ['Wire.kt','Call.kt']) {
+    const reply=f.reply.replace(f.source.id,out.bundle_id).replace('value.js',rel);
+    await assert.rejects(preflight(plan.source,Buffer.from(reply)),/read-only/);
+  }
+  const client=new Client({name:'strict-kotlin',version:'1'},{capabilities:{}});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport(await hostConfig('stdio',out.plan,'--share-context')));
+  const view=await client.callTool({name:'read_context',arguments:{}});
+  assert.deepEqual(view.structuredContent.targets.map(x=>x.path),['Edit.kt']);
+  assert.doesNotMatch(JSON.stringify(view),/Wire\.kt|Call\.kt|weight|hidden/);
+});
+
+test('Kotlin contracts: MCP, direct pack and CLI agree on declarations and malformed paths',async t=>{
+  const f=await setup(t), {workspace}=f.source,parent=path.dirname(f.plan);
+  fs.writeFileSync(path.join(workspace,'Store.kt'),[
+    'package lib','object Queue {',' fun read() = 1','}','private fun hush() = 0',
+    'fun same(n: Int) = n','fun same(s: String) = s','',
+  ].join('\n'));
+  const client=new Client({name:'kt-input',version:'1'},{capabilities:{}});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport({command:process.execPath,
+    args:[fileURLToPath(new URL('../server/index.mjs',import.meta.url))],
+    env:{...process.env,PLUGIN_DATA_DIR:path.join(parent,'mcp-kotlin')}}));
+  const args=mentioned_refs=>({workspace_root:workspace,targets:['value.js:n'],
+    auto_deps:false,skip_repo_map:true,include_contracts:true,mentioned_refs});
+  const call=refs=>client.callTool({name:'pack_context',arguments:args(refs)});
+  const refs=['Store.kt:Queue','Store.kt:hush','Store.kt:same','Store.kt:read','absent.kt:Other'];
+  const p=await call(refs);
+  assert.ok(!p.isError);
+  assert.equal(p.structuredContent.contract_stats.mentions,1);
+  assert.equal(p.structuredContent.contract_stats.unresolved,4);
+  const cli=fileURLToPath(new URL('./bind.mjs',import.meta.url));
+  const run=values=>spawnSync(process.execPath,[cli,workspace,parent,'--with-contracts',
+    ...values.flatMap(v=>['--mention',v]),'value.js:n'],{encoding:'utf8'});
+  const ok=run(refs);
+  assert.equal(ok.status,0,ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout).contract_stats,p.structuredContent.contract_stats);
+  for(const v of ['Store.kts:Queue','Store.kt:$bad','Store.kt:Queue.read','../NO_ECHO.kt:Name',
+    'src/androidTest/Store.kt:x','abc/StoreTest.kt:X','a.spec.kt:X','Store.kt:`x`']) {
+    await assert.rejects(packContext({...f.args,...args([v])}));
+    await assert.rejects(bind(workspace,parent,'--mention',v,'--with-contracts','value.js'));
+    const bad=await call([v]);
+    assert.equal(bad.isError,true);
+    assert.doesNotMatch(JSON.stringify(bad),/NO_ECHO/);
+  }
+  const fail=run(['../NO_ECHO.kt:X']);
+  assert.equal(fail.status,1);
+  assert.doesNotMatch(fail.stderr,/NO_ECHO/);
+});
