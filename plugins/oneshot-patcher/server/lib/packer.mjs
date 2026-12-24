@@ -654,8 +654,10 @@ async function collectKotlinContracts({files, paths, slices, symbols, entries, m
   groups, stats, excluded, evidence}) {
   const targets = [], others = [];
   const stems = new Set(), dirs = new Set(), modules = new Set(), packages = new Set();
-  async function index(unit, target) {
-    const facts = await kotlinContractIndex(unit.source.lines,unit.rel,target).catch(()=>null);
+  async function index(unit, target, entry) {
+    // C2 annotates its declaration graph in place. Keep B2's facts pristine.
+    const facts = entry?.kotlinFacts ? structuredClone(await entry.kotlinFacts()) :
+      await kotlinContractIndex(unit.source.lines,unit.rel,target).catch(()=>null);
     if (!facts) {
       if (!target) excluded.add(unit.key);
       return null;
@@ -669,7 +671,7 @@ async function collectKotlinContracts({files, paths, slices, symbols, entries, m
     if (containsRedactedPlaceholder(f.safeText)) {
       source.lines.forEach((s,i)=>{ if (containsRedactedPlaceholder(s)) source.redacted.add(i+1); });
     }
-    const u = await index({rel:f.rel,key:pathKey(f.rel),source},true);
+    const u = await index({rel:f.rel,key:pathKey(f.rel),source},true,entries.get(f.abs));
     if (!u) continue;
     const ranges = slices.get(f.rel)?.map(r=>normalizeExplicitRange(r,f.lineCount)).filter(Boolean);
     const matches = symbols.has(f.rel) ? entries.get(f.abs)?.kotlinMatches ?? new Map() : null;
@@ -1335,7 +1337,116 @@ function rankTestCases(ast, rel, modules, workspace, hint) {
   return ranked;
 }
 
-async function collectTestContracts(root, paths, modules, workspace, hint, ig, maxBytes, stats) {
+// An unmarked flat checkout is not the root Gradle module.
+const sourceSetFlags = process.platform === 'win32' ? 'i' : '';
+const sourceSet = new RegExp('(?:^|/)src/(?:main|test|androidTest)/',sourceSetFlags);
+const testRoot = new RegExp('^(?:.*?/)?src/(?:test|androidTest)/(?:java|kotlin)/',sourceSetFlags);
+function testModule(rel) {
+  const m = sourceSet.exec(rel);
+  return m ? 'src:' + pathKey(rel.slice(0,m.index)) : 'flat';
+}
+
+async function kotlinTestFocus(targets, entries, symbols) {
+  const modules = new Map();
+  const covers = (symbol,at) => symbol?.memberPath && symbol.start <= at && at < symbol.end;
+  for (const {file, tier, editableRanges} of targets) {
+    const entry = entries.get(file.abs);
+    if (tier !== 'editable' || !entry?.kotlinFacts) continue;
+    const index = await entry.kotlinFacts();
+    if (!index) continue;
+    const key = testModule(file.rel);
+    if (!modules.has(key)) modules.set(key, { slots: new Map(), mirrors: new Set(), packages: new Set() });
+    const {slots, mirrors, packages} = modules.get(key);
+    const matches = symbols.has(file.rel) && entry.kotlinMatches;
+    const picked = new Map();
+    if (matches) for (const d of index.scopesByName) {
+      const m = matches.get(d.name);
+      if (!m) continue;
+      if (m.kind) {
+        if (m.kind !== d.kind || m.startLine !== d.startLine || m.endLine !== d.endLine || picked.has(d.name)) continue;
+      } else if (!d.memberPath || d.line < m.startLine || d.line > m.endLine) continue;
+      picked.set(d.name, picked.has(d.name) ? null : d);
+    }
+    const masked = new Set(file.redactedLines);
+    if (containsRedactedPlaceholder(file.safeText)) splitLogicalLines(file.safeText).forEach((line,i) => {
+      if (containsRedactedPlaceholder(line)) masked.add(i+1);
+    });
+    const qualify = name => index.pkg ? `${index.pkg}.${name}` : name;
+    for (const d of index.declarations) {
+      if (d.private || d.receiver || d.owner?.owner) continue;
+      const owner = d.owner && qualify(d.owner.name);
+      const full = owner ? `${owner}.${d.name}` : qualify(d.name);
+      const visible = !masked.has(d.line) && (!editableRanges || editableRanges.some(([a,b]) => a <= d.line && d.line <= b));
+      const container = d.isFun && d.owner && picked.get(d.owner.name);
+      const hit = visible && (d.isFun || d.testConstructor) && (!matches || covers(picked.get(d.name),d.at) ||
+        (container?.kind === 'object' && covers(container,d.at)));
+      // Non-selected declarations still invalidate ambiguous overloads and owners.
+      const slot = {hit, owner, type:d.isType, packaged:!!index.pkg};
+      const register = name => slots.set(name,slots.has(name) ? null : slot);
+      register(full);
+      if (owner && d.companion) register(`${owner}.${d.companion}.${d.name}`);
+      if (hit) {
+        mirrors.add(pathKey(path.posix.basename(file.rel).slice(0,-3)));
+        mirrors.add(pathKey(d.owner?.name || d.name));
+        if (index.pkg) packages.add(pathKey(index.pkg.replaceAll('.','/')));
+      }
+    }
+  }
+  for (const [key,m] of modules) {
+    m.focus = new Set();
+    for (const [name,d] of m.slots) {
+      if (d?.hit && (!d.owner || m.slots.get(d.owner)?.type)) m.focus.add(name);
+    }
+    if (!m.focus.size) modules.delete(key);
+  }
+  return modules;
+}
+
+async function rankKotlinTests(root, paths, modules, jsCount, hint, ig, maxBytes, stats) {
+  const queue = [];
+  for (const rel of paths) {
+    const mod = modules.get(testModule(rel));
+    if (!mod) continue;
+    const stem = path.posix.basename(rel).slice(0,-3).replace(/(?:Tests?|Spec)$|\.(?:test|spec)(?:\..*)?$/i,'');
+    const dir = path.posix.dirname(rel).replace(testRoot,'');
+    const rank = 2 * Number(mod.mirrors.has(pathKey(stem))) + Number(mod.packages.has(pathKey(dir)));
+    queue.push({rel,mod,rank});
+  }
+  queue.sort((a,b) => b.rank-a.rank || byPath(a.rel,b.rel));
+  const ranked = [];
+  for (const {rel,mod} of queue.slice(0,32-Math.min(16,jsCount))) {
+    stats.scanned++;
+    try {
+      const source = readReference(root,rel,ig,Math.min(maxBytes,256*1024));
+      if (containsRedactedPlaceholder(source.safeText)) source.lines.forEach((line,i) => {
+        if (containsRedactedPlaceholder(line)) source.redacted.add(i+1);
+      });
+      const cases = await kotlinContractIndex(source.lines,rel,false,{...mod,redacted:source.redacted});
+      for (const c of cases || []) {
+        const ranges = c.helper ? [c.range,c.helper] : [c.range];
+        if (touchesRedaction(source,ranges)) { stats.skipped_redacted++; continue; }
+        const named = hint && c.titles.some(title => title.toLowerCase().includes(hint));
+        ranked.push({source,rel,ranges,line:c.range[0],score:(named ? 2 : 0) + Number(!c.helper)});
+      }
+    } catch {
+      // A failed optional read consumes its scan slot and is never retried.
+    }
+  }
+  return ranked.sort((a,b) => b.score-a.score || byPath(a.rel,b.rel) || a.line-b.line);
+}
+
+// Charge a turn only for a whole case accepted by fitTestContracts.
+function* testOrder(js, kotlin, stats) {
+  const queues = [js,kotlin], cursor = [0,0], accepted = [0,0];
+  while (cursor[0] < js.length || cursor[1] < kotlin.length) {
+    const lang = cursor[0] === js.length || (cursor[1] < kotlin.length && accepted[1] < accepted[0]) ? 1 : 0;
+    const before = stats.cases;
+    yield queues[lang][cursor[lang]++];
+    if (stats.cases > before) accepted[lang]++;
+  }
+}
+
+async function collectTestContracts(root, paths, modules, workspace, hint, ig, maxBytes, stats, limit) {
   const ranked = [];
   if (!modules.size) return ranked;
   const keys = [...modules.keys()];
@@ -1349,7 +1460,7 @@ async function collectTestContracts(root, paths, modules, workspace, hint, ig, m
     return similar + Number(dirs.has(path.posix.dirname(stem)));
   };
   paths.sort((a, b) => affinity(b) - affinity(a) || byPath(a, b));
-  for (const rel of paths.slice(0, 32)) {
+  for (const rel of paths.slice(0, limit)) {
     stats.scanned++;
     try {
       const source = readReference(root, rel, ig, Math.min(maxBytes, 256 * 1024));
@@ -3301,7 +3412,7 @@ export async function packContext(params = {}) {
     if (!slicesMap.has(readRes.rel) && !wholeFile) {
       const ranges = [];
       const matched = params.include_navigation ? new Set() : null;
-      const kotlinMatches = mentions && KT_EXT.test(readRes.rel) ? new Map() : null;
+      const kotlinMatches = (mentions || withTests) && KT_EXT.test(readRes.rel) ? new Map() : null;
       if (kotlinMatches) targetEntries.get(abs).kotlinMatches = kotlinMatches;
       for (const symbol of symbols) {
         const found = await findSymbolLineRange(readRes.safeText, readRes.rel, symbol, kotlinMatches);
@@ -3318,6 +3429,11 @@ export async function packContext(params = {}) {
     if (readRes.redacted) {
       warnings.push(`Redacted secrets in ${readRes.rel} (lines: ${readRes.redactedLines.join(',')})`);
     }
+    if (withTests && KT_EXT.test(readRes.rel) && !kotlinTest(readRes.rel)) {
+      let parsed;
+      targetEntries.get(abs).kotlinFacts = () => parsed ??=
+        kotlinContractIndex(splitLogicalLines(readRes.safeText), readRes.rel, true).catch(() => null);
+    }
     targetFiles.push(readRes);
   }
 
@@ -3330,7 +3446,9 @@ export async function packContext(params = {}) {
   const listed = needGraph ? await graphWindow(workspaceRoot, include, exclude)
     : withTests || mentions ? await listWorkspaceFiles(workspaceRoot, { include, exclude, maxFiles: 2500 }) : null;
   const excluded = new Set(refs?.excluded.keys());
-  const testPaths = [];
+  const testPaths = [], kotlinPaths = [];
+  const isolateKotlin = withTests && [...targetEntries.keys()].some(abs => KT_EXT.test(abs));
+  const testPath = isolateKotlin ? rel => isTestPath(rel) || kotlinTest(rel) : isTestPath;
   const reserved = new Set();
   if (withTests || mentions) {
     function reserve(abs) {
@@ -3341,10 +3459,12 @@ export async function packContext(params = {}) {
     for (const name of rawSkeletons) reserve(resolveInsideWorkspace(workspaceRoot, name));
     const editable = new Set(targetFiles.map(f => pathKey(f.rel)));
     // Partition before the scan cap: even unselected or failed tests cannot re-enter via the graph.
-    for (const rel of listed.files.filter(isTestPath).sort()) {
+    for (const rel of listed.files.filter(testPath).sort()) {
       const key = pathKey(rel);
       if (editable.has(key)) continue;
-      if (withTests && !excluded.has(key) && !reserved.has(key) && validReferencePath(rel)) testPaths.push(rel);
+      if (withTests && !excluded.has(key) && !reserved.has(key) && validReferencePath(rel)) {
+        (kotlinTest(rel) ? kotlinPaths : testPaths).push(rel);
+      }
       excluded.add(key);
     }
   }
@@ -3358,7 +3478,7 @@ export async function packContext(params = {}) {
     const candidates = isolated ? listed.files.filter(p => !excluded.has(pathKey(p))) : listed.files;
     graph = await buildDependencyGraphAndRepoMap(workspaceRoot, candidates, {
       ...graphOptions, maxAnalyzeFiles: 260, allowReverseSearch: !isolated,
-      isTestPath: contracts?.withKotlin ? rel=>isTestPath(rel) || kotlinTest(rel) : isTestPath,
+      isTestPath: isolateKotlin || contracts?.withKotlin ? rel=>isTestPath(rel) || kotlinTest(rel) : isTestPath,
       snapshots: contracts?.snapshots ?? new Map(targetFiles.map(f => [f.rel, f])),
       seedFiles: targetFiles.map((f) => f.rel),
     });
@@ -3380,7 +3500,7 @@ export async function packContext(params = {}) {
   const skeletonFiles = [];
   const skeletonSeen = new Set();
   for (const s of [...rawSkeletons, ...autoDeps]) {
-    if (refs?.excluded.has(pathKey(s)) || (withTests && isTestPath(s) && !rawSkeletons.includes(s))) continue;
+    if (refs?.excluded.has(pathKey(s)) || (withTests && testPath(s) && !rawSkeletons.includes(s))) continue;
     if (contracts && !rawSkeletons.includes(s) && excluded.has(pathKey(s))) continue;
     const readRes = contracts?.snapshots.get(s) ?? readSafeSourceFile(workspaceRoot, s, ig, {
       rejectSymlinks: !!refs || ((withTests || !!contracts) && !rawSkeletons.includes(s)), maxBytes,
@@ -3667,7 +3787,12 @@ export async function packContext(params = {}) {
     testStats = { scanned: 0, files: 0, cases: 0, ranges: 0, tokens: 0, skipped_redacted: 0, skipped_budget: 0 };
     const focus = await contractFocus(renderedTargets, symbolSlicedFiles, targetEntries);
     const workspace = new Set(listed.files.map(pathKey));
-    const ranked = await collectTestContracts(workspaceRoot, testPaths, focus, workspace, hint?.trim().toLowerCase(), ig, maxBytes, testStats);
+    const title = hint?.trim().toLowerCase();
+    const modules = kotlinPaths.length ? await kotlinTestFocus(renderedTargets,targetEntries,symbolSlicedFiles) : new Map();
+    const kotlin = await rankKotlinTests(workspaceRoot,kotlinPaths,modules,focus.size ? testPaths.length : 0,
+      title,ig,maxBytes,testStats);
+    const js = await collectTestContracts(workspaceRoot,testPaths,focus,workspace,title,ig,maxBytes,testStats,32-testStats.scanned);
+    const ranked = kotlin.length && js.length ? testOrder(js,kotlin,testStats) : kotlin.length ? kotlin : js;
     const render = items => rebuildBundleXml(renderedOutlines, publishedSkeletons.concat(items));
     const items = fitTestContracts(ranked, testStats, refs, tokenBudget, softWarnTokens, actualTokenCount, render);
     if (items.length) {

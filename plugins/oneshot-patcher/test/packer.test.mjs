@@ -3398,3 +3398,945 @@ test('Kotlin contracts: compact types admit a single visible literal property, n
     if (ok) assert.ok(xml(p).includes(`ranges="2-2"><![CDATA[${source}]]>`));
   }
 });
+
+function b2Fixture(t) {
+  const fixture = referenceFixture(t);
+  const {root, pack, xml} = fixture;
+  const put = (name, text) => writeRel(root,name,Array.isArray(text) ? text.join('\n') + '\n' : text);
+  const api = 'Api.kt', rel = 'tests/Queue.kt';
+  const source = ['package demo','fun step(n: Int = 0) = n + 1','fun other() = 0'];
+  const header = ['package demo','import org.junit.Test','import org.junit.Assert.*','class Queue {'];
+  const run = (opts={}) => pack({targets:[api+':step'],include_test_contracts:true,...opts});
+  const suite = (...rows) => put(rel,[...header,...rows,'}']);
+  const extract = (p,name=rel) => {
+    const marker = `<file path="${name}" tier="skeleton" `;
+    const parts = xml(p).split(marker);
+    assert.equal(parts.length,2,name);
+    const item = parts[1].split('</file>')[0];
+    const ranges = item.match(/ ranges="([0-9,-]+)"/)[1];
+    const bytes = fs.readFileSync(path.join(root,name));
+    const lines = bytes.toString().replace(/^\uFEFF/,'').replaceAll('\r\n','\n').replace(/\n$/,'').split('\n');
+    const body = ranges.split(',').map(pair=>{
+      const [a,b]=pair.split('-').map(Number);
+      return lines.slice(a-1,b).join('\n');
+    }).join('\n// ... [slice gap] ...\n');
+    assert.equal(p.file_hashes[name],sha256Buffer(bytes));
+    assert.ok(item.startsWith(`sha256="${p.file_hashes[name]}" total_lines="${lines.length}" ranges="${ranges}">`));
+    assert.equal(item.slice(item.indexOf('<![CDATA[')+9,-3).replaceAll(']]]]><![CDATA[>',']]>'),body);
+    return {ranges,body};
+  };
+  put(api,source);
+  return {...fixture,put,run,suite,extract,api,rel,source,header};
+}
+
+test('B2: module boundaries, non-mirror runBlocking and runTest, manual and symbol focus',async t=>{
+  const {root,put,run,extract,xml} = b2Fixture(t);
+  const api='mail/src/main/kotlin/Send.kt', file='mail/src/test/java/not/the/package/Queue.kt';
+  put(api,['package mail','suspend fun send(n:Int=1):Int {',' return n','}','fun next()=1']);
+  const text=['package mail','import org.junit.*','import org.junit.Assert.assertEquals',
+    'import kotlinx.coroutines.runBlocking','import kotlinx.coroutines.test.runTest','class Queue {',
+    ' @Test fun sibling() { assertEquals(1,next()) }',' @Test',' fun `unicode \u8bfb retry`() = runBlocking {',
+    '   val actual = send(','     n=3','   )','   assertEquals(3,actual)',' } // tail',
+    ' @Test fun gap() { assertEquals(0,0) }',' @Test(timeout=300)',' public fun defaultCase() = runTest {',
+    '   assertEquals(1,send())',' }',' @Ignore @Test fun disabled() = runTest { assertEquals(1,send()) }','}'];
+  put(file,'\uFEFF'+text.join('\r\n')+'\r\n');
+  for (const f of ['other/src/test/java/SendTest.kt','SendSpec.kt','src/test/Queue.kt']) put(f,text);
+  put('mail/src/test/kotlin/SendTest.kt',['package mail','import org.junit.Test','class Mirror {',
+    ' @Test fun sendOnly() { org.junit.Assert.assertTrue("send()" != "") }','}']);
+  const opts={targets:[api+':send']};
+  const p=await run(opts);
+  assert.deepEqual(p.skeleton_files,[file]);
+  assert.equal(p.test_contract_stats.scanned,2);
+  assert.equal(p.test_contract_stats.cases,2);
+  assert.equal(extract(p,file).ranges,'8-14,16-19');
+  for (const [line,expected] of [[2,'8-14,16-19'],[3,''],[5,'7-7']]) {
+    const args={...opts,slices:{[api]:[[line,line]]}};
+    const result=await run(args);
+    assert.deepEqual(readMainGrants(xml(result),root),readMainGrants(xml(await run({...args,include_test_contracts:false})),root));
+    assert.equal(result.test_contract_stats.cases ? extract(result,file).ranges : '',expected);
+  }
+  for (const targets of [[api],[api+':send',api+':next'],[api+':send',api]]) {
+    assert.equal(extract(await run({targets}),file).ranges,'7-14,16-19');
+  }
+});
+
+test('B2: Android aliases, multiline expected, constructor expression and atomic helper',async t=>{
+  const {put,run,extract}=b2Fixture(t);
+  const src='chat/src/main/java/Checks.kt', file='chat/src/androidTest/kotlin/Screen.kt';
+  put(src,['package domain','data class Row(val code:Int)','fun accept(n:Int) = Row(n)']);
+  const rows=['package ui','import domain.accept as submit','import domain.Row as ResultRow',
+    'import org.junit.Test as Check','import org.junit.Assert.assertEquals','class Screen {',
+    ' @Check()',' fun roundTrip() = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.Default) {',
+    '   assertEquals(4,forward(4).code)',' }',' @Check fun shape() = assertEquals(5,ResultRow(code=5).code)',
+    ' @Suppress("unused")',' @org.junit.Test(','   expected = IllegalArgumentException::class,','   timeout = 20',
+    ' )',' public fun rejects() { submit(-1) }',' private fun unused() = submit(9)',
+    ' @Suppress("unused")',' private suspend fun forward(n:Int):ResultRow {','  return submit(n=n)',' }','}'];
+  put(file,rows);
+  const check=async (suffix,ranges,cases)=>{
+    const p=await run({targets:[src+suffix]});
+    assert.equal(p.test_contract_stats.cases,cases);
+    assert.equal(extract(p,file).ranges,ranges);
+  };
+  await check(':accept','7-10,12-17,19-22',2);
+  await check(':Row','11-11',1);
+  await check('','7-17,19-22',3);
+  put(file,[...rows.slice(0,18),'}']);
+  await check(':accept','12-17',1);
+});
+
+test('B2: method hint is literal, case insensitive and never grants eligibility',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(...['one','two','three','`slow (retry)+`'].map(name=>` @Test fun ${name}() = assertEquals(1,step())`),
+    ' @Test fun `fake (retry)+`() = assertTrue("step()" != "")');
+  for (const [test_hint,ranges] of [[undefined,'5-7'],['  (ReTrY)+  ','5-6,8-8'],['fake','5-7'],['.*','5-7']]) {
+    const p=await run({test_hint});
+    assert.equal(p.test_contract_stats.cases,3);
+    assert.equal(extract(p).ranges,ranges);
+  }
+});
+
+test('B2: assertions and exception bodies require executed, scoped expressions',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test(timeout=9) fun noAssert() { step() }',
+    ' @Test fun unrelated() { val result = step(); assertEquals(1,42) }',
+    ' @Test fun closure() { val f = { assertTrue(step() > 0) }; assertNotNull(f) }',
+    ' @Test fun local() { fun go() = assertNotNull(step()) }',
+    ' @Test fun nested() { later { assertFalse(step()==0) } }',
+    ' @Test fun objectOnly() { val o = object { fun call()=step() }; assertNotNull(o) }',
+    ' @Test fun named() { val n=step(); assertTrue(flag(n=true)) }',
+    ' @Test fun parameter(step: () -> Int) { assertNotNull(step()) }',
+    ' @Test fun lambda() = kotlinx.coroutines.runBlocking { step -> assertTrue(step()) }',
+    ' @Test fun shadow() { val step = { 4 }; assertEquals(4,step()) }',
+    ' @Test fun another() { assertTrue(wrong.step()) }',
+    ' @Test fun yes() { val step = step(); assertTrue(step > 0) }',
+    ' @Test fun trapped() { assertThrows(IllegalArgumentException::class.java) { step(-1) } }',
+    ' @Test fun also() = org.junit.Assert.assertThrows("bad", E::class.java, { step(2) })');
+  const p=await run();
+  assert.equal(extract(p).ranges,'16-18');
+  assert.equal(p.test_contract_stats.cases,3);
+});
+
+test('B2: explicit, star, renamed and qualified owners resolve without borrowing other modules',async t=>{
+  const {put,rel,api,run,extract}=b2Fixture(t);
+  put(api,['package demo','object Catalog {',' fun load()=1',' fun different()=2','}','private fun hidden()=3']);
+  const set=(imports,body)=>put(rel,['package ui','import org.junit.*',...imports,'class C {',
+    ...body.map((call,i)=>` @Test fun t${i}() { Assert.assertNotNull(${call}) }`),'}']);
+  set(['import demo.*','import demo.Catalog as Books'],['Catalog.load()','Books.different()','other.Catalog.load()',
+    'Books.load()','demo.Catalog.load()','hidden()']);
+  const opts={targets:[api+':load']};
+  assert.equal(extract(await run(opts)).ranges,'9-10');
+  set(['import demo.*'],['Catalog.load()','Else.load()']);
+  assert.equal(extract(await run(opts)).ranges,'5-5');
+  put('Second.kt',['package d','object Catalog {',' fun load()=1','}']);
+  set(['import demo.*','import d.*'],['Catalog.load()']);
+  assert.equal((await run({targets:[api,'Second.kt']})).test_contract_stats.cases,0);
+  set(['import demo.Catalog.load as fetch'],['fetch()']);
+  assert.equal(extract(await run(opts)).ranges,'5-5');
+});
+
+test('B2: same-line siblings, overloads, local locator and manual ranges never widen focus',async t=>{
+  const {put,suite,api,run,extract}=b2Fixture(t);
+  suite(' @Test fun a() = assertNotNull(step())',' @Test fun b() = assertNotNull(other())');
+  put(api,['package demo','fun step()=1; fun other()=2']);
+  assert.equal(extract(await run()).ranges,'5-5');
+  assert.equal(extract(await run({slices:{[api]:[[2,2]]}})).ranges,'5-6');
+  for (const body of ['fun step()=0\nfun step(n:Int)=n','private fun step()=0',
+    'fun container(){\n fun step()=3\n}\nfun step()=1']) {
+    put(api,['package demo',body]);
+    assert.equal((await run()).test_contract_stats.cases,0,body);
+  }
+});
+
+test('B2: disabled, fake annotations, unbound Test, only setup and class members are not witnesses',async t=>{
+  const {rel,put,run}=b2Fixture(t);
+  for (const [head,member] of [
+    ['', '@Test fun check() = assertTrue(step())'],['import custom.Test','@Test fun check() = assertTrue(step())'],
+    ['import org.junit.*\nannotation class Test','@Test fun check() = assertTrue(step())'],
+    ['import org.junit.Ignore as Old\n@Old','@org.junit.Test fun check() = assertTrue(step())'],
+    ['@org.junit.jupiter.api.Disabled','@org.junit.Test fun check() = assertTrue(step())'],
+    ['import org.junit.*','@Before fun init() { step() }\n@Test fun check() = Assert.assertTrue(true)'],
+    ['import org.junit.*','@Test fun check() = Assert.assertTrue(step())\nfun step()=true'],
+    ['import org.junit.*','@Test fun check() = Assert.assertTrue(step())\nval step = { true }'],
+    ['import org.junit.*','@Test fun check() = Assert.assertTrue(step())\n}\nfun step()=true\nclass Other {'],
+    ['import org.junit.*','@org.junit.jupiter.api.TestFactory fun check() = Assert.assertTrue(step())'],
+  ]) {
+    put(rel,['package demo','import org.junit.Assert.assertTrue',head,'class C {',member,'}']);
+    assert.equal((await run()).test_contract_stats.cases,0,head+' '+member);
+  }
+});
+
+test('B2: complete independent lines, broken sibling, CDATA, no class shell or partly attached test',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun broken( { step() }',
+    ' @Test fun a() = assertNotNull(step()); fun unrelated() = 1',
+    ' fun earlier() = 1; @Test',' fun b() = assertNotNull(step())',
+    ' @Test fun c() = assertNotNull(step()) /* unclosed on this row',' comment */',
+    ' @Test fun good() = assertNotNull(step()); /* tail */ // ]]>');
+  assert.equal(extract(await run()).ranges,'11-11');
+});
+
+test('B2: helper and case line boundaries apply before merging and repeated helpers deduplicate',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  const trial=async (a,b)=>{
+    suite(' private fun forward():Int {',...Array(a-3).fill('  // pad'),'  return step()',' }',
+      ' @Test fun one() {',...Array(b-3).fill('  // fill'),'  assertEquals(1,forward())',' }',
+      ' @Test fun two() { assertNotNull(forward()); assertNotNull(forward()) }');
+    return run();
+  };
+  const full=await trial(40,120);
+  assert.equal(full.test_contract_stats.cases,2);
+  assert.equal(extract(full).ranges,'5-165');
+  assert.equal((await trial(41,120)).test_contract_stats.files,0);
+  assert.equal(extract(await trial(40,121)).ranges,'5-44,166-166');
+});
+
+test('B2: no transitive, recursive or ambiguous helper and no unrelated private baggage',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  for (const definition of ['private fun f()=g()\n private fun g()=step()',
+    'private fun f()=step(f())','private fun f()=step()\n private fun f(n:Int)=step(n)',
+    'private fun f(step:()->Int)=step()','private fun f()=step(); fun more()=3',
+    'private fun f():Int { val k = 0; return step(k) }']) {
+    suite(' '+definition,' @Test fun indirect() = assertNotNull(f())',
+      ' @Test fun direct() { assertTrue(f()); assertNotNull(step()) }');
+    assert.equal(extract(await run()).body,' @Test fun direct() { assertTrue(f()); assertNotNull(step()) }',definition);
+  }
+});
+
+test('B2: redaction rejects whole necessary groups only; outside comments do not leak',async t=>{
+  const {suite,run,extract,xml}=b2Fixture(t);
+  const key='AK'+'IA'+'9'.repeat(16);
+  const marker='[RED'+'ACTED_'+'PASSWORD]';
+  suite(' // '+key,' private fun wrapped() = step() // '+key,
+    ' @Test fun masked() { assertNotNull(wrapped()); assertNotNull(wrapped()) }',
+    ' @Test fun dirty() { assertTrue(step()) } // '+marker,
+    ' @Test fun safe() { assertNotNull(step()); assertNotNull(wrapped()) }');
+  const p=await run();
+  assert.deepEqual(p.warnings,[]);
+  assert.equal(p.test_contract_stats.skipped_redacted,2);
+  assert.equal(extract(p).ranges,'9-9');
+  for(const s of [key,marker,'redacted_lines','masked()','dirty()']) assert.ok(!xml(p).includes(s));
+});
+
+test('B2: explicit reads win, test targets are not seeds for discovery of other tests, editor refuses writes',async t=>{
+  const {root,local,suite,rel,run,xml,extract,put}=b2Fixture(t);
+  suite(' @Test fun see() = assertNotNull(step())');
+  const p=await run();
+  const edit={path:rel,expected_sha256:p.file_hashes[rel],format:'search_replace',search:'see',replace:'newName'};
+  const denied=await applyPatchBatch({...local,bundle_id:p.bundle_id,edits:[edit],atomic_all:true,dry_run:true});
+  assert.equal(denied.status,'PARTIAL_FAIL');
+  assert.match(denied.failed_hunks[0].reason,/skeleton is read-only/);
+  const manual=await run({reference_slices:{[rel]:[[1,1]]}});
+  assert.equal(manual.test_contract_stats.scanned,0);
+  assert.equal(extract(manual).ranges,'1-1');
+  const explicit=await run({skeletons:['./'+rel]});
+  assert.equal(explicit.test_contract_stats.scanned,0);
+  assert.deepEqual(explicit.skeleton_files,[rel]);
+  put('tests/Hidden.kt',['package demo','class Hidden {',' @org.junit.Test fun bad() = step()','}']);
+  const targeted=await run({targets:[rel],auto_deps:true,skip_repo_map:false});
+  assert.deepEqual([...readMainGrants(xml(targeted),root).keys()],[rel]);
+  assert.equal(targeted.test_contract_stats.scanned,0);
+  assert.doesNotMatch(xml(targeted),/Hidden\.kt/);
+});
+
+test('B2: graph partition precedes scan even when warm, preserves a non-test neighbor',async t=>{
+  const {api,put,run,xml,extract}=b2Fixture(t);
+  put(api,['package demo','import other.Util','fun step()=Util.go()']);
+  put('Util.kt',['package other','object Util {',' fun go()=1','}']);
+  put('ApiTest.kt',['package demo','import org.junit.Test','class Mirror {',
+    ' @Test fun yes() = org.junit.Assert.assertNotNull(step())',' fun no() = step()','}']);
+  for (let i=0;i<37;i++) put(`tests/F${i}.kt`,['package demo',`fun never${i}()=step()`]);
+  const args={auto_deps:true,skip_repo_map:false};
+  for (const include_contracts of [false,true]) {
+    await run({...args,include_test_contracts:false});
+    for (let repeat=0;repeat<2;repeat++) {
+      const p=await run({...args,include_contracts});
+      assert.equal(p.test_contract_stats.scanned,32);
+      assert.equal(extract(p,'ApiTest.kt').ranges,'4-4');
+      assert.ok(p.skeleton_files.includes('Util.kt'));
+      assert.doesNotMatch(xml(p),/never\d+|tests\/F\d+\.kt|fun no\(/);
+      assert.doesNotMatch(xml(p).split('<files>')[0],/ApiTest\.kt/);
+    }
+  }
+});
+
+test('B2: JS and Kotlin share 32 opens and three files; unused scan positions are lent',async t=>{
+  const {root,put,run,api}=b2Fixture(t);
+  const kotlin=['package demo','import org.junit.Test','class K {',' @Test fun works() = org.junit.Assert.assertTrue(step())','}'];
+  const js="import {beta} from './main.js';\ntest('title',()=>beta());\n";
+  const opts={targets:[api,'main.js']};
+  for(let i=0;i<36;i++) put(`main.test.${i}.js`,js);
+  put('ApiTest.kt',kotlin);
+  const count=async(jsN,ktN,args)=>{
+    const open=t.mock.method(fs,'openSync');
+    const p=await run(args);
+    const names=open.mock.calls.map(c=>c.arguments[0]).filter(s=>typeof s==='string' && s.startsWith(root+path.sep)).map(s=>path.basename(s));
+    open.mock.restore();
+    assert.equal(names.filter(s=>s.includes('.test.')).length,jsN);
+    assert.equal(names.filter(s=>s.endsWith('Test.kt')).length,ktN);
+    assert.equal(p.test_contract_stats.scanned,jsN+ktN);
+    assert.equal(p.test_contract_stats.files,3);
+    assert.equal(p.skeleton_files.some(s=>s.endsWith('.kt')),ktN>0);
+    assert.equal(p.skeleton_files.some(s=>s.endsWith('.js')),jsN>0);
+    return p;
+  };
+  await count(31,1,opts);
+  const plain=await count(32,0,{targets:['main.js']});
+  for(let i=0;i<36;i++) put(`Q${i}Test.kt`,kotlin);
+  const mixed=await count(16,16,opts);
+  assert.ok(mixed.skeleton_files.includes('ApiTest.kt'));
+  await count(0,32,{targets:[api]});
+  assert.deepEqual((await count(32,0,{targets:['main.js']})).test_contract_stats,plain.test_contract_stats);
+  await count(1,31,{...opts,exclude:Array.from({length:35},(_,i)=>`main.test.${i}.js`)});
+});
+
+test('B2: only one contract parse and one snapshot; independent C2 and navigation accounting',async t=>{
+  const {root,api,rel,put,suite,pack,xml,reference_slices}=b2Fixture(t);
+  const source='package demo\nfun step(n:Box) = n\n';
+  put(api,source);
+  put('Box.kt',['package demo','data class Box(val n:Int)']);
+  suite(' @Test fun fromBox() = assertNotNull(step(Box(9)))');
+  const opts={targets:[api],reference_slices,include_test_contracts:true};
+  const bare=await pack({...opts,include_test_contracts:false});
+  const tests=await pack(opts);
+  // web-tree-sitter seals Parser.parse. Count completed parses at disposal instead.
+  const {parseSource}=await import('../server/lib/treesitter.mjs');
+  const probe=await parseSource('package example','Probe.kt');
+  const proto=Object.getPrototypeOf(probe.tree), dispose=proto.delete;
+  probe.tree.delete();
+  const released=[];
+  const track=t.mock.method(proto,'delete',function() {
+    try { released.push(this.rootNode.text.trimEnd()); }
+    finally { dispose.call(this); }
+  });
+  const open=t.mock.method(fs,'openSync');
+  const both=await pack({...opts,include_contracts:true});
+  for (const name of [api,rel]) {
+    assert.equal(open.mock.calls.filter(c=>c.arguments[0]===path.join(root,name)).length,1,name);
+    const value=fs.readFileSync(path.join(root,name),'utf8').trimEnd();
+    assert.equal(released.filter(text=>text===value).length,1,name);
+  }
+  open.mock.restore();track.mock.restore();
+  assert.equal(both.test_contract_stats.cases,1);
+  assert.deepEqual(both.test_contract_stats,tests.test_contract_stats);
+  assert.equal(estimateTokens(xml(tests))-bare.token_count,tests.test_contract_stats.tokens);
+  assert.equal(both.contract_stats.shapes,1);
+  assert.equal(both.token_count-tests.token_count,both.contract_stats.tokens);
+  assert.deepEqual(both.reference_stats,bare.reference_stats);
+  const nav=await pack({...opts,include_contracts:true,include_navigation:true});
+  assert.deepEqual(nav.test_contract_stats,both.test_contract_stats);
+  assert.deepEqual(nav.contract_stats,both.contract_stats);
+});
+
+test('B2: oversized high-priority helper cannot orphan a piece or crowd out a short test',async t=>{
+  const {suite,run,extract,reference_slices,xml}=b2Fixture(t);
+  suite(' private fun f() = step() // '+ 'x'.repeat(2100),
+    ' @Test fun preferred() = assertTrue(f())',' @Test fun shorter() = assertTrue(step())');
+  const opts={test_hint:'preferred',token_budget:4000,reference_slices};
+  const p=await run(opts);
+  assert.equal(extract(p).ranges,'7-7');
+  assert.equal(p.test_contract_stats.skipped_budget,1);
+  assert.ok(p.test_contract_stats.tokens<=480);
+  const exact=await run({...opts,soft_warn_tokens:p.token_count});
+  assert.deepEqual(exact.test_contract_stats,p.test_contract_stats);
+  const tight=await run({...opts,soft_warn_tokens:p.token_count-1});
+  assert.equal(tight.test_contract_stats.tokens,0);
+  assert.equal(tight.test_contract_stats.skipped_budget,2);
+  assert.equal(estimateTokens(xml(p))-tight.token_count,p.test_contract_stats.tokens);
+  assert.deepEqual(tight.warnings,[]);
+});
+
+test('B2: invalid UTF-8, large snapshots and excluded paths do not fall back to graph entries',async t=>{
+  const {root,suite,rel,run,put,xml}=b2Fixture(t);
+  suite(' @Test fun yes() = assertNotNull(step())');
+  const valid=fs.readFileSync(path.join(root,rel));
+  put('BadTest.kt',Buffer.concat([valid,Buffer.of(255)]));
+  put('BigTest.kt',valid.toString()+'//'+ 'a'.repeat(256*1024));
+  put('OmitTest.kt',valid);
+  const p=await run({exclude:['OmitTest.kt'],auto_deps:true,skip_repo_map:false});
+  assert.equal(p.test_contract_stats.scanned,3);
+  assert.equal(p.test_contract_stats.cases,1);
+  assert.doesNotMatch(xml(p),/(?:Omit|Bad|Big)Test\.kt/);
+  assert.deepEqual(p.warnings,[]);
+});
+
+test('B2: nested Jupiter titles promote only literal, enabled, independent methods',async t=>{
+  const {put,rel,run,extract}=b2Fixture(t);
+  put(rel,['package demo','import org.junit.jupiter.api.*','import org.junit.jupiter.api.Assertions.assertTrue',
+    'class Parent {',' @Nested inner class Checks {',
+    '  @Test fun first() = assertTrue(step())','  @Test fun second() = assertTrue(step())',
+    '  @Test @DisplayName("dynamic $target") fun third() = assertTrue(step())',
+    '  @DisplayName("target") @Test fun fourth() = assertTrue(step())',
+    ' }',' @Disabled @Nested inner class Old {','  @Test fun target() = assertTrue(step())',' }','}']);
+  assert.equal(extract(await run({test_hint:'target'})).ranges,'6-7,9-9');
+});
+
+test('B2: root source set, unmarked paths and reserved skeletons do not alias a nested src marker',async t=>{
+  const {put,run,extract}=b2Fixture(t);
+  const target='src/main/kotlin/hidden/src/main/Api.kt';
+  put(target,['package demo','fun step()=0']);
+  const tests=['package demo','import org.junit.*','class Row {',' @Test fun pass() = Assert.assertNotNull(step())','}'];
+  for (const file of ['ApiTest.kt','m/src/test/kotlin/Other.kt','src/androidTest/java/Actual.kt','src/test/kotlin/Reserved.kt']) put(file,tests);
+  const p=await run({targets:[target],skeletons:['src/test/kotlin/Reserved.kt']});
+  assert.equal(p.test_contract_stats.scanned,1);
+  assert.equal(extract(p,'src/androidTest/java/Actual.kt').ranges,'4-4');
+});
+
+test('B2: V2 unbound assertion names never establish a JUnit constraint',async t=>{
+  const {put,rel,run,extract}=b2Fixture(t);
+  const rows=['package demo','import org.junit.Test','class C {',
+    ' @Test fun a() = assertEquals(1,step())',' @Test fun b() = assertTrue(step()>0)',
+    ' @Test fun c() = assertFalse(step()<0)',' @Test fun d() = assertNotNull(step())',
+    ' @Test fun e() = assertThrows(E::class.java) { step() }',
+    ' @Test fun good() = org.junit.Assert.assertNotNull(step())','}'];
+  put(rel,rows);
+  assert.equal(extract(await run()).ranges,'9-9');
+  put(rel,[...rows.slice(0,2),'import org.junit.Assert.assertTrue as verify',
+    'import other.assertFalse',...rows.slice(2,-1),' @Test fun alias() = verify(step()>0)','}']);
+  assert.equal(extract(await run()).ranges,'11-12');
+});
+
+test('B2: V2 coroutine shells require a binding even inside expected tests',async t=>{
+  const {put,rel,run,extract}=b2Fixture(t);
+  const rows=['class C {',' @Test fun fake() = runBlocking { assertNotNull(step()) }',
+    ' @Test(expected=E::class) fun wrong() { runTest { step() } }',
+    ' @Test fun real() = kotlinx.coroutines.test.runTest { assertNotNull(step()) }','}'];
+  const head=['package demo','import org.junit.Test','import org.junit.Assert.assertNotNull'];
+  put(rel,[...head,...rows]);
+  assert.equal(extract(await run()).ranges,'7-7');
+  put(rel,[...head,'import kotlinx.coroutines.*','import kotlinx.coroutines.test.runTest',...rows]);
+  assert.equal(extract(await run()).ranges,'7-9');
+  put(rel,[...head,'import kotlinx.coroutines.runBlocking as block','import custom.runTest',...rows.slice(0,-1),
+    ' @Test fun alias() = block { assertNotNull(step()) }','}']);
+  assert.equal(extract(await run()).ranges,'9-10');
+});
+
+test('B2: V2 an owner from the default package needs an import in named tests',async t=>{
+  const {put,api,rel,run,extract}=b2Fixture(t);
+  put(api,['object Catalog { fun load() = 1 }']);
+  const ranges=async (...head)=>{
+    put(rel,[...head,'class C {',' @org.junit.Test fun original() = org.junit.Assert.assertNotNull(Catalog.load())',
+      ' @org.junit.Test fun alias() = org.junit.Assert.assertNotNull(Books.load())','}']);
+    const p=await run({targets:[api+':load']});
+    assert.equal(p.test_contract_stats.scanned,1);
+    return p.test_contract_stats.cases ? extract(p).ranges : '';
+  };
+  assert.equal(await ranges('package ui'),'');
+  assert.equal(await ranges('package ui','import Catalog as Books'),'5-5');
+  assert.equal(await ranges('package ui','import Catalog'),'4-4');
+  assert.equal(await ranges(),'2-2');
+  assert.equal(await ranges('import Catalog as Books'),'4-4');
+  assert.equal(await ranges('import Catalog','import Catalog as Books'),'4-5');
+});
+
+test('B2: V2 member aliases block implicit owners but retain explicit and qualified calls',async t=>{
+  const {put,api,rel,run,extract}=b2Fixture(t);
+  put(api,['package demo','object Catalog { fun load() = 1 }']);
+  for (const [pkg,imp,expected] of [['demo','','7-8'],['ui','import demo.*','7-8'],
+    ['demo','import demo.Catalog','6-8'],['ui','import demo.Catalog','6-8'],['','','7-8']]) {
+    put(rel,[pkg && 'package '+pkg,'import demo.Catalog.load as fetch',imp,'import org.junit.*','class Checks {',
+      ' @Test fun original() = Assert.assertNotNull(Catalog.load())',
+      ' @Test fun alias() = Assert.assertNotNull(fetch())',
+      ' @Test fun qualified() = Assert.assertNotNull(demo.Catalog.load())','}']);
+    assert.equal(extract(await run({targets:[api+':load']})).ranges,expected,pkg+' '+imp);
+  }
+});
+
+test('B2: V2 object symbols include only callable methods of the selected declaration',async t=>{
+  const {api,put,suite,run,extract}=b2Fixture(t);
+  put(api,['package demo','fun load() = 9','object Catalog {',' fun load() = 1',' fun next() = 2',
+    ' private fun hidden() = 3','}','object Other { fun load() = 4 }']);
+  suite(...['load()','Other.load()','Catalog.hidden()','Catalog.load()','Catalog.next()'].map((call,i)=>
+    ` @Test fun t${i}() = assertNotNull(${call})`));
+  const opts={targets:[api+':Catalog']};
+  assert.equal(extract(await run(opts)).ranges,'8-9');
+  assert.equal(extract(await run({targets:[api+':load',...opts.targets]})).ranges,'5-5,8-9');
+  assert.equal((await run({...opts,slices:{[api]:[[3,3]]}})).test_contract_stats.cases,0);
+  assert.equal(extract(await run({...opts,slices:{[api]:[[4,4]]}})).ranges,'8-8');
+  put(api,['package demo','object Catalog { fun load() = 1 }; fun load() = 9']);
+  assert.equal(extract(await run(opts)).ranges,'8-8');
+});
+
+test('B2: V2 comments stay on forwarding lines and do not hide a literal display name',async t=>{
+  const {suite,put,rel,run,extract}=b2Fixture(t);
+  suite(' private fun f(n:Int) = step(n=n) // tail',' private fun g():Int {',
+    '  return step() /* note */ // end',' }',' @Test fun a() = assertNotNull(f(3))',
+    ' @Test fun b() = assertNotNull(g())');
+  const p=await run();
+  assert.equal(p.test_contract_stats.cases,2);
+  assert.equal(extract(p).ranges,'5-10');
+  put(rel,['package demo','import org.junit.jupiter.api.*','import org.junit.jupiter.api.Assertions.assertNotNull',
+    'class C {',...['a','b','c'].map(name=>` @Test fun ${name}() = assertNotNull(step())`),
+    ' @Test @DisplayName("promote" /* c */) fun d() = assertNotNull(step())','}']);
+  assert.equal(extract(await run({test_hint:'promote'})).ranges,'5-6,8-8');
+});
+
+test('B2: V2 extension members are neither tests nor unqualified helper bindings',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun Int.bad() = assertNotNull(step())',
+    ' private fun String.forward() = step()',' @Test fun fake() = assertNotNull(forward())',
+    ' @Test fun good() = assertNotNull(step())');
+  assert.equal(extract(await run()).ranges,'8-8');
+  suite(' private fun String.step() = 0',' private fun forward() = step()',
+    ' private fun <T> List<T>.forward() = step()', ' @Test fun real() = assertNotNull(forward())',
+    ' @Test fun direct() = assertNotNull(step())');
+  assert.equal(extract(await run()).ranges,'6-6,8-9');
+});
+
+test('B2: V2 source set markers follow platform case rules before scanning',async t=>{
+  const {put,run,extract,source}=b2Fixture(t);
+  const api='m/Src/Main/Api.kt', standard='m/src/test/kotlin/Example.kt', flat='tests/Flat.kt';
+  put(api,source);
+  const rows=['package demo','class C {',' @org.junit.Test fun active() = org.junit.Assert.assertNotNull(step())','}'];
+  for (const name of [standard,flat]) put(name,rows);
+  const p=await run({targets:[api]});
+  const chosen=process.platform === 'win32' ? standard : flat;
+  assert.equal(p.test_contract_stats.scanned,1);
+  assert.deepEqual(p.skeleton_files.map(s=>s.toLowerCase()),[chosen.toLowerCase()]);
+  assert.equal(extract(p,p.skeleton_files[0]).ranges,'3-3');
+});
+
+test('B2: V2 grouped annotations inspect every sibling and keep invocation arguments local',async t=>{
+  const {put,rel,run,extract}=b2Fixture(t);
+  put(rel,['package demo','import org.junit.*','import org.junit.Ignore as Off',
+    'class C {',' @[Test Ignore] fun a() = Assert.assertNotNull(step())',
+    ' @[Test() Off] fun b() = Assert.assertNotNull(step())',
+    ' @[Test() Off("pause")] fun c() = Assert.assertNotNull(step())',
+    ' @[Test org.junit.jupiter.api.Disabled] fun d() = Assert.assertNotNull(step())',
+    ' @[Suppress("x") Test] fun good() = Assert.assertNotNull(step())',
+    ' @[Suppress("x") Test(expected=E::class)] fun throwsCase() { step() }',
+    ' @[Other(expected=E::class) Test()] fun noConstraint() { step() }','}',
+    '@[Suppress("unused") Off] class Old {',' @Test fun old() = Assert.assertNotNull(step())','}']);
+  assert.equal(extract(await run()).ranges,'9-10');
+});
+
+test('B2: V2 qualified expected exceptions are constraints but None and ordinary references are not',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test(expected=org.junit.Test.None::class) fun none() { step() }',
+    ' @Test(expected=demo.Bad::other) fun ref() { step() }',
+    ' @Test(expected=java.lang.IllegalArgumentException::class) fun rejects() { step() }');
+  assert.equal(extract(await run()).ranges,'7-7');
+});
+
+test('B2: V2 imports across blank lines share aliases, conflicts and wrapper bindings',async t=>{
+  const {put,rel,run,extract}=b2Fixture(t);
+  const rows=['package demo','import org.junit.Test as Check','','import kotlinx.coroutines.runBlocking as block',
+    '','import org.junit.Assert.assertNotNull as verify'];
+  const body=['class C {',' @Check fun active() = block { verify(step()) }','}'];
+  put(rel,[...rows,...body]);
+  assert.equal(extract(await run()).ranges,'8-8');
+  for (const other of ['Check','block','verify']) {
+    put(rel,[...rows,'','import custom.wrong as '+other,...body]);
+    assert.equal((await run()).test_contract_stats.cases,0,other);
+  }
+});
+
+test('B2: V3 infix operator names do not read local vals, but operands do',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun unrelated() { val to=step(); assertEquals(1 to 2, 1 to 2) }',
+    ' @Test fun nested() { val to=step(); assertNotNull(1 to 2 to 3) }',
+    ' @Test fun left() { val to=step(); assertNotNull(to to 1) }',
+    ' @Test fun right() { val to=step(); assertNotNull(1 to to) }',
+    ' @Test fun direct() = assertNotNull(step() to 2)');
+  assert.equal(extract(await run()).ranges,'7-9');
+});
+
+test('B2: V3 when binds after its initializer, with the same scope in arguments and statements',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun fake() = assertEquals(9, when (val step = { 9 }) { else -> step() })',
+    ' @Test fun bad() { val x=step(); when(val x=42) { else -> assertEquals(42,x) } }',
+    ' @Test fun unused() { when(val x=step()) { else -> assertEquals(9,9) } }',
+    ' @Test fun chain() { val v=step(); when(val x=v) { else -> assertNotNull(x) } }',
+    ' @Test fun actual() { when(val step=step()) { else -> assertNotNull(step) } }',
+    ' @Test fun nested() = kotlinx.coroutines.runBlocking { when(val x=step()) { else -> assertTrue(x>0) } }',
+    ' @Test fun after() { when(val step={9}) { else -> step() }; assertNotNull(step()) }');
+  assert.equal(extract(await run()).ranges,'9-11');
+});
+
+test('B2: V3 coroutine results may consume local tails but never re-enable outer val chains',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  const block='kotlinx.coroutines.runBlocking';
+  suite(` @Test fun extra() { val x=step(); val y=${block} { x }; assertNotNull(y) }`,
+    ` @Test fun discarded() { val x=${block} { val y=step(); 9 }; assertNotNull(x) }`,
+    ` @Test fun chain() { val x=${block} { val a=step(); val b=a; b }; assertNotNull(x) }`,
+    ` @Test fun tail() { val x=${block} { val y=step(); y }; assertNotNull(x) }`,
+    ` @Test fun inner() { val unused=${block} { val x=step(); assertNotNull(x) } }`,
+    ` @Test fun fromOuter() { val x=step(); val u=${block} { assertNotNull(x) } }`);
+  assert.equal(extract(await run()).ranges,'8-10');
+});
+
+test('B2: V3 receiver and zero-argument lambdas do not introduce an implicit it',async t=>{
+  const {suite,put,api,run,extract}=b2Fixture(t);
+  for (const wrapper of ['kotlinx.coroutines.runBlocking','kotlinx.coroutines.test.runTest']) {
+    suite(` @Test fun read() { val it=step(); ${wrapper} { assertNotNull(it) } }`);
+    assert.equal(extract(await run()).ranges,'5-5');
+  }
+  put(api,['package demo','fun it() = 1']);
+  suite(' @Test fun shadow() { val it={4}; kotlinx.coroutines.runBlocking { assertNotNull(it()) } }',
+    ' @Test fun explicit() = kotlinx.coroutines.runBlocking { it -> assertNotNull(it()) }',
+    ' @Test fun rb() = kotlinx.coroutines.runBlocking { assertNotNull(it()) }',
+    ' @Test fun rt() = kotlinx.coroutines.test.runTest { assertNotNull(it()) }',
+    ' @Test fun ex() { assertThrows(E::class.java) { it() } }');
+  assert.equal(extract(await run({targets:[api]})).ranges,'7-9');
+});
+
+test('B2: V3 assertThrows unwraps only a resolved JUnit ThrowingRunnable execution block',async t=>{
+  const {put,header,rel,run,extract}=b2Fixture(t);
+  const sam='org.junit.function.ThrowingRunnable';
+  const use=arg=>`assertThrows(E::class.java, ${arg} { step(-1) })`;
+  put(rel,[...header.slice(0,3),`import ${sam}`,`import ${sam} as R`,'class C {',
+    ' @Test fun msg() { assertThrows(step().toString(), E::class.java) { other() } }',
+    ` @Test fun local() { val R={}; ${use('R')} }`,
+    ` @Test fun fake() { ${use('custom.ThrowingRunnable')} }`,
+    ` @Test fun named() { ${use('ThrowingRunnable')} }`,
+    ` @Test fun full() { ${use(sam)} }`,
+    ' @Test fun alias() { assertThrows("bad", E::class.java, R({ step(-1) })) }','}']);
+  assert.equal(extract(await run()).ranges,'10-12');
+  for (const extra of ['', 'import custom.ThrowingRunnable','class ThrowingRunnable(val run: () -> Unit)']) {
+    put(rel,[...header.slice(0,3),extra,'class C {',` @Test fun fake() { ${use('ThrowingRunnable')} }`,'}']);
+    assert.equal((await run()).test_contract_stats.cases,0);
+  }
+});
+
+test('B2: V3 the JUnit None sentinel is not an expected exception under an alias',async t=>{
+  const {put,header,rel,run,extract}=b2Fixture(t);
+  put(rel,[...header.slice(0,3),'import org.junit.Test.None as Never','import java.lang.IllegalStateException as Boom',
+    'class C {',' @Test(expected = Never::class) fun no() { step() }',
+    ' @Test(expected = Test.None::class) fun no2() { step() }',
+    ' @Test(expected = Boom::class) fun yes() { step() }',
+    ' @Test(expected = Never::class) fun direct() { assertNotNull(step()) }','}']);
+  assert.equal(extract(await run()).ranges,'9-10');
+});
+
+test('B2: V3 custom annotations with disabled names cannot suppress real JUnit cases',async t=>{
+  const {put,header,rel,run,extract}=b2Fixture(t);
+  for (const extra of ['annotation class Ignore','import custom.Ignore','import custom.Tag as Ignore']) {
+    put(rel,[...header.slice(0,3),'import org.junit.Ignore as Off','import custom.Disabled',extra,
+      '@Ignore class C {',' @Test @Off fun skip() = assertNotNull(step())',
+      ' @[Test Ignore] fun yes() = assertNotNull(step())',
+      ' @Test @Disabled fun also() = assertNotNull(step())','}']);
+    assert.equal(extract(await run()).ranges,'9-10',extra);
+  }
+});
+
+test('B2: V3 companion names shadow calls and assertions without disabling unrelated members',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  for (const decl of ['fun step() = 9','val step = { 9 }']) {
+    suite(' companion object Named {',`  ${decl}`,'  fun assertTrue(b: Boolean) = Unit',' }',
+      ' @Test fun local() = assertNotNull(step())',
+      ' @Test fun fake() = assertTrue(demo.step()>0)',
+      ' @Test fun ok() = assertNotNull(demo.step())');
+    assert.equal(extract(await run()).ranges,'11-11');
+  }
+  suite(' companion object { fun distinct() = 2 }',' @Test fun good() = assertNotNull(step())');
+  assert.equal(extract(await run()).ranges,'6-6');
+});
+
+test('B2: V3 explicit companion paths and owner shortcuts agree, arbitrary owner paths do not',async t=>{
+  const {put,api,suite,run,extract}=b2Fixture(t);
+  for (const name of ['Maker','']) {
+    put(api,['package demo','class Store {',` companion object ${name} {`,'  fun make() = 1',' }','}']);
+    suite(' @Test fun wrong() = assertNotNull(Store.Other.make())',
+      ' @Test fun shortName() = assertNotNull(Store.make())',
+      ` @Test fun explicit() = assertNotNull(Store.${name || 'Companion'}.make())`);
+    assert.equal(extract(await run({targets:[api]})).ranges,'6-7');
+  }
+});
+
+test('B2: V3 annotations and classes with only hidden constructors are not production constructors',async t=>{
+  const {put,api,suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun make() = assertNotNull(Row(1))');
+  for (const decl of ['annotation class Row(val n: Int)','class Row {\n private constructor(n: Int) {}\n}',
+    'class Row private constructor(n: Int)']) {
+    put(api,['package demo',decl]);
+    assert.equal((await run({targets:[api]})).test_contract_stats.cases,0,decl);
+  }
+  put(api,['package demo','class Row {',' constructor(n:Int) {}','}']);
+  assert.equal(extract(await run({targets:[api]})).ranges,'5-5');
+});
+
+test('B2: V3 one safe forwarding proof suffices regardless of the order of rejected branches',async t=>{
+  const {suite,run,extract,xml}=b2Fixture(t);
+  const marker=['[RED','ACTED_','AWS_KEY]'].join('');
+  for (const checks of ['assertNotNull(a()); assertNotNull(b())','assertNotNull(b()); assertNotNull(a())',
+    'assertEquals(a(),b())','val v = a()+b(); assertNotNull(v)']) {
+    suite(` private fun a() = step() // ${marker}`,' private fun b() = step()',` @Test fun ok() { ${checks} }`);
+    const p=await run();
+    assert.equal(extract(p).ranges,'6-7');
+    assert.equal(p.test_contract_stats.skipped_redacted,0);
+    assert.ok(!xml(p).includes(marker));
+  }
+});
+
+test('B2: V3 this selects only the current suite helper, never a different receiver or recursion',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' private fun f() = step()',' private fun loop():Int = step(this.loop())',
+    ' @Test fun bad() = assertNotNull(other.f())',
+    ' @Test fun wrongThis() = kotlinx.coroutines.runBlocking { assertNotNull(this.f()) }',
+    ' @Test fun recurse() = assertNotNull(this.loop())',
+    ' @Test fun ok() = assertNotNull(this.f())');
+  assert.equal(extract(await run()).ranges,'5-5,10-10');
+});
+
+test('B2: V3 same-module mirror affinity survives competing file names in another active module',async t=>{
+  const {put,run,extract}=b2Fixture(t);
+  const a='alpha/src/main/java/Small.kt',b='beta/src/main/java/Store.kt',rel='beta/src/test/java/StoreTest.kt';
+  put(a,['package first','fun zero() = 0']);
+  put(b,['package demo','fun step() = 1']);
+  for (let i=0;i<32;i++) put(`alpha/src/test/kotlin/d${i}/StoreTest.kt`,[`package d${i}`,`class Noise${i}`]);
+  put(rel,['package demo','import org.junit.*','class S {',' @Test fun ok() = Assert.assertNotNull(step())','}']);
+  for (const targets of [[a,b],[b,a]]) {
+    const p=await run({targets});
+    assert.equal(p.test_contract_stats.scanned,32);
+    assert.equal(extract(p,rel).ranges,'4-4');
+  }
+});
+
+test('B2: V3 a visible same-package property still shadows a star import outside its focus',async t=>{
+  const {put,rel,api,run,extract}=b2Fixture(t);
+  put('Alt.kt',['package ui','val step = { 9 }','fun different() = 1']);
+  put(rel,['package ui','import org.junit.*','import demo.*','class C {',
+    ' @Test fun fake() = Assert.assertNotNull(step())',' @Test fun real() = Assert.assertNotNull(demo.step())','}']);
+  assert.equal(extract(await run({targets:[api+':step','Alt.kt:different']})).ranges,'6-6');
+});
+
+test('B2: V3 a rejected second choice does not spend a language turn',async t=>{
+  const {api,rel,suite,put,run,extract}=b2Fixture(t);
+  put('main.js','export function plus(n) { return n+1; }\n');
+  const js='main.test.js';
+  put(js,["import {plus} from './main.js';",
+    "test('one', () => assert.equal(plus(1),2));",
+    `test('two', () => assert.equal(plus(1),2)); // ${'x'.repeat(2600)}`,
+    "test('six', () => assert.equal(plus(1),2));"]);
+  suite(...['one','two','six'].map(s=>`  @Test fun ${s}() = assertNotNull(step())`));
+  const opts={targets:['main.js:plus',api+':step'],token_budget:4000,soft_warn_tokens:4000};
+  const expected=await run({...opts,include_test_contracts:false,
+    reference_slices:{[js]:[[2,2],[4,4]],[rel]:[[5,5]]}});
+  const tight=await run({...opts,soft_warn_tokens:expected.token_count});
+  assert.equal(extract(tight,js).ranges,'2-2,4-4');
+  assert.equal(extract(tight).ranges,'5-5');
+  assert.equal(tight.test_contract_stats.cases,3);
+  assert.equal(tight.test_contract_stats.skipped_budget,3);
+  assert.equal(tight.token_count,expected.token_count);
+  assert.equal(tight.test_contract_stats.tokens,expected.reference_stats.tokens);
+  const wide=await run(opts);
+  assert.equal(wide.test_contract_stats.cases,5);
+  assert.equal(extract(wide).ranges,'5-7');
+});
+
+test('B2: V4 conflicting disabled annotations are not evidence even under aliases',async t=>{
+  const {rel,put,run,extract}=b2Fixture(t);
+  for (const full of ['org.junit.Ignore','org.junit.jupiter.api.Disabled','org.junit.jupiter.api.TestFactory']) {
+    const short=full.split('.').at(-1);
+    for (const alias of [false,true]) {
+      const suffix=alias?' as Off':'';
+      const imports=[`import ${full}${suffix}`,`import custom.${short}${suffix}`];
+      if (alias) imports.reverse();
+      const mark=alias?'Off':short;
+      put(rel,['package demo','import org.junit.Test','import org.junit.Assert.assertNotNull',...imports,
+        'class C {',` @[Test ${mark}] fun no() = assertNotNull(step())`,
+        ' @Test fun yes() = assertNotNull(step())','}',`@${mark} class Other {`,
+        ' @Test fun disabled() = assertNotNull(step())','}']);
+      assert.equal(extract(await run()).ranges,'8-8',full+suffix);
+    }
+  }
+});
+
+test('B2: V4 value and function shadows cannot hide JUnit annotation types or packages',async t=>{
+  const {rel,put,run,extract}=b2Fixture(t);
+  for (const member of ['val Ignore = false','fun Ignore() = false','val org = "acme"','val Test = false']) {
+    put(rel,['package demo','import org.junit.*','import org.junit.Assert.assertNotNull','class C {',
+      ` ${member}`,' @Ignore @Test fun disabled() = assertNotNull(step())',
+      ' @org.junit.Ignore @org.junit.Test fun alsoOff() = assertNotNull(step())',
+      ' @org.junit.Test fun qualified() = assertNotNull(step())',
+      ' @Test fun normal() = assertNotNull(step())','}']);
+    assert.equal(extract(await run()).ranges,'8-9',member);
+  }
+  put(rel,['package demo','import org.junit.*','annotation class Test','annotation class Ignore','class C {',
+    ' @Test fun fake() = Assert.assertNotNull(step())',
+    ' @Ignore @org.junit.Test fun real() = Assert.assertNotNull(step())','}']);
+  assert.equal(extract(await run()).ranges,'7-7');
+});
+
+test('B2: V4 production values cannot impersonate the annotation namespace',async t=>{
+  const {api,rel,put,run,extract}=b2Fixture(t);
+  put(api,['package demo','fun step() = 1','val Ignore = true','val Test = 1']);
+  put(rel,['package demo','import org.junit.*','class C {',
+    ' @Test @Ignore fun disabled() = Assert.assertNotNull(step())',
+    ' @Test fun good() = Assert.assertNotNull(step())','}']);
+  assert.equal(extract(await run()).ranges,'5-5');
+});
+
+test('B2: V4 aliases cannot expose a lower priority star provider or erase a competing one',async t=>{
+  const {api,rel,put,run,extract}=b2Fixture(t);
+  for (const binding of ['fun step() = 9','val step = { 9 }']) {
+    put('Alpha.kt',['package alpha',binding,'fun outside() = 3']);
+    for (const [pkg,list] of [['alpha',['demo.*']],['ui',['alpha.*','demo.*']],['ui',['demo.*','alpha.*']]]) {
+      const header=['package '+pkg,'import org.junit.*','import alpha.step as localStep',...list.map(x=>'import '+x)];
+      const methods=['class C {',' @Test fun shadowed() = Assert.assertNotNull(step())',
+        ' @Test fun local() = Assert.assertNotNull(localStep())',
+        ' @Test fun ok() = Assert.assertNotNull(demo.step())','}'];
+      const opts={targets:['Alpha.kt:outside',api+':step']};
+      put(rel,[...header,...methods]);
+      const line=header.length+4;
+      assert.equal(extract(await run(opts)).ranges,`${line}-${line}`,pkg+binding);
+      put(rel,[...header,'import demo.step',...methods]);
+      assert.equal(extract(await run(opts)).ranges,`${line-1}-${line-1},${line+1}-${line+1}`);
+    }
+  }
+});
+
+test('B2: V4 renamed owners do not silently resolve to another star import',async t=>{
+  const {api,rel,put,run,extract}=b2Fixture(t);
+  for (const pkg of ['demo','alt']) put(pkg==='demo'?api:'Alt.kt',['package '+pkg,'object Repo {',' fun read()=1','}']);
+  put(rel,['package ui','import org.junit.*','import demo.*','import alt.*','import alt.Repo as Other','class C {',
+    ' @Test fun ambiguous() = Assert.assertNotNull(Repo.read())',
+    ' @Test fun renamed() = Assert.assertNotNull(Other.read())',
+    ' @Test fun direct() = Assert.assertNotNull(demo.Repo.read())','}']);
+  assert.equal(extract(await run({targets:[api,'Alt.kt']})).ranges,'8-9');
+});
+
+test('B2: V4 damaged expression recovery stays inside one physical line',async t=>{
+  const {rel,put,run,extract}=b2Fixture(t);
+  const header=['package demo','import org.junit.*','class C {'];
+  const good=' @Test fun good() = Assert.assertNotNull(step())';
+  for (const broken of [[' @Test fun broken() = foo(',' @Ignore'],[' @Test fun broken() = (','  1 + )']]) {
+    put(rel,[...header,...broken,good,'}']);
+    assert.equal((await run()).test_contract_stats.cases,0);
+  }
+  put(rel,[...header,' @Test fun broken() = (1 + )',good,'}']);
+  assert.equal(extract(await run()).ranges,'5-5');
+});
+
+test('B2: V4 a non-navigation callee may be a focused result, not an uncalled lambda',async t=>{
+  const {api,put,suite,run,extract}=b2Fixture(t);
+  put(api,['package demo','fun step(n:Int=0): () -> Int = { n }']);
+  suite(' @Test fun fake() { val step={7}; assertEquals(7,step()) }',
+    ' @Test fun closure() { val f={step()}; assertNotNull(f) }',
+    ' @Test fun indirect() { val f=step(); val g=f; assertNotNull(g()) }',
+    ' @Test fun call() = assertEquals(0,step()())',
+    ' @Test(expected=E::class) fun ex() { step(-1)() }',
+    ' @Test fun saved() { val f=step(); assertEquals(0,f()) }');
+  assert.equal(extract(await run()).ranges,'8-10');
+});
+
+test('B2: V4 destructuring binds components, not a sibling or a mutable alias',async t=>{
+  const {api,put,suite,run,extract}=b2Fixture(t);
+  put(api,['package demo','data class Receipt(val code:Int, val text:String)','fun step(n:Int) = Receipt(n,"ok")']);
+  suite(' @Test fun unused() { val (code)=step(1); assertEquals(1,1) }',
+    ' @Test fun mutable() { var (code)=step(2); code=7; assertEquals(7,code) }',
+    ' @Test fun shadow() { val (code)=step(3); if(true) { val code=4; assertEquals(4,code) } }',
+    ' @Test fun first() { val (code)=step(4); assertEquals(4,code) }',
+    ' @Test fun second() { val (_,text)=step(5); assertNotNull(text) }');
+  assert.equal(extract(await run()).ranges,'8-9');
+});
+
+test('B2: V4 an enum with no body has no constructor witness',async t=>{
+  const {put,api,suite,run}=b2Fixture(t);
+  put(api,['package demo','enum class Empty']);
+  suite(' @Test fun fake() = assertNotNull(Empty())');
+  assert.equal((await run({targets:[api]})).test_contract_stats.cases,0);
+});
+
+test('B2: V4 a public secondary constructor remains callable behind a private primary',async t=>{
+  const {put,api,suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun actual() = assertNotNull(Row())');
+  for (const visibility of ['private ','']) {
+    put(api,['package demo','class Row private constructor(val n:Int) {',` ${visibility}constructor() : this(0)`,'}']);
+    const p=await run({targets:[api+':Row'],include_contracts:true});
+    if (visibility) assert.equal(p.test_contract_stats.cases,0);
+    else assert.equal(extract(p).ranges,'5-5');
+  }
+});
+
+test('B2: V4 Jupiter assertThrows only consumes its executable, never the message supplier',async t=>{
+  const {rel,put,run,extract}=b2Fixture(t);
+  put(rel,['package demo','import org.junit.jupiter.api.*','class C {',
+    ' @Test fun message() = Assertions.assertThrows(E::class.java, { other() }) { step().toString() }',
+    ' @Test fun direct() = Assertions.assertThrows(E::class.java, { step() }, "failure")',
+    ' @Test fun tail() = Assertions.assertThrows(E::class.java) { step() }','}']);
+  assert.equal(extract(await run()).ranges,'5-6');
+});
+
+test('B2: V4 safe calls and references are not qualified declaration paths',async t=>{
+  const {api,put,suite,run,extract}=b2Fixture(t);
+  put(api,['package demo','object Catalog {',' fun load()=4','}']);
+  suite(' @Test fun safe() = assertNotNull(Catalog?.load())',
+    ' @Test(expected=a?.b::class) fun invalid() { Catalog.load() }',
+    ' @Test fun ok() = assertNotNull(Catalog.load())');
+  assert.equal(extract(await run({targets:[api]})).ranges,'7-7');
+});
+
+test('B2: V5 compact object bodies do not discard an independent assertion or supply one',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun nestedOnly() { val o = object { fun id() = step() }; assertNotNull(o) }',
+    ' @Test fun direct() { val o = object { fun id() = 1 }; assertEquals(1, step()) } // keep',
+    ' @Test fun shadow() { val step = object { operator fun invoke() = 1 }; assertEquals(1, step()) }');
+  const p=await run();
+  assert.equal(p.test_contract_stats.cases,1);
+  assert.equal(extract(p).ranges,'6-6');
+});
+
+test('B2: V5 compact local classes keep outer evidence but not nested calls or real damage',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test fun nestedOnly() { class Inner { fun id() = assertNotNull(step()) }; assertTrue(true) }',
+    ' @Test fun good() {',
+    '   class Local { fun id() = 1 }',
+    '   val n = step()',
+    '   assertEquals(1, n)',
+    ' }',
+    ' @Test fun bad() { val n = (1 + ); assertNotNull(step()) }',
+    ' @Test fun sibling() = assertNotNull(step())');
+  const p=await run();
+  assert.equal(p.test_contract_stats.cases,2);
+  assert.equal(extract(p).ranges,'6-10,12-12');
+});
+
+test('B2: V5 compact bodies in multiline expression tests do not invalidate their suite',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  suite(' @Test',' fun wrapped() = kotlinx.coroutines.runBlocking {',
+    '   val o = object { fun id() = 1 }',
+    '   assertNotNull(step())',' }',
+    ' @Test fun unrelated() = assertTrue(true)',
+    ' @Test fun independent() = assertNotNull(step())');
+  const p=await run({include_contracts:true});
+  assert.equal(p.test_contract_stats.cases,2);
+  assert.equal(extract(p).ranges,'5-9,11-11');
+});
+
+test('B2: V5 file extension properties do not reserve a same-package or imported function',async t=>{
+  const {rel,put,run,extract}=b2Fixture(t);
+  for (const header of [['package demo'],['package ui','import demo.step']]) {
+    put(rel,[...header,'import org.junit.*','val String.step: Int get() = 9','class Queue {',
+      ' @Test fun real() = Assert.assertNotNull(step())',
+      ' @Test fun wrongReceiver() = Assert.assertNotNull("x".step)','}']);
+    const p=await run();
+    const line=header.length+4;
+    assert.equal(p.test_contract_stats.cases,1);
+    assert.equal(extract(p).ranges,`${line}-${line}`);
+  }
+});
+
+test('B2: V5 member and companion extension properties leave functions and helpers unqualified',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  for (const rows of [[' val String?.step: Int get() = 9'],[' companion object {',
+    '   val <T> List<T>.step: Int get() = 9',' }']]) {
+    suite(...rows,' val String.forward: Int get() = 9',' private fun forward() = step()',
+      ' @Test fun viaHelper() = assertEquals(1, forward())',
+      ' @Test fun direct() = assertEquals(1, step())');
+    const p=await run();
+    assert.equal(p.test_contract_stats.cases,2);
+    assert.equal(extract(p).ranges,`${rows.length+6}-${rows.length+8}`);
+  }
+});
+
+test('B2: V5 dots inside a normal property type or initializer do not cancel shadowing',async t=>{
+  const {suite,run,extract}=b2Fixture(t);
+  for (const property of ['val step: () -> kotlin.Int = { 9 }','val step = Holder.fn']) {
+    suite(' val String.step: Int get() = 9',` ${property}`,
+      ' @Test fun local() = assertEquals(9, step())',
+      ' @Test fun qualified() = assertEquals(1, demo.step())');
+    const p=await run();
+    assert.equal(p.test_contract_stats.cases,1);
+    assert.equal(extract(p).ranges,'8-8');
+  }
+});
