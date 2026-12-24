@@ -2444,7 +2444,8 @@ test('navigation: real interpolations count, template text and parameter interna
   const {root,pack,xml} = referenceFixture(t);
   const view = async (file,src) => {
     writeRel(root,file,src.join('\n')+'\n');
-    return xml(await pack({targets:[file],slices:{[file]:[[1,1]]},include_navigation:true})).split('<files>')[0];
+    const head = xml(await pack({targets:[file],slices:{[file]:[[1,1]]},include_navigation:true})).split('<files>')[0];
+    return head.match(/<outline\b[\s\S]*?<\/outline>/)?.[0] || '';
   };
   const js = await view('read.js', [
     'function read(', '  item = () => { const hiddenLocal = 123; return hiddenLocal; }', ') { return item; }',
