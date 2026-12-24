@@ -2251,3 +2251,444 @@ test('discover: method bodies and CommonJS assignments outrank calls, comparison
   const p = await run('computeTax',{max_discover:7});
   assert.deepEqual(p.candidates.map(c=>c.path).sort(),['b.js','c.ts','d.java','e.cs','f.cpp','g.cjs','h.js']);
 });
+
+test('navigation: pack only, opt-in, stable and bound to the published bytes', async t => {
+  const {pack, xml, local} = referenceFixture(t);
+  const strip = p => xml(p).replace(p.bundle_id, 'ID');
+  const old = await pack({});
+  assert.equal(strip(old), strip(await pack({include_navigation:false})));
+  assert.doesNotMatch(xml(old), /<coverage |calls_outside/);
+  for (const include_navigation of ['true', null, 0]) await assert.rejects(pack({include_navigation}));
+  for (const opts of [{mode:'discover'}, {mode:'append_delta'}, {append_to_bundle_id:old.bundle_id},
+    {mode:'resume', bundle_id:old.bundle_id}]) {
+    await assert.rejects(packContext({...local, ...opts, include_navigation:false}), /include_navigation/);
+  }
+  const opts = {include_navigation:true};
+  const p = await pack(opts);
+  assert.equal(strip(p), strip(await pack(opts)));
+  const main = xml(p);
+  assert.match(main, /  <\/files>\n  <coverage readonly="true"><!\[CDATA\[scope=eligible_static_only graph=unknown\]\]><\/coverage>\n<\/oneshot_bundle>\n$/);
+  assert.ok(!('coverage' in p));
+  assert.equal(p.token_count, estimateTokens(main));
+  assert.equal(p.bundle_xml_sha256, sha256Text(main));
+  const resume = () => packContext({...local, mode:'resume', bundle_id:p.bundle_id});
+  assert.equal((await resume()).context_fingerprint, p.context_fingerprint);
+  const d = await packContext({...local, append_to_bundle_id:p.bundle_id, need_files:['ref.js']});
+  assert.doesNotMatch(xml(d), /<coverage |<outline /);
+  assert.equal((await resume()).context_fingerprint, d.context_fingerprint);
+  assert.equal(xml(p), main);
+});
+
+test('navigation: disjoint manual slices retain owners without hidden expressions or extra reads', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  const file = 'a & b.ts';
+  writeRel(root, file, '\ufeff' + [
+    'export const VERSION = hiddenValue();', 'class Screen {',
+    '  [(() => "HIDDEN")()]() {}', '  paint(key: Key, index: number = defaultIndex()): Result {',
+    '    return value;', '  }', '}',
+    'export function caf\u00e9(x: string = "HIDDEN"): boolean {', '  return true;', '}',
+    'const neighbor = (task: Job) => hiddenValue(task);',
+  ].join('\r\n'));
+  const opts = {targets:[file], slices:{[file]:[[5,5],[9,9]]}};
+  const old = await pack(opts);
+  assert.doesNotMatch(xml(old), /<outline /);
+  const open = t.mock.method(fs, 'openSync');
+  const p = await pack({...opts, include_navigation:true});
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === path.join(root, file)).length, 1);
+  open.mock.restore();
+  const text = xml(p);
+  assert.match(text, /<outline path="a &amp; b.ts" readonly="true">/);
+  assert.match(text, /owner L2-7 class Screen/);
+  assert.match(text, /owner L4-6 method paint\(key: Key, index: number\): Result/);
+  assert.match(text, /owner L8-10 function caf\u00e9\(x: string\): boolean/);
+  assert.match(text, /outside L1 const VERSION/);
+  assert.match(text, /outside L11 function neighbor\(task: Job\)/);
+  assert.doesNotMatch(text, /HIDDEN|defaultIndex|hiddenValue/);
+  assert.deepEqual(readMainGrants(text, root), readMainGrants(xml(old), root));
+});
+
+test('navigation: Kotlin signatures, delegated state and both sides of a giant body', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  const lines = ['object Panel {', '  @Decorate("HIDDEN")',
+    '  suspend fun render(user: User, n: Int = hiddenDefault()): String? {',
+    ...Array.from({length:600}, (_,i) => `    val item${i} = build(${i})`),
+    '    fun refresh() { recalc() }', '    var caf\u00e9 by remember { hiddenState() }',
+    '    if (hiddenCondition()) {', '      display()', '    }',
+    '    val afterView = privateValue()', '    when (hiddenMode) { else -> finish() }',
+    ...Array(600).fill('    tick()'), '    return null', '  }', '}'];
+  writeRel(root, 'Panel.kt', lines.join('\n'));
+  const p = await pack({targets:['Panel.kt'], slices:{'Panel.kt':[[607,607]]}, include_navigation:true});
+  const text = xml(p);
+  assert.match(text, /owner L1-\d+ object Panel/);
+  assert.match(text, /owner L2-\d+ suspend fun render\(user: User, n: Int\): String\?/);
+  assert.match(text, /landmark L604 local_fun refresh/);
+  assert.match(text, /landmark L605 var caf\u00e9/);
+  assert.match(text, /landmark L606-608 if/);
+  assert.match(text, /landmark L609 val afterView/);
+  assert.match(text, /landmark L610 when/);
+  assert.doesNotMatch(text, /HIDDEN|hidden|privateValue|recalc|item0\b/);
+});
+
+test('navigation: direct calls only, all visible ranges excluded, symbol padding is not focus', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  for (const file of ['go.js','go.kt']) {
+    const kt = file.endsWith('.kt');
+    const fn = kt ? 'fun' : 'function';
+    writeRel(root, file, [
+      `${fn} earlier() { go(); go() }`, '', '', `${fn} go() {}`, `${fn} nextDoor() {}`, '',
+      `${fn} later() {`, '  go()', '  // go()', '  obj.go(); longergo(); print("go()")',
+      '  go()', '  go()', '  go()', '  go()', '  go()', '}',
+    ].join('\n'));
+    const view = async opts => xml(await pack({include_navigation:true, ...opts})).split('<files>')[0];
+    const both = await view({targets:[file], slices:{[file]:[[4,4],[8,8]]}});
+    assert.match(both, /calls_outside L4 go count=7 lines=L1,L11,L12,L13 \(same_file_static_direct_only\)/);
+    const focused = await view({targets:[file+':go']});
+    assert.match(focused, /calls_outside L4 go count=8 lines=L1,L8,L11,L12 /);
+    assert.doesNotMatch(focused, /calls_outside .*nextDoor/);
+    assert.equal(focused.match(/<outline /g).length, 1);
+  }
+});
+
+test('navigation: local syntax damage and redacted targets do not manufacture evidence', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  writeRel(root, 'main.js', 'function main() {\n  let broken = ;\n  const nearby = compute();\n  run();\n}\n');
+  const opts = {targets:['main.js'], slices:{'main.js':[[1,1],[4,4]]}, include_navigation:true};
+  const text = xml(await pack(opts));
+  assert.match(text, /owner L1-5 function main/);
+  assert.match(text, /landmark L3 const nearby/);
+  assert.doesNotMatch(text, /calls_outside .*count=0/);
+  writeRel(root, 'main.js', `// safe\n// ${['AK','IA','0'.repeat(16)].join('')}\nfunction notForNavigation() {}\n// shown\n`);
+  const base = await pack({...opts, include_navigation:false});
+  const p = await pack(opts);
+  assert.deepEqual(p.warnings, base.warnings);
+  assert.doesNotMatch(xml(p), /<outline |notForNavigation/);
+});
+
+test('navigation: graph summary follows eligible static analysis, not all files or all seeds', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  writeRel(root, 'note.txt', 'hello\n');
+  for (const name of ['main.js','note.txt']) {
+    const p = await pack({targets:[name], include_navigation:true, auto_deps:true});
+    const c = p.coverage;
+    const state = name === 'main.js' ? 'complete' : 'partial';
+    assert.ok(xml(p).includes(`scope=eligible_static_only graph=${state} listed=${c.listed} list_truncated=false ` +
+      `eligible=${c.eligible} analyzed=${c.analyzed} seeds=${c.seeds} indexed_seeds=${c.indexed_seeds} limit=${c.limit} analysis_truncated=false`));
+    assert.doesNotMatch(xml(p), /<outline /);
+    assert.equal(readMainGrants(xml(p), root).size, 1);
+  }
+});
+
+test('navigation: frozen reference prices, authorization and complete XML budget', async t => {
+  const {root, pack, xml, reference_slices} = referenceFixture(t);
+  writeRel(root, 'main.js', ['export function beta() {}', '', '', '',
+    ...Array.from({length:65}, (_,i) => `function adjacent${i}(value) { return value; }`)].join('\n'));
+  writeRel(root, 'main.test.js', "import { beta } from './main.js';\ntest('beta', () => { assert.ok(beta()); });\n");
+  writeRel(root, 'caller.js', "import { beta } from './main.js';\nbeta();\n");
+  const files = p => xml(p).match(/  <files>\n[\s\S]*\n  <\/files>\n/)[0];
+  const options = {reference_slices, include_test_contracts:true, include_contracts:true};
+  const old = await pack(options);
+  const p = await pack({...options, include_navigation:true});
+  assert.ok(old.test_contract_stats.files && old.contract_stats.files);
+  for (const k of ['file_hashes','reference_stats','test_contract_stats','contract_stats','warnings']) {
+    assert.deepEqual(p[k], old[k]);
+  }
+  assert.equal(files(p), files(old));
+  assert.deepEqual(readMainGrants(xml(p), root), readMainGrants(xml(old), root));
+  assert.ok(readEditorRestrictions(xml(p), root).isSkeleton('ref.js'));
+  assert.match(xml(p), /calls_outside/);
+  for (const extra of [{soft_warn_tokens:old.token_count}, {hard_cap_tokens:old.token_count}, {token_budget:1000}]) {
+    const before = await pack({...options, ...extra});
+    const after = await pack({...options, ...extra, include_navigation:true});
+    assert.equal(files(before), files(after));
+    assert.deepEqual(before.warnings, after.warnings);
+    assert.equal(after.token_count, estimateTokens(xml(after)));
+    const limit = extra.token_budget ?? old.token_count;
+    if (before.token_count >= limit) assert.equal(after.token_count, before.token_count);
+    else assert.ok(after.token_count <= Math.min(limit, before.token_count + Math.floor(limit * 0.12)));
+  }
+  const tight = {reference_slices, token_budget:900};
+  const normal = await pack(tight);
+  const cap = {hard_cap_tokens:normal.token_count, include_navigation:true};
+  const exact = await pack({...tight, ...cap});
+  assert.equal(exact.token_count, normal.token_count);
+  assert.doesNotMatch(xml(exact), /<coverage /);
+  await assert.rejects(pack({...tight, ...cap, hard_cap_tokens:normal.token_count - 1}), {code:'REF_BUDGET'});
+});
+
+test('navigation: stable path order, multiline binding and coverage-first trimming', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  writeRel(root, 'z.kt', 'val shader = """\nHIDDEN\nvisible\nHIDDEN\n"""\n');
+  writeRel(root, 'a.js', 'function pick(x = secretDefault()) {\n  return x;\n}\n' +
+    Array.from({length:80}, (_,i) => `function distractor${i}(y) { return y; }\n`).join(''));
+  const opts = {targets:['z.kt','a.js'], slices:{'a.js':[[2,2]],'z.kt':[[3,3]]}, token_budget:1500};
+  const base = await pack(opts);
+  const run = extra => pack({...opts, include_navigation:true, ...extra});
+  const p = await run({});
+  const text = xml(p);
+  assert.ok(text.indexOf('<outline path="a.js"') < text.indexOf('<outline path="z.kt"'));
+  assert.match(text, /owner L1-3 function pick\(x\)/);
+  assert.match(text, /owner L1-5 val shader/);
+  assert.doesNotMatch(text, /HIDDEN|secretDefault|distractor79/);
+  assert.ok(p.token_count <= base.token_count + 180);
+  assert.deepEqual(p.target_files, opts.targets);
+  const summary = await run({soft_warn_tokens:base.token_count + 30});
+  assert.match(xml(summary), /graph=unknown/);
+  assert.doesNotMatch(xml(summary), /<outline /);
+  const none = await run({soft_warn_tokens:summary.token_count - 1});
+  assert.equal(none.token_count, base.token_count);
+  assert.doesNotMatch(xml(none), /<coverage |<outline /);
+  assert.deepEqual(none.warnings, []);
+});
+
+test('navigation: real interpolations count, template text and parameter internals stay opaque', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  const view = async (file,src) => {
+    writeRel(root,file,src.join('\n')+'\n');
+    const head = xml(await pack({targets:[file],slices:{[file]:[[1,1]]},include_navigation:true})).split('<files>')[0];
+    return head.match(/<outline\b[\s\S]*?<\/outline>/)?.[0] || '';
+  };
+  const js = await view('read.js', [
+    'function read(', '  item = () => { const hiddenLocal = 123; return hiddenLocal; }', ') { return item; }',
+    'const text = `read() ${read()} ${read()}`;', 'read`literal`;', 'box.read();',
+    'const cache = (() => { const hiddenInit = 1; return 2; })();',
+  ]);
+  assert.match(js,/calls_outside L1 read count=2 lines=L4 /);
+  assert.doesNotMatch(js,/hiddenLocal|hiddenInit|123|literal/);
+  const kt = await view('Run.kt', [
+    'fun runStep() {}', 'val txt = "runStep() ${runStep()}"', 'fun worker() {',
+    '  runStep { render() }', '  runStep(1) { render() }', '  ui.runStep(2)', '}',
+    'val cache = run { val hiddenInit = 1; 2 }',
+  ]);
+  assert.match(kt,/calls_outside L1 runStep count=3 lines=L2,L4,L5 /);
+  assert.doesNotMatch(kt,/hiddenInit/);
+});
+
+test('navigation: overloads, shadowed calls and class methods are not exact bare-call evidence', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  for (const [file,src] of [
+    ['f.kt','fun choose(v: String) = v\nfun choose(v: Int) = v\nfun caller() = choose(1)'],
+    ['f.js','function choose() {}\nfunction caller(p, choose) { choose(p); }'],
+    ['f.ts','function choose() {}\nclass Holder { constructor(public readonly choose: Fn) { choose() } }'],
+    ['nested.js','function choose() {}\nfunction wrap(choose) { defer(() => choose()); }'],
+    ['loop.kt','fun choose() {}\nfun wrap() { run { choose -> choose() } }'],
+    ['local.kt','fun choose() {}\nfun wrap() {\n  val choose = makeHandler()\n  run { choose() }\n}'],
+  ]) {
+    writeRel(root,file,src+'\n');
+    const p = await pack({targets:[file],slices:{[file]:[[1,1]]},include_navigation:true});
+    assert.match(xml(p),/calls_outside L1 choose count=unknown/);
+  }
+  writeRel(root,'view.ts',[
+    'class View {', '  async load(k?: string): Promise<Model | null> { return null; }',
+    '  run() { this.load(); }', '}',
+  ].join('\n'));
+  const p = await pack({targets:['view.ts'],slices:{'view.ts':[[2,2]]},include_navigation:true});
+  assert.match(xml(p),/owner L2 async method load\(k\?: string\): Promise<Model \| null>/);
+  assert.doesNotMatch(xml(p),/calls_outside .*load/);
+});
+
+test('navigation: Kotlin defaults, named UI block, trailing error and broken assignment', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  const src = ['suspend fun Display(a: Int = 1, b: String = "HIDDEN"): Result<String>? {',
+    '  Card(modifier = secretStyle()) {', '    val state by remember { init() }',
+    '    render(state)', '    if (a > 0) next()', '  }', '}', 'val badTail = (((('];
+  const view = async (lines,range) => {
+    writeRel(root,'UI.kt',lines.join('\n')+'\n');
+    return xml(await pack({targets:['UI.kt'],slices:{'UI.kt':[range]},include_navigation:true})).split('<files>')[0];
+  };
+  const text = await view(src,[4,4]);
+  assert.match(text,/owner L1-7 suspend fun Display\(a: Int, b: String\): Result<String>\?/);
+  assert.match(text,/landmark L2-6 block Card/);
+  assert.match(text,/landmark L3 val state/);
+  assert.match(text,/landmark L5 if/);
+  assert.doesNotMatch(text,/HIDDEN|init|secretStyle|badTail/);
+  const broken = await view(['fun keep() {','  val damaged = ((((','  val next = 1','}'],[1,1]);
+  assert.doesNotMatch(broken,/damaged|count=0/);
+});
+
+test('navigation: thousands of locals cannot evict the middle owner or either neighbor', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  writeRel(root,'Huge.kt',['fun screen() {',
+    ...Array.from({length:8400},(_,i) => `  val v${i} = ${i}`),'}'].join('\n'));
+  const p = await pack({targets:['Huge.kt'],slices:{'Huge.kt':[[4200,4200]]},include_navigation:true});
+  const text = xml(p).split('<files>')[0];
+  assert.match(text,/owner L1-8402 fun screen/);
+  assert.match(text,/landmark L4199 val v4197/);
+  assert.match(text,/landmark L4201 val v4199/);
+  assert.doesNotMatch(text,/\bv0\b/);
+});
+
+test('navigation: full range union adds coverage only; hard cap failures retain their original error', async t => {
+  const {pack,xml,reference_slices} = referenceFixture(t);
+  const opts = {targets:['main.js'],slices:{'main.js':[[1,2],[3,7]]}};
+  const p = await pack({...opts,include_navigation:true});
+  assert.match(xml(p),/graph=unknown/);
+  assert.doesNotMatch(xml(p),/<outline /);
+  for (const include_navigation of [false,true]) {
+    await assert.rejects(pack({include_navigation,reference_slices,hard_cap_tokens:1}),/Bundle exceeds hard token cap/);
+  }
+});
+
+test('navigation: only a selected callback can contribute local names, even in nested arguments', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  const view = async (file,lines,line) => {
+    writeRel(root,file,lines.join('\n')+'\n');
+    const opts = {targets:[file],slices:{[file]:[[line,line]]}};
+    const before = await pack(opts);
+    const after = await pack({...opts,include_navigation:true});
+    assert.deepEqual(readMainGrants(xml(after),root),readMainGrants(xml(before),root));
+    return xml(after).split('<files>')[0];
+  };
+  const kotlin = await view('Slots.kt',[
+    'fun Page() {', '  Host(panel = Scaffold(',
+    '    topBar = { val hiddenTop = 1 },', '    content = { pad ->',
+    '      val expanded by remember { mutableStateOf(false) }',
+    '      when (expanded) {', '        true -> Card {', '          draw(pad)', '        }',
+    '        else -> empty()', '      }', '      var next = 2', '    }',
+    '  ) { val hiddenTail = 3 })', '}',
+  ],8);
+  assert.match(kotlin,/owner L1-15 fun Page/);
+  assert.match(kotlin,/landmark L4-13 block Scaffold/);
+  assert.match(kotlin,/landmark L5 val expanded/);
+  assert.match(kotlin,/landmark L6-11 when/);
+  assert.match(kotlin,/landmark L7-9 block Card/);
+  assert.match(kotlin,/landmark L12 var next/);
+  assert.doesNotMatch(kotlin,/hiddenTop|hiddenTail|mutableStateOf|pad|topBar/);
+  for (const [file,open] of [['route.js',"router.get('/hidden',"],['hook.ts','function Page() { useEffect(']]) {
+    const js = await view(file,[open, '() => {', '  const ready = init();', '  if (ready) {',
+      '    run();', '  }', '}, () => { const hiddenSibling = 1; });' + (file.endsWith('.ts') ? ' }' : '')],5);
+    assert.match(js,/landmark L3 const ready/);
+    assert.match(js,/landmark L4-6 if/);
+    assert.doesNotMatch(js,/hidden|init/);
+  }
+});
+
+test('navigation: parameters only shadow enclosed calls, not a name elsewhere in the file', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  for (const [file,lines,line] of [
+    ['show.kt',['fun refresh(refresh: Int) = refresh','fun draw(refresh: Boolean) {}','fun invoke() = refresh(2)'],1],
+    ['local.kt',['fun refresh() = 1','fun invoke() {','  val refresh = refresh()','}'],1],
+    ['other.kt',['fun refresh() = 1','fun draw() { val refresh = 2 }','fun invoke() = refresh()'],1],
+    ['page.js',['function refresh() {}','function draw(refresh) { return refresh; }','refresh();'],1],
+    ['pick.ts',['function refresh(a: number): void;','function refresh(a: unknown) {}','refresh(1);'],2],
+  ]) {
+    writeRel(root,file,lines.join('\n')+'\n');
+    const p = await pack({targets:[file],slices:{[file]:[[line,line]]},include_navigation:true});
+    assert.match(xml(p),/calls_outside L\d+ refresh count=1 lines=L3 /);
+  }
+});
+
+test('navigation: Kotlin type trivia and isolated errors do not erase closed containers or clean locals', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  writeRel(root,'Panel.kt',[
+    'fun Page(@Marker("HIDDEN") id: @Hint String, n: Int = 1) /* HIDDEN */ : @Hint Result<String>? {',
+    '  Scaffold {', '    val state = 1', '    ???', '    draw(state)', '  }','  return null','}',
+  ].join('\n'));
+  const p = await pack({targets:['Panel.kt'],slices:{'Panel.kt':[[5,5]]},include_navigation:true});
+  const text = xml(p).split('<files>')[0];
+  assert.match(text,/owner L1-8 fun Page\(id: String, n: Int\): Result<String>\?/);
+  assert.match(text,/landmark L2-6 block Scaffold/);
+  assert.match(text,/landmark L3 val state/);
+  assert.doesNotMatch(text,/Marker|Hint|HIDDEN/);
+});
+
+test('navigation: a cheaper legacy replacement funds another file without repeating fully visible functions', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  writeRel(root,'a.js', [...Array.from({length:4},(_,i) => `function active${i}(x) { return x; }`),
+    '// hidden'].join('\n')+'\n');
+  writeRel(root,'b.js', ['// wanted',...Array(50).fill('// spacer'),
+    ...Array.from({length:24},(_,i) => `function other${i}(input) { return input; }`)].join('\n')+'\n');
+  const opts = {targets:['a.js','b.js:wanted'],slices:{'a.js':[[1,4]]}};
+  const old = await pack(opts);
+  const limit = old.token_count + 29;
+  const p = await pack({...opts,soft_warn_tokens:limit,include_navigation:true});
+  const text = xml(p);
+  assert.equal(p.token_count,estimateTokens(text));
+  assert.ok(p.token_count <= limit);
+  assert.deepEqual(readMainGrants(text,root),readMainGrants(xml(old),root));
+  assert.match(text,/graph=unknown/);
+  assert.match(text,/outside L52 function other0/);
+  assert.equal(text.match(/calls_outside L\d+ active/g)?.length,4);
+  assert.doesNotMatch(text,/owner .*active/);
+});
+
+test('navigation: annotated Kotlin argument callbacks expose only selected blocks and simple method names', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  const view = async (prefix,receiver) => {
+    writeRel(root,'Slots.kt',[
+      'fun Screen() {', '  panel.Host(other = @Composable { val hiddenSibling = 2 },',
+      `    content = ${prefix}{ pad ->`, '      val chosen = initState()',
+      '      worker?.launch(hiddenContext) {', `        ${receiver} {`, '          draw(pad)',
+      '        }', '      }', '    } // hiddenComment', '  ) { val hiddenTail = 3 }', '}',
+    ].join('\n'));
+    const opts = {targets:['Slots.kt'],slices:{'Slots.kt':[[7,7]]}};
+    const before = xml(await pack(opts)), after = xml(await pack({...opts,include_navigation:true}));
+    assert.deepEqual(readMainGrants(after,root),readMainGrants(before,root));
+    const text = after.split('<files>')[0];
+    assert.match(text,/landmark L3-10 block Host/);
+    assert.match(text,/landmark L4 val chosen/);
+    assert.match(text,/landmark L5-9 block launch/);
+    assert.doesNotMatch(text,/hidden|worker|panel|initState|Composable|Marker|pad|privateBox/);
+    return text;
+  };
+  assert.match(await view('@Composable ', 'privateBox.apply'),/landmark L6-8 block apply/);
+  assert.match(await view('@Marker("hidden") /* hidden */ @Composable ', 'privateBox.`hidden method`'),
+    /landmark L6-8 lambda/);
+});
+
+test('navigation: Kotlin chains anchor the selected trailing callback, not a later handler', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  writeRel(root,'Chain.kt',[
+    'fun Screen() {', '  Host(modifier = root.pointerInput(hiddenArg) {',
+    '    val active = start()', '    worker.launch {', '      runCatching {',
+    '        draw()', '      }.onFailure { hiddenTask() }', '    }',
+    '  }, other = { val hiddenOther = 42 })', '}',
+  ].join('\n'));
+  const p = await pack({targets:['Chain.kt'],slices:{'Chain.kt':[[6,6]]},include_navigation:true});
+  const text = xml(p).split('<files>')[0];
+  assert.match(text,/landmark L2-9 block pointerInput/);
+  assert.match(text,/landmark L3 val active/);
+  assert.match(text,/landmark L4-8 block launch/);
+  assert.match(text,/landmark L5-7 block runCatching/);
+  assert.doesNotMatch(text,/onFailure|hidden|worker|modifier/);
+});
+
+test('navigation: JS and TS lexical bindings shadow calls throughout their own block only', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  for (const file of ['local.js','local.ts']) {
+    for (const [body,count] of [
+      ['const refresh = 1;', '1 lines=L3'],
+      ['let one = 1, refresh = 2;', '1 lines=L3'],
+      ['{ const refresh = other; } refresh();', '2 lines=L2,L3'],
+      ['const {refresh: alias} = obj; refresh();', '2 lines=L2,L3'],
+      ['const read = () => refresh(); let refresh = other;', 'unknown'],
+      ['const refresh = refresh();', 'unknown'],
+      ['const {run: refresh} = obj; refresh();', 'unknown'],
+      ['for (const refresh of tasks) refresh();', 'unknown'],
+      ['try {} catch (refresh) { refresh(); }', 'unknown'],
+    ]) {
+      writeRel(root,file,`function refresh() {}\nfunction draw() { ${body} }\nrefresh();\n`);
+      const p = await pack({targets:[file],slices:{[file]:[[1,1]]},include_navigation:true});
+      assert.ok(xml(p).includes(`calls_outside L1 refresh count=${count} `),`${file}: ${body}`);
+    }
+  }
+});
+
+test('navigation: var loops and destructuring obscure same-name calls, not unrelated keys', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  for (const file of ['loop.js','loop.ts']) {
+    for (const [body,count] of [
+      ['for (var refresh of tasks) refresh();', 'unknown'],
+      ['for (var refresh in tasks) {} refresh();', 'unknown'],
+      ['refresh(); for (var {run: refresh} of tasks) {}', 'unknown'],
+      ['var {refresh} = obj; refresh();', 'unknown'],
+      ['var {api: [refresh = fallback]} = obj; refresh();', 'unknown'],
+      ['var {refresh: alias} = obj; refresh();', '1 lines=L2'],
+      ['for (var {refresh: alias} of tasks) refresh();', '1 lines=L2'],
+      ['var refresh = fn; refresh();', 'unknown'],
+    ]) {
+      writeRel(root,file,`function refresh() {}\nfunction draw() { ${body} }\n`);
+      const p = await pack({targets:[file],slices:{[file]:[[1,1]]},include_navigation:true});
+      assert.ok(xml(p).includes(`calls_outside L1 refresh count=${count} `),`${file}: ${body}`);
+    }
+  }
+});

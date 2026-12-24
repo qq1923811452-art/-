@@ -87,6 +87,7 @@ export function createOneShotServer() {
         targets: z.array(z.string()).optional(),
         skeletons: z.array(z.string()).optional(),
         need_files: z.array(z.string()).optional(),
+        include_navigation: z.boolean().describe('Pack only: add read-only slice navigation and static graph coverage if space permits.').optional(),
         slices: z.record(z.string(), z.array(z.array(z.number().int()))).optional(),
         reference_slices: z.preprocess(
           // Reject a mixed request before record parsing silently strips this key.

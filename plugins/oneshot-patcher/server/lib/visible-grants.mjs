@@ -6,6 +6,33 @@ function requireOk(ok, reason) {
   if (!ok) throw new Error(reason);
 }
 
+const coverageKeys = ['listed', 'list_truncated', 'eligible', 'analyzed', 'seeds', 'indexed_seeds', 'limit', 'analysis_truncated'];
+
+export function coverageSummary(c) {
+  const prefix = 'scope=eligible_static_only graph=';
+  if (!c) return prefix + 'unknown';
+  const complete = !c.list_truncated && !c.analysis_truncated &&
+    c.analyzed === c.eligible && c.indexed_seeds === c.seeds;
+  return prefix + (complete ? 'complete ' : 'partial ') + coverageKeys.map(k => `${k}=${c[k]}`).join(' ');
+}
+
+// Compare the entire canonical record, including spelling, ordering and state.
+function validateCoverage(text) {
+  if (text === coverageSummary()) return;
+  requireOk(text.length <= 320, 'Invalid coverage');
+  const fields = text.split(' ');
+  const c = {};
+  for (const [i, key] of coverageKeys.entries()) {
+    const value = fields[i + 2]?.slice(key.length + 1);
+    if (key.endsWith('_truncated')) c[key] = value === 'true';
+    else {
+      c[key] = Number(value);
+      requireOk(Number.isSafeInteger(c[key]) && c[key] >= 0, 'Invalid coverage count');
+    }
+  }
+  requireOk(text === coverageSummary(c), 'Invalid coverage');
+}
+
 const entities = { amp: '&', quot: '"', lt: '<', gt: '>', '#9': '\t', '#10': '\n', '#13': '\r' };
 function decode(value) {
   requireOk(!/&(?!amp;|quot;|lt;|gt;|#9;|#10;|#13;)/.test(value), 'Invalid XML attribute');
@@ -116,7 +143,12 @@ function parseMain(xml, workspace, slicesOnly, key = path => path) {
     files.set(path, { sha, format, sliced: !!ranges, count, anchors });
   }
   if (!seen.size) take('\n');
-  take('  </files>\n</oneshot_bundle>\n');
+  take('  </files>\n');
+  if (xml.startsWith('  <coverage ', pos)) {
+    take('  <coverage readonly="true">');
+    validateCoverage(body('coverage'));
+  }
+  take('</oneshot_bundle>\n');
   requireOk(pos === xml.length, 'Unexpected bundle end');
   return { files, skeletons };
 }
