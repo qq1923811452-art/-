@@ -2692,3 +2692,709 @@ test('navigation: var loops and destructuring obscure same-name calls, not unrel
     }
   }
 });
+
+test('Kotlin contracts: same-package types, constructors, copy and exact symbol focus', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  writeRel(root,'models/Wire.kt','\uFEFFpackage mail\r\ndata class Letter(\r\n val id: String,\r\n var sent: Boolean = false\r\n)\r\nprivate fun unrelated() = Unit\r\n');
+  writeRel(root,'Sender.kt','package mail\nsuspend fun deliver(item: Letter, delay: Int = 0): Letter {\n return item\n}\nfun adjacent() = Unit\n');
+  writeRel(root,'Letter.kt','package elsewhere\ndata class Letter(val wrong: Int)\n');
+  writeRel(root,'ui/Actions.kt',[
+    'package mail','suspend fun run(d: Letter, wrong: Any) {',' val x = Letter(id = "sample")',
+    ' val next = d.copy(sent = true)',' deliver(','   item = next,','   delay = 1',' )',
+    ' wrong.copy(sent = false)',' adjacent()','}','// deliver(fake)','val fake = "deliver(fake)"','',
+  ].join('\n'));
+  const opts = {include_contracts:true,targets:['Sender.kt']};
+  for (const req of [{targets:['Sender.kt:deliver']},{slices:{'Sender.kt':[[2,2]]}}]) {
+    const p = await pack({...opts,...req});
+    assert.deepEqual(p.skeleton_files,['models/Wire.kt','ui/Actions.kt']);
+    assert.equal(p.contract_stats.shapes,1);
+    assert.equal(p.contract_stats.calls,1);
+    assert.match(xml(p),/ranges="2-5"><!\[CDATA\[data class Letter\(\n val id: String,\n var sent: Boolean = false\n\)/);
+    assert.match(xml(p),/ranges="5-8"><!\[CDATA\[ deliver\(\n   item = next,\n   delay = 1\n \)/);
+    assert.doesNotMatch(xml(p),/unrelated|wrong\.copy|fake/);
+    assert.deepEqual(readMainGrants(xml(p),root),readMainGrants(xml(await pack({targets:opts.targets,...req})),root));
+  }
+  const mid = await pack({...opts,slices:{'Sender.kt':[[3,3]]}});
+  assert.equal(mid.contract_stats.files,0);
+  for (const file of ['models/Wire.kt','models/Wire.kt:Letter']) {
+    const p = await pack({...opts,targets:[file]});
+    assert.equal(p.contract_stats.calls,2);
+    assert.deepEqual(p.skeleton_files,['ui/Actions.kt']);
+    assert.match(xml(p),/ranges="3-4"><!\[CDATA\[ val x = Letter[\s\S]*d\.copy\(sent = true\)/);
+  }
+});
+
+test('Kotlin contracts: sealed variants require actual package and branch witnesses', async t => {
+  const {root, pack, xml} = referenceFixture(t);
+  for (const kind of ['class','interface']) {
+    const base = kind==='class' ? 'Status()' : 'Status';
+    writeRel(root,'state/Types.kt',`package store\nsealed ${kind} Status {\n data class Done(val n: Int) : ${base}\n object Idle : ${base}\n}\n`);
+    writeRel(root,'ui/View.kt','package ui\nimport store.Status as S\nfun label(s: S) = when (s) {\n is S.Done -> s.n\n S.Idle -> 0\n}\n');
+    writeRel(root,'ui/Fake.kt','package ui\n// is S.Done -> 4\nfun other() = "S.Idle"\n');
+    const p=await pack({include_contracts:true,targets:['state/Types.kt:Status']});
+    assert.deepEqual(p.skeleton_files,['ui/View.kt']);
+    assert.equal(p.contract_stats.calls,1);
+    assert.match(xml(p),/ranges="3-6"><!\[CDATA\[fun label\(s: S\) = when \(s\) \{\n is S.Done -> s.n\n S.Idle -> 0\n}/);
+    const q=await pack({include_contracts:true,targets:['ui/View.kt:label']});
+    assert.equal(q.contract_stats.shapes,1);
+    assert.match(xml(q),/ranges="2-5"><!\[CDATA\[sealed /);
+  }
+  writeRel(root,'ui/View.kt','package ui\nimport store.Status as S\nfun value() = when (val r = read()) {\n is S.Done -> r.n\n S.Idle -> 0\n}\n');
+  const opts = {targets:['state/Types.kt:Status'],include_contracts:true};
+  assert.equal((await pack(opts)).contract_stats.calls,1);
+  writeRel(root,'ui/View.kt','package ui\nimport store.Status as S\nfun bad(s: S) = when (s) {\n is S.Unrelated -> 6\n else -> 0\n}\n');
+  assert.equal((await pack(opts)).contract_stats.calls,0);
+});
+
+test('Kotlin contracts: receivers, aliases, local scopes, conflicting stars and modules', async t => {
+  const {root,pack,xml}=referenceFixture(t);
+  const base='app/src/main/', file=base+'kotlin/Mapping.kt';
+  writeRel(root,file,[
+    'package core','data class Card(val n: Int)','fun Card.badge() = n',
+    'object Access {',' suspend fun load() = 1','}',
+    'class Gateway {',' companion object Factory {','  fun open() = 2',' }','}',
+    'fun report(n: Int) = n','private fun secret() = 0','',
+  ].join('\n'));
+  const use = [
+    'package ui','import core.*','import core.report as log','import core.Card as C',
+    'suspend fun render(c: C, wrong: Other) {',' val x: C = c',' x.badge()',' wrong.badge()',
+    ' Gateway.open()',' Access.load()',' log(100)',' secret()',' wrong.load()',
+    ' val log = fallback',' log(404)','}','fun shadow(log: Callback) { log(405) }',
+    'fun clean() = log(200)','fun other(Access: Object) { Access.load() }','',
+  ].join('\n');
+  const caller=base+'java/View.kt';
+  writeRel(root,caller,use);
+  writeRel(root,'other/src/main/java/Copy.kt',use);
+  writeRel(root,base+'java/Else.kt','package extra\nfun report(n: Int) = n\n');
+  writeRel(root,base+'java/Bad.kt','package ui\nimport core.*\nimport extra.*\nfun ambiguous() = report(999)\n');
+  const opts={targets:[file],include_contracts:true};
+  const p=await pack(opts);
+  assert.deepEqual(p.skeleton_files,[caller]);
+  assert.equal(p.contract_stats.calls,5);
+  const body=xml(p).split('tier="skeleton"')[1];
+  for (const good of ['x.badge()', 'Gateway.open()', 'Access.load()', 'log(100)', 'log(200)']) assert.ok(body.includes(good),good);
+  assert.doesNotMatch(body,/wrong|404|405|shadow|secret|999|fun other/);
+  assert.equal((await pack({...opts,slices:{[file]:[[3,3],[9,9]]}})).contract_stats.calls,2);
+  writeRel(root,base+'java/Overload.kt','package core\nfun report(n: String) = n\n');
+  assert.equal((await pack({...opts,targets:[file+':report']})).contract_stats.calls,0);
+});
+
+test('Kotlin contracts: shared scan, late mentions, mixed languages and prior evidence', async t => {
+  const {root,pack,xml,reference_slices}=referenceFixture(t);
+  writeRel(root,'app/Edit.kt','package demo\nfun applyEdit(v: Config) = v\n');
+  writeRel(root,'app/Use.kt','package demo\nfun go(v: Config) = applyEdit(v)\n');
+  writeRel(root,'app/zzz.kt','package demo\ndata class Config(val n: Int)\n');
+  writeRel(root,'main.test.js',`import {beta} from './main';\ntest('case',()=>beta(7));\n`);
+  writeRel(root,'caller.js',`import {beta} from './main';\nbeta({where: 42});\n`);
+  writeRel(root,'z.js','export const $choice = 1;\n');
+  for (let i=0;i<65;i++) {
+    writeRel(root,`app/f${i}.kt`,`package demo\nclass Padding${i}\n`);
+    writeRel(root,`n${i}.js`,'');
+  }
+  const opts={targets:['main.js:beta','app/Edit.kt:applyEdit'],reference_slices,include_test_contracts:true};
+  const c={include_contracts:true,mentioned_refs:['app/zzz.kt:Config','z.js:$choice']};
+  const plain=await pack(opts), p=await pack({...opts,...c});
+  assert.equal(p.contract_stats.scanned,48);
+  assert.equal(p.contract_stats.files,4);
+  assert.equal(p.contract_stats.calls,2);
+  assert.equal(p.contract_stats.mentions,2);
+  assert.equal(p.contract_stats.shapes,2);
+  assert.equal(p.contract_stats.tokens,p.token_count-plain.token_count);
+  assert.ok(p.contract_stats.tokens<=600);
+  assert.deepEqual(p.reference_stats,plain.reference_stats);
+  assert.deepEqual(p.test_contract_stats,plain.test_contract_stats);
+  assert.deepEqual([...readMainGrants(xml(p),root).keys()],['main.js','app/Edit.kt']);
+  const nav=await pack({...opts,...c,include_navigation:true});
+  assert.deepEqual(nav.contract_stats,p.contract_stats);
+  assert.match(xml(nav),/<coverage readonly="true">/);
+  const tight=await pack({...opts,...c,soft_warn_tokens:plain.token_count});
+  assert.equal(tight.contract_stats.files,0);
+  assert.ok(tight.contract_stats.skipped_budget>0);
+  assert.deepEqual(tight.warnings,[]);
+  const js=await pack({include_contracts:true});
+  assert.equal(js.contract_stats.calls,1);
+  assert.ok(js.skeleton_files.every(f=>!f.endsWith('.kt')));
+});
+
+test('Kotlin contracts: graph isolation, masked lines, unsafe snapshots and ordinary neighbors', async t => {
+  const {root,pack,xml}=referenceFixture(t);
+  const put=(name,body)=>writeRel(root,name,'package demo\n'+body+'\n');
+  const key='AK'+'IA'+'0'.repeat(16);
+  put('Task.kt','import other.Util\nfun push(n: String) = Util.go(n)\nfun beside() {}');
+  writeRel(root,'Util.kt','package other\nobject Util {\n fun go(n: String) = n\n}\n');
+  put('Good.kt',`// ${key}\nfun submit() = push("good")\nfun elsewhere() = 3`);
+  put('Masked.kt',`fun bad() = push("${key}")`);
+  put('NotAlone.kt','fun bad() { push("mixed"); unrelated() }');
+  put('Large.kt',`fun bad() = push("${'x'.repeat(2800)}")`);
+  put('Other.kt','fun bad() = beside()');
+  put('Pin.kt','fun manual() = 3\nfun blocked() = push("pin")');
+  for (const file of ['src/androidTest/A.kt','unit/TaskTests.kt','TaskSpec.kt','src/TEST/B.kt']) put(file,'fun nope() = push("test")');
+  for (let i=0;i<265;i++) put(`zz/f${i}.kt`,'');
+  const opts={targets:['Task.kt:push'],reference_slices:{'Pin.kt':[[2,2]]},include_contracts:true,
+    auto_deps:true,skip_repo_map:false,mentioned_refs:['Pin.kt:manual','Missing.kt:nope']};
+  const opened=t.mock.method(fs,'openSync'), read=t.mock.method(fs,'readFileSync');
+  const p=await pack(opts);
+  for (const file of ['Task.kt','Good.kt','Util.kt','Masked.kt','NotAlone.kt','Other.kt','Large.kt','Pin.kt']) {
+    const count=m=>m.mock.calls.filter(c=>c.arguments[0]===path.join(root,file)).length;
+    assert.equal(count(opened)+count(read),1,file);
+  }
+  opened.mock.restore(); read.mock.restore();
+  assert.equal(p.contract_stats.scanned,48);
+  assert.equal(p.contract_stats.calls,1);
+  assert.ok(p.contract_stats.skipped_redacted && p.contract_stats.skipped_budget);
+  assert.ok(p.skeleton_files.includes('Util.kt'));
+  assert.match(xml(p),/ranges="3-3"><!\[CDATA\[fun submit/);
+  assert.doesNotMatch(xml(p),/elsewhere|mixed"|blocked|Masked\.kt|Large\.kt|Other\.kt|nope|redacted_lines|NotAlone\.kt/);
+  assert.deepEqual(p.warnings,[]);
+  assert.deepEqual((await pack(opts)).contract_stats,p.contract_stats);
+});
+
+test('Kotlin contracts: local types, ambiguous definitions and imported method receivers', async t => {
+  const {root,pack,xml}=referenceFixture(t);
+  const opts={targets:['Use.kt'],include_contracts:true};
+  writeRel(root,'A.kt','package a\ndata class Tag(val id: Int)\nobject Store { fun read() = 1 }\n');
+  writeRel(root,'B.kt','package b\nclass Tag\n');
+  writeRel(root,'Use.kt','package ui\nimport a.*\nimport b.*\nfun route(t: Tag) = t\n');
+  const ambiguous=await pack({...opts,auto_deps:true,skip_repo_map:false});
+  assert.equal(ambiguous.contract_stats.files,0);
+  assert.doesNotMatch(xml(ambiguous),/\b[AB]\.kt\b/);
+  writeRel(root,'Use.kt',[
+    'package a','fun <Tag> shadow(t: Tag): Tag = t','fun run() {',
+    ' class Tag(val n: Int)',' val t: Tag = Tag(5)','}','',
+  ].join('\n'));
+  assert.equal((await pack(opts)).contract_stats.files,0);
+  writeRel(root,'Use.kt','package ui\nimport a.Store.read as fetch\nfun wrong() = fetch.member()\nfun correct() = fetch()\n');
+  const p=await pack({...opts,targets:['A.kt']});
+  assert.equal(p.contract_stats.calls,1);
+  assert.match(xml(p),/ranges="4-4"><!\[CDATA\[fun correct/);
+});
+
+test('Kotlin contracts: unsafe and missing mentions never substitute other definitions',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  const sample='package box\nclass Record\n';
+  writeRel(root,'Valid.kt',sample);
+  writeRel(root,'Broken.kt',sample+'fun unfinished() {\n');
+  writeRel(root,'Big.kt',sample+'//'+'a'.repeat(256*1024));
+  fs.writeFileSync(path.join(root,'Invalid.kt'),Buffer.concat([Buffer.from(sample+'//'),Buffer.of(255)]));
+  try { fs.symlinkSync(path.join(root,'Valid.kt'),path.join(root,'Link.kt')); }
+  catch (e) { if (!['EPERM','EACCES'].includes(e.code)) throw e; }
+  const refs=['Absent','Broken','Big','Invalid','Link'].map(s=>s+'.kt:Record');
+  const p=await pack({include_contracts:true,mentioned_refs:refs});
+  assert.equal(p.contract_stats.unresolved,refs.length);
+  assert.equal(p.contract_stats.files,0);
+  assert.deepEqual(p.warnings,[]);
+  const opts={targets:['Valid.kt']};
+  const plain=await pack(opts), off=await pack({...opts,include_contracts:false});
+  assert.equal(xml(plain).replace(plain.bundle_id,off.bundle_id),xml(off));
+  assert.ok(!('contract_stats' in off));
+});
+
+test('Kotlin contracts: long sealed types and when keep complete short variants on both sides', async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  const fields=Array.from({length:14},(_,i)=>`  val longField${i}: Int,`);
+  writeRel(root,'State.kt',[
+    'package flow','sealed class Load {',' data class Hit(val n: Int): Load()',' data class Bulk(',
+    ...fields,'  val tail: Int',' ): Load()',' object Miss: Load()',' class Unrelated','}','',
+  ].join('\n'));
+  writeRel(root,'Page.kt',[
+    'package ui','import flow.Load as L','fun render(s: L) = when (s) {',
+    ' is L.Hit -> s.n',' is L.Bulk -> {',...fields.map((_,i)=>`  work(${i})`),
+    '  1',' }',' L.Miss -> 0','}','',
+  ].join('\n'));
+  const get=target=>pack({targets:[target],include_contracts:true});
+  const fwd=await get('Page.kt:render'), rev=await get('State.kt:Load');
+  assert.equal(fwd.contract_stats.shapes,1);
+  assert.equal(rev.contract_stats.calls,1);
+  const body=p=>xml(p).split('tier="skeleton"')[1];
+  assert.match(body(fwd),/sealed class Load \{\n data class Hit[\s\S]*object Miss/);
+  assert.doesNotMatch(body(fwd),/longField|Unrelated|Bulk/);
+  assert.match(body(rev),/is L\.Hit -> s\.n[\s\S]*L\.Miss -> 0/);
+  assert.doesNotMatch(body(rev),/work\(|Bulk/);
+  writeRel(root,'Page.kt','package flow\nfun wrong(s: Other) = when (s) {\n is Load.Hit -> 1\n else -> 0\n}\n');
+  assert.equal((await get('State.kt')).contract_stats.calls,0);
+});
+
+test('Kotlin contracts: loop and lambda shadow receivers; only proven val constructors infer copy',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Payload.kt','package data\ndata class Payload(val id: Int)\n');
+  writeRel(root,'Calls.kt',[
+    'package ui','import data.Payload as Msg','fun use(m: Msg) {',' for (m in others) {',
+    '  m.copy(id=11)',' }',' others.map { m ->','  m.copy(id=12)',' }',' val inferred = Msg(1)',
+    ' inferred.copy(id=13)',' val unproven = factory()',' unproven.copy(id=14)',' m.copy(id=15)',
+    '}','fun create() = data.Payload(16)','',
+  ].join('\n'));
+  const p=await pack({targets:['Payload.kt:Payload'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,4);
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.match(body,/inferred\.copy\(id=13\)[\s\S]*m\.copy\(id=15\)[\s\S]*data\.Payload\(16\)/);
+  assert.doesNotMatch(body,/id=11|id=12|id=14/);
+  const q=await pack({targets:['Calls.kt:create'],include_contracts:true});
+  assert.equal(q.contract_stats.shapes,1);
+});
+
+test('Kotlin contracts: fun interface, enum and symbol focus within one physical line',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Api.kt','package sample\nfun interface Provider {\n fun read(): String\n}\nenum class Mode { LIVE, OFF }\n');
+  writeRel(root,'Logic.kt','package sample\nfun run(p: Provider) = p.read(); fun other(m: Mode) = m\n');
+  writeRel(root,'Use.kt','package sample\nfun start(p: Provider) = run(p)\nfun stop(m: Mode) = other(m)\n');
+  writeRel(root,'Display.kt','package sample\nfun title(m: Mode) = when(m) {\n Mode.LIVE -> 1\n Mode.OFF -> 0\n}\n');
+  const get=target=>pack({targets:[target],include_contracts:true});
+  const p=await get('Logic.kt:run');
+  assert.equal(p.contract_stats.shapes,1);
+  assert.equal(p.contract_stats.calls,1);
+  const skeletons=xml(p).split('tier="skeleton"').slice(1).join('');
+  assert.match(skeletons,/fun interface Provider \{/);
+  assert.doesNotMatch(skeletons,/fun read|enum class|fun stop/);
+  const mode=await get('Api.kt:Mode');
+  assert.equal(mode.contract_stats.calls,1);
+  assert.match(xml(mode),/ranges="2-5"><!\[CDATA\[fun title/);
+});
+
+test('Kotlin contracts: qualified calls require unique owners and independent Unicode lines', async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Api.kt',[
+    'package lib.io','fun route(s: String) = s','object Store { fun load() = 1 }',
+    'class Port {',' companion object Factory {','  fun open() = 2',' }','}','',
+  ].join('\n'));
+  const label = '\u8def\u7531\u{1f33f}';
+  writeRel(root,'Ui.kt',[
+    'package ui','fun show() {',` lib.io.route("${label}"); // ok`,
+    ' lib.io.Store.load() /* nested /* note */ done */',' lib.io.Port.open()',
+    ' lib.io.Port.Factory.open()',` lib.io.route("${label}"); /* no */ hidden()`,
+    ' fake.io.Store.load()',' lib.io.Port.load()','}','fun shadow(lib: Other) = lib.io.Store.load()','',
+  ].join('\n'));
+  const get=()=>pack({targets:['Api.kt'],include_contracts:true});
+  const p=await get(), body=xml(p).split('tier="skeleton"')[1];
+  assert.equal(p.contract_stats.calls,4);
+  assert.ok(body.includes(label));
+  assert.match(body,/nested[\s\S]*Port\.open[\s\S]*Factory\.open/);
+  assert.doesNotMatch(body,/hidden|fake|Port\.load|shadow/);
+  writeRel(root,'Collision.kt','package lib.io\nclass Store\n');
+  const q=await get();
+  assert.equal(q.contract_stats.calls,3);
+  assert.doesNotMatch(xml(q).split('tier="skeleton"')[1],/Store/);
+});
+
+test('Kotlin contracts: nested types prefer the referenced late variant even without a parent annotation',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'States.kt',[
+    'package flow','sealed interface Result {',
+    ...Array.from({length:7},(_,i)=>` data class Case${i}(\n  val item${i}: Int\n ): Result`),
+    ' private class Hidden: Result','}','',
+  ].join('\n'));
+  const opts={targets:['Build.kt:make'],include_contracts:true};
+  for (const decl of ['() = R.Case6(7)','(): R = R.Case6(7)','(x: R.Case6) = x','() = Last(7)','() = flow.Result.Case6(7)']) {
+    writeRel(root,'Build.kt',`package ui\nimport flow.Result as R\nimport flow.Result.Case6 as Last\nfun make${decl}\n`);
+    const p=await pack(opts);
+    assert.equal(p.contract_stats.shapes,1);
+    const body=xml(p).split('tier="skeleton"')[1];
+    assert.match(body,/sealed interface Result [\s\S]*class Case6\(\n  val item6: Int\n \): Result/);
+    assert.doesNotMatch(body,/Hidden/);
+  }
+  writeRel(root,'Build.kt','package ui\nimport flow.Result as R\nfun make() = R.Hidden()\n');
+  assert.equal((await pack(opts)).contract_stats.files,0);
+});
+
+test('Kotlin contracts: inferred immutable receivers and implicit lambda parameters stay scoped',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Row.kt','package app.data\ndata class Row(val value:Int)\n');
+  writeRel(root,'List.kt',[
+    'package ui','import app.data.Row','val top = app.data.Row(1)','class Screen {',
+    ' val item = app.data.Row(2)',' fun draw(it: Row) {','  val local = app.data.Row(3)',
+    '  local.copy(value=4)','  item.copy(value=5)','  top.copy(value=6)',
+    '  tasks.map {','   it.copy(value=71)','  }','  tasks.map { task ->','   it.copy(value=8)','  }',
+    '  tasks.map { it ->','   it.copy(value=91)','  }',' }','}','',
+  ].join('\n'));
+  const p=await pack({targets:['Row.kt'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,7);
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.match(body,/local\.copy[\s\S]*item\.copy[\s\S]*top\.copy[\s\S]*it\.copy\(value=8\)/);
+  assert.doesNotMatch(body,/value=71|value=91/);
+});
+
+test('Kotlin contracts: subjectless and inferred when need an unambiguous state family',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'State.kt',[
+    'package flow','sealed class Status {',' object Idle: Status()','}',
+    'data class Done(val id:Int): Status()','',
+  ].join('\n'));
+  const key='AK'+'IA'+'0'.repeat(16);
+  writeRel(root,'View.kt',[
+    'package ui','import flow.Status as S','import flow.Done as Hit','sealed class Other {',' object Off: Other()','}',
+    'fun typed(x:S) = when {',' x is S.Idle -> 1',' else -> 0','}',
+    'fun read() = when (val x = fetch()) {',' is Hit -> x.id',` else -> "${key}"`,'}',
+    'fun wrong(x:Foreign) = when {',' x is S.Idle -> 2',' else -> 0','}',
+    'fun mixed() = when (val x = fetch()) {',' is Hit -> 3',' is Other.Off -> 4','}',
+    'fun long(x:S) = when(x) {',' is Hit -> 5',' else -> {',...Array(14).fill('  skip()'),'  0',' }','}','',
+  ].join('\n'));
+  const p=await pack({targets:['State.kt:Status'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,3);
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.match(body,/x is S\.Idle -> 1[\s\S]*is Hit -> x\.id[\s\S]*when\(x\) \{\n is Hit -> 5/);
+  assert.doesNotMatch(body,/mixed|wrong|-> 2|-> 3|-> 4|skip\(|else -> "/);
+  assert.ok(!body.includes(key));
+});
+
+test('Kotlin contracts: extensions compete only on the same resolved receiver', async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Labels.kt',[
+    'package core','class Draft','class Note','fun Draft.badge()=1','fun Note.badge()=2','fun badge()=3','',
+  ].join('\n'));
+  writeRel(root,'Ui.kt',[
+    'package ui','import core.badge as tag','import core.Draft as D','import core.Note',
+    'fun show(d:D,n:Note) {',' d.tag()',' n.tag()',' tag()','}','',
+  ].join('\n'));
+  const opts={targets:['Labels.kt'],include_contracts:true};
+  assert.equal((await pack(opts)).contract_stats.calls,3);
+  for (const [line,call] of [[4,'d.tag()'],[5,'n.tag()'],[6,'tag()']]) {
+    const p=await pack({...opts,slices:{'Labels.kt':[[line,line]]}});
+    assert.equal(p.contract_stats.calls,1);
+    assert.ok(xml(p).includes(`<![CDATA[ ${call}]]>`));
+  }
+  writeRel(root,'Overload.kt','package core\nimport core.Draft as Item\nfun Item.badge(i:Int)=i\n');
+  const p=await pack(opts);
+  assert.equal(p.contract_stats.calls,2);
+  assert.doesNotMatch(xml(p).split('tier="skeleton"')[1],/d\.tag/);
+});
+
+test('Kotlin contracts: interface and factory share a name, not a call or mention', async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  const api='package lib\ninterface Client\nfun Client(url:String):Client = create(url)\n';
+  writeRel(root,'Api.kt',api);
+  writeRel(root,'Use.kt','package ui\nimport lib.Client as C\nfun show(c:C)=c\nfun make()=C("local")\n');
+  const run=(file,extra)=>pack({targets:[file],include_contracts:true,...extra});
+  const fwd=await run('Use.kt',{mentioned_refs:['Api.kt:Client']});
+  assert.equal(fwd.contract_stats.mentions,0);
+  assert.equal(fwd.contract_stats.shapes,1);
+  assert.match(xml(fwd),/<!\[CDATA\[interface Client\]\]>/);
+  const calls=line=>run('Api.kt',{slices:{'Api.kt':[[line,line]]}}).then(p=>p.contract_stats.calls);
+  assert.equal(await calls(2),0);
+  assert.equal(await calls(3),1);
+  writeRel(root,'Api.kt',api.replace('interface','class'));
+  assert.equal((await run('Use.kt')).contract_stats.shapes,1);
+  assert.equal((await run('Use.kt:make')).contract_stats.shapes,0);
+  assert.equal((await run('Api.kt')).contract_stats.calls,0);
+});
+
+test('Kotlin contracts: split when subjects accept inferred calls but not contradictory types', async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Data.kt','package flow\nsealed interface Status\ndata class Done(val id:Int):Status\n');
+  const view=(name,init,subject='x')=>`fun ${name}(r:Repo, read:()->Status) {
+ ${init}
+ when(${subject}) {
+  is Done -> ${name}Result(x)
+  else -> skip()
+ }
+}`;
+  writeRel(root,'Ui.kt',[
+    'package flow','class Wrong',view('remote','val x = r.fetch()'),view('callback','val x = (read())'),
+    view('typed','val x: Other = r.fetch()','(x)'),view('known','val x = Wrong()'),view('mutable','var x = r.fetch()'),'',
+  ].join('\n'));
+  const p=await pack({targets:['Data.kt:Status'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,2);
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.match(body,/remoteResult[\s\S]*callbackResult/);
+  assert.doesNotMatch(body,/typedResult|knownResult|mutableResult/);
+});
+
+test('Kotlin contracts: nested object calls require every owner to be unique and visible', async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  const api='package lib\nclass Outer {\n object Inner {\n  fun go()=1\n }\n}\n';
+  writeRel(root,'Api.kt',api);
+  writeRel(root,'Use.kt',[
+    'package ui','import lib.Outer as O','import lib.Outer.Inner as I','fun run() {',
+    ' O.Inner.go()',' I.go()',' lib.Outer.Inner.go()',' O.Other.go()','}','',
+  ].join('\n'));
+  const run=()=>pack({targets:['Api.kt'],slices:{'Api.kt':[[4,4]]},include_contracts:true});
+  const p=await run();
+  assert.equal(p.contract_stats.calls,3);
+  assert.doesNotMatch(xml(p).split('tier="skeleton"')[1],/Other/);
+  writeRel(root,'Api.kt',api.replace('class','private class'));
+  assert.equal((await run()).contract_stats.calls,0);
+  writeRel(root,'Api.kt',api);
+  writeRel(root,'Duplicate.kt','package lib\nclass Outer\n');
+  assert.equal((await run()).contract_stats.calls,0);
+});
+
+test('Kotlin contracts: unrelated methods and shadowed calls leave ordinary dependencies intact',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Task.kt','package demo\nimport other.Util\nfun push(n:Int)=Util.go(n)\n');
+  writeRel(root,'Util.kt',[
+    'package other','import demo.push as send','object Util {',' fun go(n:Int)=n','}',
+    'fun work(stack:Stack, push:Callback) {',' stack.push(1)',' push(2)',' val send=fallback',' send(3)','}',
+    'fun foreign()=elsewhere.push(4)','',
+  ].join('\n'));
+  const opts={targets:['Task.kt'],auto_deps:true,skip_repo_map:false};
+  const cold=await pack({...opts,include_contracts:true});
+  const hot=await pack({...opts,include_contracts:true});
+  const plain=await pack(opts);
+  assert.ok(plain.skeleton_files.includes('Util.kt'));
+  for (const p of [cold,hot]) {
+    assert.deepEqual(p.skeleton_files,plain.skeleton_files);
+    assert.deepEqual(readMainGrants(xml(p),root),readMainGrants(xml(plain),root));
+    assert.equal(p.contract_stats.unresolved,0);
+    assert.equal(p.contract_stats.calls,0);
+  }
+});
+
+test('Kotlin contracts: only conflicts reaching a target slot fence a cached graph neighbor',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Task.kt','package demo\nimport other.Util\nfun push(n:Int)=Util.go(n)\n');
+  for (const pkg of ['misc','remote']) writeRel(root,pkg+'.kt',`package ${pkg}\nfun push(i:Int)=i\n`);
+  const opts={targets:['Task.kt'],include_contracts:true,auto_deps:true,skip_repo_map:false};
+  for (const pkg of ['remote','demo','remote']) {
+    writeRel(root,'Util.kt',[
+      'package other','import misc.push as act',`import ${pkg}.push as act`,
+      'object Util {',' fun go(n:Int)=n','}','fun run()=act(1)','',
+    ].join('\n'));
+    for (let i=0;i<2;i++) {
+      const p=await pack(opts);
+      assert.equal(p.skeleton_files.includes('Util.kt'),pkg!=='demo');
+      if (pkg==='demo') assert.doesNotMatch(xml(p),/Util\.kt/);
+      assert.equal(p.contract_stats.calls,0);
+      assert.equal(p.contract_stats.unresolved,Number(pkg==='demo'));
+    }
+  }
+});
+
+test('Kotlin contracts: split property reads require positive, consistent when witnesses',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Flow.kt','package demo\nsealed interface State\ndata class Done(val id:Int):State\n');
+  const view=(name,init,other='else -> 0')=>`fun ${name}(r:Repo) {
+ ${init}
+ x.copy(id=2)
+ when((x)) {
+  is Done -> ${name}Result(x)
+  ${other}
+ }
+}`;
+  writeRel(root,'Use.kt',[
+    'package demo','sealed interface Remote','class Failure:Remote',
+    view('read','val x=r.current'),view('nested','val x=(r.ui?.current)'),
+    view('wrong','val x:Other=r.current'),view('mutable','var x=r.current'),
+    view('mixed','val x=r.current','is Failure -> 0'),'',
+  ].join('\n'));
+  const p=await pack({targets:['Flow.kt'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,2);
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.match(body,/readResult[\s\S]*nestedResult/);
+  assert.doesNotMatch(body,/copy|wrongResult|mutableResult|mixedResult/);
+});
+
+test('Kotlin contracts: bind symbol focus to the locator, never a homonym in padding',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'State.kt','package view\nclass State\n');
+  writeRel(root,'Other.kt','package view\nclass Other\n');
+  writeRel(root,'Use.kt','package view\nfun render(s:State)=title(s)\n');
+  const run=async prefix=>{
+    writeRel(root,'View.kt',`package view\n${prefix}\nfun title(s:State)=s\n`);
+    const opts={targets:['View.kt:title'],include_navigation:true};
+    const p=await pack({...opts,include_contracts:true});
+    assert.deepEqual(readMainGrants(xml(p),root),readMainGrants(xml(await pack(opts)),root));
+    return p;
+  };
+  for (const prefix of ['fun header() {\n val title = Other()\n}\n\n\n',
+    'fun header() {\n val title = Other()\n}', 'class Panel {\n val title = Other()\n}',
+    'fun header() {\n if (true) {\n  fun title(x:Other)=x\n }\n}']) {
+    const p=await run(prefix);
+    assert.deepEqual(p.skeleton_files,['State.kt','Use.kt']);
+    assert.equal(p.contract_stats.calls,1);
+    assert.equal(p.contract_stats.shapes,1);
+  }
+  // The existing locator can select a shallow local function itself.
+  const local=await run('fun header() {\n fun title(x:Other)=x\n}');
+  assert.deepEqual(local.skeleton_files,['Other.kt']);
+  assert.equal(local.contract_stats.calls,0);
+});
+
+test('Kotlin contracts: recover compact states across independent redacted comments',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  const key='AK'+'IA'+'0'.repeat(16);
+  for (const [kind,a,b] of [['sealed interface','class Ready:Mode','object Idle:Mode'],
+    ['sealed class','class Ready:Mode()','object Idle:Mode()'],['enum class','READY,','IDLE']]) {
+    writeRel(root,'Mode.kt',`package app\n${kind} Mode {\n ${a}\n // ${key}\n ${b}\n}\n`);
+    for (const mention of [false,true]) {
+      writeRel(root,'Use.kt',`package app\nfun use(s:${mention?'String':'Mode'})=s\n`);
+      const p=await pack({targets:['Use.kt'],include_contracts:true,...(mention && {mentioned_refs:['Mode.kt:Mode']})});
+      assert.equal(p.contract_stats[mention?'mentions':'shapes'],1);
+      assert.equal(p.contract_stats.skipped_redacted,0);
+      assert.deepEqual(p.warnings,[]);
+      const body=xml(p).split('tier="skeleton"')[1];
+      assert.ok(body.includes(`ranges="2-3,5-5"><![CDATA[${kind} Mode {\n ${a}\n// ... [slice gap] ...\n ${b}]]>`));
+      assert.ok(!body.includes(key));
+    }
+  }
+  writeRel(root,'Mode.kt',`package app\nsealed interface Mode {\n class Ready(val id:String="${key}"):Mode\n object Idle:Mode\n}\n`);
+  writeRel(root,'Use.kt','package app\nfun make()=Mode.Ready()\n');
+  const blocked=await pack({targets:['Use.kt'],include_contracts:true});
+  assert.equal(blocked.contract_stats.skipped_redacted,1);
+  assert.deepEqual(blocked.skeleton_files,[]);
+});
+
+test('Kotlin contracts: aliases exclude implicit package and star lookups, not explicit imports',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Api.kt','package lib\nclass Item\nfun Item.label()=1\n');
+  for (const imports of ['package lib','package ui\nimport lib.*','package ui\nimport lib.Item\nimport lib.label']) {
+    writeRel(root,'Use.kt',[
+      imports,'import lib.Item as I','import lib.label as tag','fun a()=I()','fun b()=Item()',
+      'fun c()=lib.Item()','fun d(x:I)=x.tag()','fun e(x:I)=x.label()','',
+    ].join('\n'));
+    const p=await pack({targets:['Api.kt'],include_contracts:true});
+    const explicit=imports.includes('import lib.Item');
+    assert.equal(p.contract_stats.calls,explicit?5:3);
+    const body=xml(p).split('tier="skeleton"')[1];
+    assert.match(body,/a\(\)=I\(\)[\s\S]*c\(\)=lib\.Item\(\)[\s\S]*x\.tag\(\)/);
+    assert.equal(body.includes('b()=Item()'),explicit);
+    assert.equal(body.includes('x.label()'),explicit);
+  }
+});
+
+test('Kotlin contracts: preceding annotations allow one short expression, not additional statements',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Edit.kt','package api\nfun work()=1\n');
+  const get=async body=>{
+    writeRel(root,'Lib.kt',`package api\nclass Draft\n@Suppress("X")\nfun send(d: Draft) ${body}\n`);
+    return pack({targets:['Edit.kt'],include_contracts:true,mentioned_refs:['Lib.kt:send']});
+  };
+  const p=await get('= d');
+  assert.equal(p.contract_stats.mentions,1);
+  assert.match(xml(p),/ranges="3-4"><!\[CDATA\[@Suppress\("X"\)\nfun send\(d: Draft\) = d\]\]>/);
+  for (const extra of ['{ print(d); hidden() }','= d; fun hidden()=1']) {
+    assert.equal((await get(extra)).contract_stats.mentions,0);
+  }
+});
+
+test('Kotlin contracts: erased generic receiver alone cannot prove a specialized extension',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Api.kt','package lib\nclass Box<T>\nfun Box<Int>.tag()=1\n');
+  writeRel(root,'Use.kt',[
+    'package lib','fun draw(item:Box<Int>, text:Box<String>, any:Box<*>) {',
+    ' item.tag()',' text.tag()',' any.tag()',' val good = Box<kotlin.Int>()',' good.tag()',
+    ' val wrong = Box<String>()',' wrong.tag()','}','',
+  ].join('\n'));
+  const p=await pack({targets:['Api.kt:tag'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,2);
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.match(body,/item\.tag\(\)[\s\S]*good\.tag\(\)/);
+  assert.doesNotMatch(body,/text\.tag|any\.tag|wrong\.tag/);
+});
+
+test('Kotlin contracts: secondary constructors bind and release their own parameters',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Record.kt','package demo\ndata class Record(val id:Int)\nfun Record.mark()=id\n');
+  writeRel(root,'Use.kt',[
+    'package demo','class Panel {',' val row:Record = initial',
+    ' constructor(row:Other) {','  row.copy(id=1)','  row.mark()',' }',
+    ' constructor(item:Record) {','  item.copy(id=2)','  item.mark()',' }',
+    ' fun later() {','  row.copy(id=3)',' }','}','',
+  ].join('\n'));
+  const p=await pack({targets:['Record.kt'],include_contracts:true});
+  const body=xml(p).split('tier="skeleton"')[1];
+  assert.equal(p.contract_stats.calls,3);
+  assert.match(body,/item\.copy\(id=2\)[\s\S]*item\.mark\(\)[\s\S]*row\.copy\(id=3\)/);
+  assert.doesNotMatch(body,/id=1|row\.mark/);
+  writeRel(root,'Use.kt',[
+    'package demo','class Panel {',' constructor(r:Record) { r.copy(id=4) }',
+    ' constructor(r:Record, n:Int) { r.copy(id=5); work() }','}','',
+  ].join('\n'));
+  const q=await pack({targets:['Record.kt'],include_contracts:true});
+  assert.equal(q.contract_stats.calls,1);
+  assert.match(xml(q).split('tier="skeleton"')[1],/ranges="3-3"><!\[CDATA\[ constructor\(r:Record\) \{ r\.copy\(id=4\) }\]\]>/);
+});
+
+test('Kotlin contracts: only a proven specialization mismatch preserves a graph neighbor',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Task.kt','package demo\nimport other.Util\nclass Box<T>\nfun Box<Int>.tag()=Util.go()\n');
+  const opts={targets:['Task.kt'],auto_deps:true,skip_repo_map:false};
+  for (const [arg,keep,calls,rejected] of [
+    ['String',true,0,0],['*',false,0,1],['Int',false,1,0],['kotlin.String',true,0,0],
+    ['Other',true,0,0],['T',false,0,1],['List<Int>',false,0,1],
+  ]) {
+    writeRel(root,'Util.kt',[
+      'package other','import demo.Box','import demo.tag','object Util {',' fun go()=1','}',
+      `fun ${arg==='T'?'<T> ':''}aux(x:Box<${arg}>)=x.tag()`,'class Other','',
+    ].join('\n'));
+    const plain=await pack(opts);
+    assert.ok(plain.skeleton_files.includes('Util.kt'));
+    for (let i=0;i<2;i++) {
+      const p=await pack({...opts,include_contracts:true});
+      assert.equal(p.contract_stats.calls,calls,arg);
+      assert.equal(p.contract_stats.unresolved,rejected,arg);
+      assert.equal(p.contract_stats.files,calls,arg);
+      if (keep) assert.deepEqual(p.skeleton_files,plain.skeleton_files);
+      else if (calls) assert.match(xml(p),/ranges="7-7"><!\[CDATA\[fun aux\(x:Box<Int>\)=x\.tag\(\)/);
+      else assert.doesNotMatch(xml(p),/Util\.kt/);
+    }
+  }
+});
+
+test('Kotlin contracts: properties see outer calls in initializers and remain visible to siblings',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Api.kt','package demo\nfun build(n:Int)=n\n');
+  for (const prefix of ['package demo','package ui\nimport demo.build']) {
+    for (const member of [true,false]) {
+      const lines=['fun before()=build(1)','val build = build(2)','fun after()=build(3)'];
+      if (member) { lines.unshift('class View {'); lines.push('}'); }
+      writeRel(root,'Use.kt',[prefix,...lines,''].join('\n'));
+      const p=await pack({targets:['Api.kt'],include_contracts:true});
+      assert.equal(p.contract_stats.calls,1,`${prefix} member=${member}`);
+      assert.equal(p.contract_stats.unresolved,0);
+      assert.match(xml(p).split('tier="skeleton"')[1],/<!\[CDATA\[val build = build\(2\)\]\]>/);
+    }
+  }
+  writeRel(root,'Api.kt','package demo\ndata class Row(val id:Int)\n');
+  writeRel(root,'Use.kt','package demo\nclass View {\n fun before()=Row.copy(id=2)\n val Row = Row(1)\n}\n');
+  const p=await pack({targets:['Api.kt'],include_contracts:true});
+  assert.equal(p.contract_stats.calls,2);
+  assert.match(xml(p).split('tier="skeleton"')[1],/Row\.copy\(id=2\)[\s\S]*val Row = Row\(1\)/);
+});
+
+test('Kotlin contracts: loop and when bindings start after their inputs, not before',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Api.kt','package demo\nfun next()=values\n');
+  for (const name of ['fresh','next']) {
+    writeRel(root,'Use.kt',[
+      'package demo','fun run() {',` for (${name} in next()) {`,`  ${name}()`,' }',
+      ` when (val ${name} = next()) {`,`  else -> ${name}()`,' }',' next()','}','',
+    ].join('\n'));
+    const p=await pack({targets:['Api.kt'],include_contracts:true});
+    // Neither control header is an independently deliverable statement.
+    assert.equal(p.contract_stats.unresolved,2,name);
+    assert.equal(p.contract_stats.calls,1,name);
+    assert.match(xml(p).split('tier="skeleton"')[1],/ranges="9-9"><!\[CDATA\[ next\(\)\]\]>/);
+  }
+});
+
+test('Kotlin contracts: the wildcard cap counts distinct packages independent of import order',async t=>{
+  const {root,pack}=referenceFixture(t);
+  writeRel(root,'Api.kt','package lib\nfun send()=1\n');
+  const stars=Array.from({length:33},(_,i)=>`import bucket${i}.*`);
+  for (const n of [31,32,33]) for (const first of [false,true]) {
+    const list=stars.slice(0,n);
+    if (first) list.push(stars[0]);
+    if (first) list.unshift('import lib.send'); else list.push('import lib.send');
+    writeRel(root,'Use.kt',['package ui',...list,'fun run()=send()',''].join('\n'));
+    const p=await pack({targets:['Api.kt'],include_contracts:true});
+    assert.equal(p.contract_stats.calls,Number(n<=32),`${n} first=${first}`);
+  }
+});
+
+test('Kotlin contracts: compact types admit a single visible literal property, not implementation',async t=>{
+  const {root,pack,xml}=referenceFixture(t);
+  writeRel(root,'Edit.kt','package demo\nfun use(c:Config)=c\n');
+  for (const [head,member,ok] of [
+    ['object','val timeout = 30',true],['class','val y = 1',true],['object','const val flag = true',true],
+    ['object','private val secret = 1',false],['class','protected val y = 1',false],
+    ['object','val a = 1; val y = 2',false],['object','val x get() = 1',false],
+    ['object','val x = run { work() }',false],['object','val x = "${work()}"',false],
+    ['object','val x by lazy { work() }',false],['object','val message = "safe"',true],
+  ]) {
+    const source=`${head} Config${head==='class'?'(val x:Int)':''} { ${member} }`;
+    writeRel(root,'Config.kt',`package demo\n${source}\n`);
+    const p=await pack({targets:['Edit.kt'],include_contracts:true,mentioned_refs:['Config.kt:Config']});
+    assert.equal(p.contract_stats.shapes,Number(ok),source);
+    assert.equal(p.contract_stats.mentions,Number(ok),source);
+    assert.equal(p.contract_stats.files,Number(ok),source);
+    if (ok) assert.ok(xml(p).includes(`ranges="2-2"><![CDATA[${source}]]>`));
+  }
+});
