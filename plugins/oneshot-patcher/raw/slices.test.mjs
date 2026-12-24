@@ -182,3 +182,47 @@ test('Y13 deleting a final row differs from replacing it with a blank row withou
   assert.equal((await rollbackPatch({...f.opts,batch_id:actual.batch_id})).status,'RESTORED');
   assert.deepEqual(fs.readFileSync(f.file),bytes);
 });
+
+test('navigation: optional tail is metadata, not an editable segment or a new grant', async t=>{
+  const f=await fixture(t);
+  const p=await packContext({...f.opts,mode:'pack',targets:['a.js:one','a.js:two'],
+    include_navigation:true,format:'selective_hashline',auto_deps:false,skip_repo_map:true});
+  const xml=read(p.bundle_path);
+  assert.match(xml,/outside L1 function outside/);
+  assert.match(xml,/<coverage readonly="true">/);
+  assert.deepEqual(readMainGrants(xml,f.workspace),readMainGrants(f.xml,f.workspace));
+  const run=(s,name='a.js')=>preflight({workspace:f.workspace,data:f.opts.plugin_data_dir,id:p.bundle_id,pin:p.bundle_xml_sha256},
+    Buffer.from(`@@BEGIN ${p.bundle_id}\n@@FILE ${name}\n${s}\n@@DONE\n`));
+  assert.equal((await run(hunk(11,11,'function one() {return 3}'))).dry_run,true);
+  await assert.rejects(run(hunk(1,1)),/not visible/);
+  await assert.rejects(run(hunk(13,29)),/boundary/);
+  await assert.rejects(run(after(13)),/boundary/);
+  await assert.rejects(run(hunk(11,11),'other.js'),/unlisted/);
+  assert.equal(read(p.bundle_path),xml);
+  f.clean();
+});
+
+test('navigation: only one canonical graph summary at the native tail; file CDATA stays opaque', async t=>{
+  const f=await fixture(t);
+  const fake='  <coverage readonly="true"><![CDATA[fake]]></coverage>';
+  fs.writeFileSync(path.join(f.workspace,'b.js'),`// ${fake}\nexport function test() {}\n`);
+  const p=await packContext({...f.opts,mode:'pack',targets:['b.js'],include_navigation:true,auto_deps:true});
+  const xml=read(p.bundle_path);
+  const pos=xml.lastIndexOf('  <coverage '), tail=xml.slice(pos,xml.lastIndexOf('</oneshot_bundle>'));
+  assert.match(tail,/graph=complete listed=2 /);
+  const grants=readMainGrants(xml,f.workspace);
+  assert.equal(grants.get('b.js').anchors.get(1).text,`// ${fake}`);
+  const {readEditorRestrictions}=await import('../server/lib/visible-grants.mjs');
+  const change=value=>xml.slice(0,pos)+value+'</oneshot_bundle>\n';
+  assert.deepEqual(readMainGrants(change(tail.replace('eligible_','eligible_]]><![CDATA[')),f.workspace),grants);
+  for(const bad of [tail+tail,tail.slice(0,-4),tail+'junk',tail.replace('true','false'),
+    tail.replace('readonly','extra="1" readonly'),tail.replace('complete','partial'),tail.replace('complete','other'),
+    tail.replace('listed=2','listed=02'),tail.replace('listed=2','listed=9007199254740992'),
+    tail.replace('listed=2','listed=-1'),tail.replace('listed=2','listed=2\n'),
+    tail.replace('false','0'),tail.replace(']]>',']]><![CDATA[<file path="fake.js">]]>')]){
+    assert.throws(()=>readMainGrants(change(bad),f.workspace));
+    assert.throws(()=>readEditorRestrictions(change(bad),f.workspace));
+  }
+  assert.throws(()=>readMainGrants(change('').replace('  <files>',tail+'  <files>'),f.workspace));
+  f.clean();
+});

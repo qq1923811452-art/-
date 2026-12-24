@@ -30,8 +30,10 @@ import {
   listWorkspaceFiles, searchFilesMatchingAny, searchFilesWithMatches,
 } from './ripgrep.mjs';
 import { encodeSelectiveHashline, encodeSelectiveHashlineLines } from './hashline.mjs';
+import { coverageSummary } from './visible-grants.mjs';
 import {
   analyzeFileAst,
+  sliceNavigation,
   buildDependencyGraphAndRepoMap,
   detectLanguage,
   contractExports,
@@ -2179,6 +2181,78 @@ async function buildSymbolSliceOutline(file, editableRanges) {
   };
 }
 
+function outlineXml(outline) {
+  return `  <outline path="${xmlAttrEscape(outline.path)}" readonly="true">${wrapCdataSafe(outline.body)}</outline>\n`;
+}
+
+// Selection, permissions and reference prices are already final. Only replace
+// a legacy outline if this same path gets at least one complete new record.
+async function addNavigation({targets, legacy, symbols, render, limit}) {
+  const ordered = [...legacy].sort((a,b) => byPath(a.path,b.path));
+  const summary = render(ordered);
+  const fallback = estimateTokens(summary) <= limit ? summary : null;
+  if (!fallback && !ordered.length) return null;
+  const credit = new Map(ordered.map(o => [o.path,estimateTokens(outlineXml(o))]));
+  const candidates = targets.filter(t => t.tier === 'editable' && t.rangeAttr && t.editableRanges?.length &&
+    !t.file.redacted && !findInvalidXml10Char(t.file.rel) && t.editableRanges.length <= 128)
+    .sort((a, b) => byPath(a.file.rel, b.file.rel));
+  const queue = [];
+  let bytes = 2 * 1024 * 1024;
+  for (const {file, editableRanges} of candidates.slice(0, 16)) {
+    const ranges = mergeLineRanges(editableRanges);
+    if (ranges.length === 1 && ranges[0][0] === 1 && ranges[0][1] === file.lineCount) continue;
+    const size = Buffer.byteLength(file.safeText);
+    if (size > Math.min(bytes, 1024 * 1024)) continue;
+    bytes -= size;
+    const path = file.rel;
+    const rows = await sliceNavigation(file.safeText, path, ranges, symbols.get(path)).catch(() => []);
+    rows.forEach((row,i) => {
+      const cheaper = i === 0 && credit.has(path) &&
+        estimateTokens(outlineXml({path,body:row.text})) < credit.get(path);
+      queue.push({...row,path,i,cheaper});
+    });
+  }
+  if (!queue.length) return fallback;
+  // Apply all cost-saving replacements before the growing prefix. A file
+  // with only outside records may still fund another file's focus evidence.
+  queue.sort((a,b) => Number(b.cheaper) - Number(a.cheaper) ||
+    a.priority - b.priority || a.i - b.i || byPath(a.path,b.path));
+  function assemble(count, compact = false) {
+    const grouped = new Map();
+    for (const row of queue.slice(0,count)) {
+      if (!grouped.has(row.path)) grouped.set(row.path, []);
+      grouped.get(row.path).push(row);
+    }
+    const result = new Map(ordered.map(o => [o.path,o]));
+    for (const [path,rows] of grouped) {
+      rows.sort((a,b) => a.category - b.category || a.start - b.start || byPath(a.text,b.text));
+      const body = rows.map(r => compact && r.short ? r.short : r.text).join('\n');
+      result.set(path,{path,body});
+    }
+    return render([...result.values()].sort((a,b) => byPath(a.path,b.path)));
+  }
+  // At most 16 x 32 records. Only the full serialization decides acceptance.
+  const all = assemble(queue.length);
+  if (estimateTokens(all) <= limit) return all;
+  let best = fallback, lo = queue.filter(r => r.cheaper).length, hi = queue.length - 1;
+  if (lo > 0) {
+    const xml = assemble(lo);
+    if (estimateTokens(xml) > limit) return fallback;
+    best = xml;
+  }
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const xml = assemble(mid);
+    if (estimateTokens(xml) <= limit) { lo = mid; best = xml; }
+    else hi = mid - 1;
+  }
+  if (!lo && queue[0].short) {
+    const compact = assemble(1,true);
+    if (estimateTokens(compact) <= limit) return compact;
+  }
+  return best;
+}
+
 function buildBundleXml({
   bundleId,
   workspaceRoot,
@@ -2189,6 +2263,7 @@ function buildBundleXml({
   renderedTargets,
   renderedSkeletons,
   renderedOutlines = [],
+  coverage = '',
 }) {
   const xmlFiles = [];
   for (const item of renderedTargets) {
@@ -2214,15 +2289,7 @@ function buildBundleXml({
     ? `  <repo_map>${wrapCdataSafe(repoMapText)}</repo_map>\n`
     : '';
 
-  const outlineBlock =
-    Array.isArray(renderedOutlines) && renderedOutlines.length > 0
-      ? renderedOutlines
-          .map(
-            (outline) =>
-              `  <outline path="${xmlAttrEscape(outline.path)}" readonly="true">${wrapCdataSafe(outline.body)}</outline>`,
-          )
-          .join('\n') + '\n'
-      : '';
+  const outlineBlock = renderedOutlines.map(outlineXml).join('');
 
   const mixedAttr = mixedFormats ? ' mixed_formats="true"' : '';
 
@@ -2233,6 +2300,7 @@ function buildBundleXml({
     `  <files>\n` +
     xmlFiles.join('\n') +
     `\n  </files>\n` +
+    (coverage ? `  <coverage readonly="true">${wrapCdataSafe(coverage)}</coverage>\n` : '') +
     `</oneshot_bundle>\n`
   );
 }
@@ -2337,6 +2405,10 @@ export async function packContext(params = {}) {
   const mode = params.append_to_bundle_id
     ? 'append_delta'
     : (params.mode || (params.targets?.length ? 'pack' : 'discover'));
+  if (params.include_navigation !== undefined && (mode !== 'pack' ||
+      params.append_to_bundle_id !== undefined || typeof params.include_navigation !== 'boolean')) {
+    throw new Error('include_navigation requires a boolean in pack mode');
+  }
   if (params.reference_slices !== undefined && (mode !== 'pack' || params.append_to_bundle_id !== undefined)) {
     rejectReference('MODE');
   }
@@ -2775,6 +2847,7 @@ export async function packContext(params = {}) {
   const targetFiles = [];
   const targetSeen = new Set();
   const symbolSlicedFiles = new Set();
+  const navigationSymbols = new Map();
   for (const [abs, { wholeFile, symbols }] of targetEntries) {
     const readRes = readSafeSourceFile(workspaceRoot, abs, ig, { rejectSymlinks: true, maxBytes });
     if (!readRes.ok) {
@@ -2783,15 +2856,17 @@ export async function packContext(params = {}) {
     }
     if (!slicesMap.has(readRes.rel) && !wholeFile) {
       const ranges = [];
+      const matched = params.include_navigation ? new Set() : null;
       for (const symbol of symbols) {
         const found = await findSymbolLineRange(readRes.safeText, readRes.rel, symbol);
         const range = normalizeExplicitRange(found, readRes.lineCount);
-        if (range) ranges.push(range);
+        if (range) { ranges.push(range); matched?.add(symbol); }
         else warnings.push(`Symbol "${symbol}" not found in ${readRes.rel}; skipped.`);
       }
       if (!ranges.length) continue;
       slicesMap.set(readRes.rel, mergeLineRanges(ranges));
       symbolSlicedFiles.add(readRes.rel);
+      if (matched) navigationSymbols.set(readRes.rel, matched);
     }
     targetSeen.add(readRes.rel);
     if (readRes.redacted) {
@@ -3019,7 +3094,7 @@ export async function packContext(params = {}) {
   // Assemble COMPLETE XML in memory and validate final token count BEFORE touching disk (R19)
   const bundleId = makeBundleId();
   let formatSummary = summarizeRenderedTargetFormats(renderedTargets, fallbackEditFormat);
-  const rebuildBundleXml = (renderedOutlines = [], skeletons = renderedSkeletons) => {
+  const rebuildBundleXml = (renderedOutlines = [], skeletons = renderedSkeletons, coverage = '') => {
     formatSummary = summarizeRenderedTargetFormats(renderedTargets, fallbackEditFormat);
     return buildBundleXml({
       bundleId,
@@ -3031,6 +3106,7 @@ export async function packContext(params = {}) {
       renderedTargets,
       renderedSkeletons: skeletons,
       renderedOutlines,
+      coverage,
     });
   };
   let xml = rebuildBundleXml();
@@ -3165,6 +3241,19 @@ export async function packContext(params = {}) {
       xml = render(items);
       actualTokenCount = estimateTokens(xml);
       publishedSkeletons = publishedSkeletons.concat(items);
+    }
+  }
+  if (params.include_navigation && actualTokenCount < Math.min(tokenBudget, softWarnTokens, hardCapTokens)) {
+    const coverage = coverageSummary(graph && graphCoverage(listed, graph));
+    const enhanced = await addNavigation({
+      targets: renderedTargets, legacy: renderedOutlines, symbols: navigationSymbols,
+      render: outlines => rebuildBundleXml(outlines, publishedSkeletons, coverage),
+      limit: Math.min(tokenBudget, softWarnTokens, hardCapTokens,
+        actualTokenCount + Math.min(1800, Math.floor(tokenBudget * 0.12))),
+    });
+    if (enhanced) {
+      xml = enhanced;
+      actualTokenCount = estimateTokens(xml);
     }
   }
   const { editFormat, mixed: mixedFormats } = formatSummary;

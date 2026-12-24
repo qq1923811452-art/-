@@ -319,6 +319,431 @@ export async function parseSource(source, filePath) {
   return parsed && { tree: parsed.trees[0], langName: parsed.langName, parser: NOOP_PARSER_HANDLE };
 }
 
+const NAV_NAMES = new Set(['identifier', 'simple_identifier', 'type_identifier', 'property_identifier',
+  'private_property_identifier', 'field_identifier']);
+const NAV_BRANCHES = new Map([['when_expression','when'], ['if_expression','if'], ['if_statement','if'],
+  ['switch_statement','switch'], ['try_expression','try'], ['try_statement','try']]);
+const NAV_OPAQUE = new Set(['formal_parameters','function_value_parameters','computed_property_name',
+  'decorator','template_string','string_literal','annotation']);
+
+function navName(node) {
+  if (!node || !NAV_NAMES.has(node.type) || node.hasError || node.endIndex - node.startIndex > 80) return '';
+  const name = node.text;
+  return /^#?[$_\p{ID_Start}][$\p{ID_Continue}]*$/u.test(name) && !/^#?REDACTED(?:_|$)/i.test(name) ? name : '';
+}
+
+function navType(node, depth = 0) {
+  if (!node || node.hasError || depth > 7 || node.endIndex - node.startIndex > 80) return '';
+  const type = node.type;
+  if (type === 'predefined_type') return /^[a-z]+$/.test(node.text) ? node.text : '';
+  if (type === 'literal_type') return node.firstNamedChild?.type === 'null' ? 'null' : '';
+  if (type === 'type_identifier' || type === 'identifier') return navName(node);
+  const one = node.namedChildCount === 1;
+  const child = i => navType(node.namedChild(i),depth + 1);
+  if (type === 'type_annotation' || type === 'type_projection') return one ? child(0) : '';
+  if (type === 'nullable_type' || type === 'array_type') {
+    const inner = one && child(0);
+    return inner && !inner.includes('|') ? inner + (type === 'nullable_type' ? '?' : '[]') : '';
+  }
+  if (type === 'union_type' && node.namedChildCount === 2) {
+    const a = child(0), b = child(1);
+    return a && (b === 'null' || b === 'undefined') ? `${a} | ${b}` : '';
+  }
+  if (!['generic_type','user_type','simple_user_type'].includes(type)) return '';
+  if (one) return child(0);
+  const args = node.lastNamedChild;
+  if (node.namedChildCount !== 2 || args.type !== 'type_arguments' ||
+      args.namedChildCount < 1 || args.namedChildCount > 2) return '';
+  const base = navName(node.firstNamedChild);
+  const parts = args.namedChildren.map(n => navType(n,depth + 1));
+  return base && parts.every(s => s && !s.includes('<')) ? `${base}<${parts.join(', ')}>` : '';
+}
+
+function navParamId(p) {
+  if (p.type === 'parameter' || p.type === 'variable_declaration') {
+    return findDirectChildByTypes(p,['simple_identifier','identifier']);
+  }
+  if (p.type === 'required_parameter' || p.type === 'optional_parameter') p = p.childForFieldName('pattern');
+  if (p?.type === 'assignment_pattern') p = p.childForFieldName('left');
+  return p?.type === 'rest_pattern' ? p.firstNamedChild : p;
+}
+
+// Only skip trivia and type annotations. Never search through a default
+// expression or descend into annotation arguments looking for a type.
+function navKotlinTypeAfter(node) {
+  let next = node?.nextNamedSibling;
+  for (let i = 0; i < 16 && ['line_comment','multiline_comment','type_modifiers'].includes(next?.type); i++) {
+    next = next.nextNamedSibling;
+  }
+  return next;
+}
+
+// In a value argument an annotation is a prefix, not the trailing-lambda
+// grammar. Only unwrap transparent syntax, never search inside an expression.
+function navKotlinCallback(arg) {
+  if (arg.type !== 'value_argument' && arg.type !== 'annotated_lambda') return null;
+  let n = arg.lastNamedChild;
+  for (let i = 0; n && i < 8; i++) {
+    if (n.type === 'annotated_lambda' ||
+        (n.type === 'prefix_expression' && ['annotation','label'].includes(n.firstChild?.type))) {
+      n = n.lastNamedChild;
+    } else if (n.type === 'parenthesized_expression' && n.namedChildCount === 1 && !n.lastChild?.isMissing) {
+      n = n.firstNamedChild;
+    } else break;
+  }
+  return n?.type === 'lambda_literal' ? n : null;
+}
+
+function navSignature(fn, kotlin) {
+  const params = kotlin ? findDirectChildByTypes(fn, ['function_value_parameters']) : fn.childForFieldName('parameters');
+  const single = fn.childForFieldName('parameter');
+  if (!params && !single) return '';
+  if (params?.hasError || params?.namedChildCount > 64) return '(...)';
+  const parts = [];
+  for (const p of single ? [single] : params.namedChildren) {
+    if ((kotlin && p.type !== 'parameter') || p.type === 'comment') continue;
+    if (parts.length >= 10) { parts.push('...'); break; }
+    const id = navParamId(p);
+    const type = kotlin ? navKotlinTypeAfter(id) : p.childForFieldName('type');
+    const name = navName(id), hint = navType(type);
+    parts.push(name ? name + (p.type === 'optional_parameter' ? '?' : '') + (hint ? ': ' + hint : '') : '...');
+  }
+  const result = navType(kotlin ? navKotlinTypeAfter(params) : fn.childForFieldName('return_type'));
+  const args = parts.join(', ');
+  return `(${args.length > 124 ? '...' : args})${result ? ': ' + result : ''}`;
+}
+
+function navDeclaration(n, kotlin) {
+  let id, fn, kind, mods = '';
+  if (kotlin && n.type === 'property_declaration') {
+    const next = n.nextNamedSibling;
+    if (next?.type === 'ERROR' && (next.startPosition.row === n.endPosition.row || next.firstChild?.type === '=')) return null;
+    id = findDirectChildByTypes(n, ['variable_declaration'])?.firstNamedChild;
+    kind = findDirectChildByTypes(n, ['binding_pattern_kind'])?.text === 'var' ? 'var' : 'val';
+  } else if (n.type === 'variable_declarator') {
+    if (n.parent?.hasError) return null;
+    id = n.childForFieldName('name');
+    const value = n.childForFieldName('value');
+    if (['arrow_function','function_expression','generator_function'].includes(value?.type)) fn = value;
+    kind = fn ? 'function' : value?.type === 'object' ? 'object' :
+      n.parent?.firstChild?.type === 'const' ? 'const' : 'variable';
+  } else if (DECLARATION_SYMBOL_TYPES.has(n.type) ||
+      ['generator_function_declaration','abstract_class_declaration','companion_object'].includes(n.type)) {
+    id = n.childForFieldName('name') ?? findDirectChildByTypes(n, ['simple_identifier','type_identifier','identifier']);
+    kind = n.type.replace(/_(declaration|definition|item|specifier)$/, '');
+    if (FUNCTION_OWNER_TYPES.has(n.type) || n.type === 'generator_function_declaration') fn = n;
+    if (kotlin && fn) {
+      kind = 'fun';
+      const mod = findDirectChildByTypes(n,['modifiers']);
+      if (mod && !mod.hasError && mod.namedChildCount <= 32 &&
+          mod.namedChildren.some(c => c.type === 'function_modifier' && c.text === 'suspend')) mods = 'suspend ';
+    } else if (kotlin && kind === 'class' && n.childCount < 64 && n.children.some(c => c.type === 'interface')) {
+      kind = 'interface';
+    }
+  } else return null;
+  if (!kotlin && fn && fn.childCount < 64 && fn.children.some(c => c.type === 'async')) mods = 'async ';
+  const name = !id && kind === 'companion_object' ? 'Companion' : navName(id);
+  if (!name) return null;
+  if (n.hasError) {
+    const body = (fn || n).childForFieldName('body') ?? findDirectChildByTypes(n, ['function_body','class_body']);
+    if (!body || body.isMissing || body.lastChild?.isMissing || n.namedChildCount > 128 ||
+        n.namedChildren.some(c => c.startIndex < body.startIndex && c.hasError)) return null;
+  }
+  return {name, kind, fn, mods, line: (id || n).startPosition.row + 1};
+}
+
+// Observe a merged union of ranges, never the editor's individual segments.
+export async function sliceNavigation(source, filePath, ranges, symbols) {
+  const parsed = await parseSource(normalizeToLf(source.replace(/^\uFEFF/,'')), filePath);
+  if (!parsed) return [];
+  const {tree, langName} = parsed;
+  try {
+    const kotlin = langName === 'kotlin';
+    const script = ['javascript','typescript','tsx'].includes(langName);
+    const root = tree.rootNode;
+    const calls = new Map(), bindings = new Map(), focus = new Map();
+    const owners = [], lanes = new Map(), shadows = [];
+    let visited = 0, uncertain = root.hasError;
+    const visible = line => ranges.some(([lo,hi]) => lo <= line && line <= hi);
+    function overlaps(n) {
+      const start = n.startPosition.row + 1, end = n.endPosition.row + Number(n.endPosition.column > 0);
+      return ranges.some(([lo,hi]) => lo <= end && hi >= start);
+    }
+    function position(start, end) {
+      let distance = Infinity, side;
+      for (const [i, [lo, hi]] of ranges.entries()) {
+        const d = Math.max(lo - end, start - hi, 0);
+        if (d < distance) {
+          distance = d;
+          side = `${i}:${!d ? 'inside' : end < lo ? 'before' : 'after'}`;
+          if (!d) break;
+        }
+      }
+      return {distance, side};
+    }
+
+    function bind(name) {
+      if (!name) return;
+      if (!bindings.has(name) && bindings.size >= 4096) { uncertain = true; return; }
+      bindings.set(name, (bindings.get(name) || 0) + 1);
+    }
+    function scriptPattern(p, names, depth = 0) {
+      if (!p) return;
+      if (++visited > 100000 || depth > 32 || p.namedChildCount > 4096) { uncertain = true; return; }
+      if (p.type === 'identifier' || p.type === 'shorthand_property_identifier_pattern') {
+        if (p.endIndex - p.startIndex <= 80) names.add(p.text);
+      } else if (p.type === 'pair_pattern') scriptPattern(p.childForFieldName('value'),names,depth+1);
+      else if (p.type === 'assignment_pattern' || p.type === 'object_assignment_pattern') {
+        scriptPattern(p.childForFieldName('left'),names,depth+1);
+      } else if (['object_pattern','array_pattern','rest_pattern'].includes(p.type)) {
+        for (const part of p.namedChildren) scriptPattern(part,names,depth+1);
+      }
+    }
+    // Like simple var declarations, these can shadow calls before the
+    // declaration and after a loop. Keep same-name counts conservative.
+    function bindVarPattern(pattern) {
+      const names = new Set();
+      scriptPattern(pattern,names);
+      for (const name of names) bind(name);
+    }
+    function countCall(n) {
+      if (n.hasError || !(script || kotlin)) return;
+      const callee = kotlin ? n.firstNamedChild : n.childForFieldName('function');
+      if (!['simple_identifier','identifier'].includes(callee?.type)) return;
+      const name = navName(callee);
+      if (!name) return;
+      if (kotlin) {
+        const suffix = n.lastNamedChild;
+        if (suffix?.type !== 'call_suffix' || !findDirectChildByTypes(suffix, ['value_arguments','annotated_lambda'])) return;
+      } else if (n.childForFieldName('arguments')?.type !== 'arguments') return;
+      const line = callee.startPosition.row + 1;
+      if (visible(line)) return;
+      if (!calls.has(name)) {
+        if (calls.size >= 4096) { uncertain = true; return; }
+        calls.set(name, {count:0, lines:[]});
+      }
+      const hit = calls.get(name);
+      if (shadows.some(names => names.has(name))) hit.shadowed = true;
+      hit.count++;
+      if (hit.lines.length < 4 && hit.lines.at(-1) !== line) hit.lines.push(line);
+    }
+
+    // Keep the nearest few of each kind on each side. A long prefix of local
+    // declarations cannot fill a global buffer and hide the enclosing function.
+    const near = (a,b) => (a.distance ?? 0) - (b.distance ?? 0) ||
+      (a.span ?? 0) - (b.span ?? 0) || a.start - b.start;
+    function offer(row, kind) {
+      if (!row.category) {
+        if (owners.length < 24) owners.push(row);
+        return;
+      }
+      const key = `${row.side}:${row.category}:${kind}`;
+      if (!lanes.has(key)) {
+        if (lanes.size >= 1024) return;
+        lanes.set(key, []);
+      }
+      const lane = lanes.get(key);
+      if (lane.length >= 8 && near(row,lane.at(-1)) >= 0) return;
+      lane.push(row);
+      lane.sort(near);
+      if (lane.length > 8) lane.pop();
+    }
+
+    function closedBlock(n) {
+      return n?.firstChild?.type === '{' && n.lastChild?.type === '}' && !n.lastChild.isMissing;
+    }
+
+    function describe(n, decl, scope, branch, callbackCall) {
+      const start = n.startPosition.row + 1, end = n.endPosition.row + Number(n.endPosition.column > 0);
+      const loc = position(start,end);
+      const inside = loc.distance === 0;
+      const at = start === end ? `L${start}` : `L${start}-${end}`;
+      if (!decl) {
+        if (visible(start)) return;
+        let lane = callbackCall ? 'callback' : '';
+        if (branch === 'block') {
+          if (start === end) return;
+          const call = callbackCall || n;
+          if (!callbackCall) {
+            const suffix = n.lastNamedChild;
+            if (suffix?.type !== 'call_suffix') return;
+            const lambda = findDirectChildByTypes(suffix,['annotated_lambda'])?.lastNamedChild;
+            if (lambda?.type !== 'lambda_literal' || (n.hasError && !closedBlock(lambda))) return;
+          }
+          // Row(args) { ... } is an outer lambda call on an inner Row(args).
+          let callee = call.childForFieldName('function') || call.firstNamedChild;
+          if (callee?.type === 'call_expression') callee = callee.firstNamedChild;
+          if (callee?.type === 'member_expression') callee = callee.childForFieldName('property');
+          if (kotlin && callee?.type === 'navigation_expression') {
+            // A later handler in a chain is not a frame around the receiver.
+            if (!callbackCall && inside && overlaps(callee) && !overlaps(n.lastNamedChild)) return;
+            if (!callbackCall) lane = 'receiver';
+            const suffix = callee.lastNamedChild;
+            callee = suffix?.type === 'navigation_suffix' && ['.','?.'].includes(suffix.firstChild?.type)
+              ? suffix.lastNamedChild : null;
+          }
+          const name = navName(callee);
+          branch = name ? `block ${name}` : 'lambda';
+        } else if (n.hasError) {
+          const body = branch === 'when' ? n : findDirectChildByTypes(n,['control_structure_body','statement_block']);
+          if (!inside || !body || body.lastChild?.type !== '}' || body.lastChild.isMissing ||
+              n.namedChildCount > 128 || n.namedChildren.some(c => c.startIndex < body.startIndex && c.hasError)) return;
+        }
+        offer({...loc, category:2, start, span:end-start, callback:inside && !!lane, text:`landmark ${at} ${branch}`},
+          lane || branch.split(' ')[0]);
+        return;
+      }
+      const {name,fn,line,mods} = decl;
+      if (fn && (kotlin || script) && n.type !== 'method_definition' && visible(line) &&
+          (!symbols || symbols.has(name)) && focus.size < 12 && !focus.has(name)) focus.set(name,line);
+      const binding = ['val','var','const','variable'].includes(decl.kind);
+      const covered = inside && ranges.some(([a,b]) => a <= start && end <= b &&
+        (symbols || a < start || end < b));
+      const owner = inside && (!binding || !visible(line)) && (!covered || symbols?.has(name));
+      if (owner || !inside) {
+        const role = owner ? 'owner' : scope ? 'landmark' : 'outside';
+        const kind = scope && fn && !owner ? (kotlin ? 'local_fun' : 'local_fn') : decl.kind;
+        const signature = fn && (script || kotlin) ? navSignature(fn,kotlin) : '';
+        const short = `${role} ${at} ${mods}${kind} ${name}`;
+        const mod = kotlin && fn && findDirectChildByTypes(n,['modifiers']);
+        const exported = kotlin ? n.parent?.type === 'source_file' && fn &&
+          (!mod || (mod.namedChildCount < 32 && !mod.namedChildren.some(c =>
+            c.type === 'visibility_modifier' && ['private','protected'].includes(c.text)))) :
+          n.parent?.type === 'export_statement' || n.parent?.parent?.type === 'export_statement';
+        offer({...loc, category:owner ? 0 : scope ? 2 : 3, start, short, text:short + signature},
+          exported ? `export ${kind}` : kind);
+      }
+      return inside;
+    }
+
+    // null: module/class; true: enclosing function; false: calls only. Inside
+    // nested argument expressions, look for selected callbacks without
+    // projecting the intervening expressions, names or sibling arguments.
+    const searchCallbacks = Symbol('callbacks');
+    function visit(n, depth, scope, locals) {
+      if (++visited > 100000 || depth > 128 || n.namedChildCount > 16384) { uncertain = true; return; }
+      const type = n.type;
+      if (n.isMissing || type === 'ERROR') return;
+      if (type === 'call_expression') countCall(n);
+      if (NAV_OPAQUE.has(type)) scope = false;
+      const decl = navDeclaration(n,kotlin);
+      const localProperty = locals && type === 'property_declaration' && decl;
+      const localScript = script && locals && type === 'variable_declarator';
+      if (decl && !localProperty && (!localScript || (decl.fn && visible(decl.line)))) bind(decl.name);
+      if (script && !decl && type === 'variable_declarator' && n.parent?.type === 'variable_declaration') {
+        bindVarPattern(n.childForFieldName('name'));
+      }
+      // Parameters shadow calls in their own subtree, not unrelated functions.
+      const shadowDepth = shadows.length;
+      const children = n.namedChildren;
+      let block = kotlin && type === 'statements' ? new Set() : null;
+      if (script && ['statement_block','for_statement','for_in_statement','catch_clause'].includes(type)) {
+        // JS let/const bind throughout the block, including before the declaration
+        // and in closures. Do not give function-scoped var block semantics.
+        block = new Set();
+        if (type === 'catch_clause') scriptPattern(n.childForFieldName('parameter'),block);
+        if (type === 'for_in_statement') {
+          const kind = n.childForFieldName('kind')?.type, left = n.childForFieldName('left');
+          if (kind === 'var') bindVarPattern(left);
+          else if (kind === 'let' || kind === 'const') scriptPattern(left,block);
+        }
+        for (const stmt of children) {
+          if (stmt.type !== 'lexical_declaration') continue;
+          if (stmt.namedChildCount > 4096 || visited >= 100000) { uncertain = true; break; }
+          for (const d of stmt.namedChildren) scriptPattern(d.childForFieldName('name'),block);
+        }
+      }
+      if (block) shadows.push(block);
+      if (FUNCTION_OWNER_TYPES.has(type) || type === 'lambda_literal' ||
+          type === 'generator_function_declaration' || type === 'generator_function') {
+        const single = script && n.childForFieldName('parameter');
+        const list = kotlin ? findDirectChildByTypes(n,['function_value_parameters','lambda_parameters']) :
+          script && n.childForFieldName('parameters');
+        if (list?.namedChildCount > 256) uncertain = true;
+        else if (single || list) {
+          const args = single ? [single] : list.namedChildren;
+          const names = new Set();
+          for (const p of args) {
+            if (kotlin && p.type !== 'parameter' && p.type !== 'variable_declaration') continue;
+            const id = navParamId(p);
+            if (script) { scriptPattern(id,names); continue; }
+            const name = navName(id);
+            if (name) names.add(name);
+          }
+          if (names.size) shadows.push(names);
+        }
+      }
+      if (scope !== false && scope !== searchCallbacks) {
+        const branch = scope && (NAV_BRANCHES.get(type) || (kotlin && type === 'call_expression' && 'block'));
+        if (decl || branch) {
+          const inside = describe(n,decl,scope,branch);
+          if (decl?.fn) scope = inside;
+          else if (!inside && (type === 'property_declaration' || type === 'variable_declarator')) scope = false;
+        } else if (type === 'method_definition' || type === 'function_declaration') scope = false;
+      }
+      const args = type === 'value_arguments' || type === 'arguments';
+      const trailing = kotlin && type === 'call_expression' && n.firstNamedChild?.type === 'call_expression' &&
+        overlaps(n.firstNamedChild) && !overlaps(n.lastNamedChild);
+      for (const child of children) {
+        if (visited >= 100000) { uncertain = true; break; }
+        let next = scope;
+        const nestedTrailing = kotlin && scope === searchCallbacks && type === 'call_suffix' && child.type === 'annotated_lambda';
+        if ((args && scope !== false) || nestedTrailing) {
+          // Only project a callback whose body intersects the selected lines.
+          // Sibling arguments, defaults and arbitrary expressions stay opaque.
+          next = overlaps(child) ? searchCallbacks : false;
+          const body = kotlin ? navKotlinCallback(child) :
+            script && ['arrow_function','function_expression'].includes(child.type) && child.childForFieldName('body');
+          if (body && closedBlock(body) && overlaps(body)) {
+            next = true;
+            const call = kotlin && args ? n.parent?.parent : n.parent;
+            if (call?.type === 'call_expression') describe(body,null,true,'block',call);
+          }
+        } else if (trailing && child.type === 'call_suffix') next = false;
+        visit(child, depth + 1, next, script && type === 'lexical_declaration' ? locals : block);
+      }
+      shadows.length = shadowDepth;
+      // In a Kotlin statement block `val f = f()` still calls the outer f.
+      if (localProperty) locals.add(decl.name);
+    }
+    if (kotlin && root.type === 'ERROR' && root.childCount <= 8192) {
+      // A broken tail can wrap the file in ERROR. Trust complete siblings only.
+      const preamble = new Set(['file_annotation','package_header','import_list','line_comment','multiline_comment']);
+      for (const child of root.children) {
+        if (child.hasError || child.isMissing) break;
+        if (preamble.has(child.type)) continue;
+        if (!DECLARATION_SYMBOL_TYPES.has(child.type) && child.type !== 'property_declaration') break;
+        visit(child, 1, null);
+      }
+    } else visit(root, 0, null);
+    const ranked = owners.map(r => ({...r, priority:0}));
+    for (const [name,start] of focus) {
+      const hit = calls.get(name);
+      const unknown = uncertain || hit?.shadowed || bindings.get(name) !== 1;
+      const count = unknown ? 'unknown' : hit?.count ?? 0;
+      const lines = !unknown && hit ? ' lines=' + hit.lines.map(i => `L${i}`).join(',') : '';
+      ranked.push({category:1, priority:0, start,
+        text:`calls_outside L${start} ${name} count=${count}${lines} (same_file_static_direct_only)`});
+    }
+    const seen = new Set(), result = [];
+    // Nested callback frames describe the selected code, not distant siblings.
+    for (const lane of lanes.values()) {
+      lane.forEach((r,i) => ranked.push({...r,priority:r.callback && i < 4 ? 1 : i+1}));
+    }
+    const used = [0,0,0,0], cap = [12,8,12,16];
+    for (const row of ranked.sort((a,b) => a.priority - b.priority || near(a,b))) {
+      if (seen.has(row.text) || used[row.category] >= cap[row.category]) continue;
+      seen.add(row.text);
+      used[row.category]++;
+      result.push(row);
+      if (result.length === 32) break;
+    }
+    return result;
+  } finally {
+    tree.delete();
+  }
+}
+
 // Keep a small set of source facts, never SyntaxNodes or executable module values.
 // A null binding blocks lookup through a shadowed name, even if it cannot be traced.
 export async function sourceContractIndex(lines, rel, redacted = new Set()) {
