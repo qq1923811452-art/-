@@ -744,14 +744,398 @@ export async function sliceNavigation(source, filePath, ranges, symbols) {
   }
 }
 
+// Bound a JUnit witness to an assertion argument or an exception body. All
+// node references (including helper bindings) die with the caller's tree.
+function kotlinTestCases(root, mod, api) {
+  const {child, span, modifier, hidden, qualified, pkg, imports, stars, renamed, conflicts, pathParts, ungroup, damaged} = api;
+  const cases = [];
+  const code = n => n?.namedChildren.filter(c => !c.type.endsWith('_comment')) || [];
+  const simple = n => {
+    const name = child(n,'simple_identifier','type_identifier');
+    if (!name || name.isMissing || name.endIndex-name.startIndex > 512) return '';
+    return name.text.replace(/^`(.*)`$/,'$1');
+  };
+  const bare = n => n?.type === 'simple_identifier' ? n.text.replace(/^`(.*)`$/,'$1') : '';
+  const qualify = (base,name) => base ? `${base}.${name}` : name;
+  const testNames = new Set(['org.junit.Test','org.junit.jupiter.api.Test','kotlin.test.Test',
+    'org.junit.jupiter.params.ParameterizedTest']);
+  const disabled = new Set(['org.junit.Ignore','kotlin.test.Ignore','org.junit.jupiter.api.Disabled','org.junit.jupiter.api.TestFactory']);
+  const assertions = new Set(['assertEquals','assertTrue','assertFalse','assertNotNull','assertThrows']);
+  const wrappers = new Set(['kotlinx.coroutines.runBlocking','kotlinx.coroutines.test.runTest']);
+  const runnable = 'org.junit.function.ThrowingRunnable';
+  const none = 'org.junit.Test.None';
+  const standard = new Set([...testNames,...disabled,...wrappers,'org.junit.Assert','org.junit.jupiter.api.DisplayName',
+    'org.junit.jupiter.api.Nested','org.junit.jupiter.api.Assertions',runnable,none]);
+  for (const a of assertions) for (const owner of ['org.junit.Assert','kotlin.test','org.junit.jupiter.api.Assertions']) {
+    standard.add(`${owner}.${a}`);
+  }
+  // An expression's receiver can be a value. An annotation head can only be a type or package.
+  function resolve(parts, typeOnly = false) {
+    const known = full => standard.has(full) || (mod.slots.has(full) &&
+      (!typeOnly || mod.slots.get(full) === null || mod.slots.get(full).type));
+    if (!parts.length) return;
+    const [head,...tail] = parts;
+    if (imports.has(head)) {
+      const explicit = imports.get(head);
+      return explicit ? [explicit,...tail].join('.') : undefined;
+    }
+    let base;
+    const here = qualify(pkg,head);
+    // Aliases restrict the winning provider, never remove a competing declaration.
+    if (known(here)) base = here;
+    else for (const star of stars) {
+      const full = qualify(star,head);
+      if (!known(full)) continue;
+      if (base) return;
+      base = full;
+    }
+    if (base) {
+      if (renamed.has(base)) return;
+      const full = [base,...tail].join('.');
+      return renamed.has(full) ? undefined : full;
+    }
+    // Owner.member in the default package has no package prefix to prove it.
+    const raw = parts.join('.');
+    if (tail.length && (standard.has(raw) || mod.slots.get(raw)?.packaged)) return raw;
+  }
+  function dotted(n) {
+    const parts = pathParts(n);
+    if (!parts.length) return parts;
+    for (let p=n; p?.type === 'navigation_expression'; p=p.firstNamedChild) {
+      if (p.lastNamedChild?.firstChild?.type !== '.') return [];
+    }
+    return parts;
+  }
+  let work = 0;
+  function budget(depth) {
+    if (++work > 60000 || depth > 96) throw new Error('Kotlin test fact limit');
+  }
+  // Recover only when errors are inside a separately delimited member.
+  function intact(n,depth = 0) {
+    budget(depth);
+    if (n.isMissing || n.type === 'ERROR') return false;
+    if (!n.hasError) return true;
+    if (n.type === 'function_declaration' && n.parent?.type === 'class_body') {
+      const body = child(n,'function_body');
+      if (body?.firstChild?.type === '=') return !!span(n,n.endPosition,1) || !damaged(n);
+      return body?.firstChild?.type === '{' && !body.firstChild.isMissing &&
+        body.lastChild?.type === '}' && !body.lastChild.isMissing;
+    }
+    if (!['source_file','class_declaration','class_body','companion_object'].includes(n.type)) return false;
+    const bad = n.children.filter(c=>c.hasError || c.isMissing);
+    return bad.length ? bad.every(c=>intact(c,depth+1)) : n.type === 'class_body' && n.lastChild?.type === '}';
+  }
+  if (!intact(root)) return [];
+  const scope = parent => ({parent,names:new Map(),level:parent?.level ?? 0});
+  function lookup(env,name) {
+    for (;env;env=env.parent) if (env.names.has(name)) return env.names.get(name);
+  }
+  function bind(env,n,value=null) {
+    if (!n) return;
+    if (n.type === 'multi_variable_declaration') {
+      for (const v of code(n)) bind(env,v,simple(v) === '_' ? null : value);
+    } else {
+      const name = simple(n);
+      if (name) {
+        env.names.set(name,value);
+        if (['class_declaration','object_declaration','type_alias','type_parameter'].includes(n.type)) {
+          env.names.set(':'+name,null);
+        }
+      }
+    }
+  }
+  function parameters(env,n) {
+    for (const param of code(child(n,'function_value_parameters','lambda_parameters','primary_constructor'))) {
+      if (['parameter','variable_declaration','class_parameter','multi_variable_declaration'].includes(param.type)) bind(env,param);
+    }
+    for (const param of code(child(n,'type_parameters'))) bind(env,param);
+  }
+  const file = scope(null);
+  // The bundled grammar emits the receiver separator as a direct anonymous dot.
+  const extension = n => (n.type === 'function_declaration' || n.type === 'property_declaration') &&
+    n.children.some(c=>c.type === 'receiver_type' || c.type === '.' || c.type === '?.');
+  function reserve(env,n) {
+    if (extension(n)) return;
+    if (n.type === 'property_declaration') bind(env,child(n,'variable_declaration','multi_variable_declaration'));
+    else if (['function_declaration','class_declaration','object_declaration','type_alias'].includes(n.type)) bind(env,n);
+  }
+  for (const n of code(root)) reserve(file,n);
+  function annotations(n,env) {
+    const params = child(n,'type_parameters');
+    if (params) {
+      env = scope(env);
+      for (const param of code(params)) bind(env,param);
+    }
+    let test = false, expected = false, skip = false, nested = false, fixture = false, display = '';
+    for (const a of code(child(n,'modifiers'))) {
+      if (a.type !== 'annotation') continue;
+      const targeted = child(a,'use_site_target');
+      // Bracket groups mix plain types and invocations, each with its own arguments.
+      for (const part of code(a)) {
+        budget(0);
+        const inv = part.type === 'constructor_invocation' ? part : null;
+        const type = inv ? child(inv,'user_type') : part;
+        if (type?.type !== 'user_type') continue;
+        const raw = qualified(type);
+        if (!raw) continue;
+        const parts = raw.split('.');
+        const external = lookup(env,':'+parts[0]) === undefined;
+        const full = external && resolve(parts,true);
+        const uncertain = external && !full && parts.length === 1 && (
+          [...stars].some(p=>disabled.has(qualify(p,raw))) ||
+          [...(conflicts.get(raw) || [])].some(candidate=>disabled.has(candidate))
+        );
+        if (disabled.has(full) || uncertain) skip = true;
+        if (full === 'org.junit.jupiter.api.Nested') nested = true;
+        if (/(?:^|\.)(?:Before|After|Rule|BeforeEach|AfterEach|BeforeTest|AfterTest|Test)$/.test(full || raw)) fixture = true;
+        if (!full || targeted) continue;
+        const args = inv ? code(child(inv,'value_arguments')).filter(c=>c.type==='value_argument') : [];
+        if (testNames.has(full)) {
+          if (test) skip = true;
+          test = true;
+          expected = full === 'org.junit.Test' && args.some(arg => {
+            const v = code(arg), value = v.at(-1);
+            if (bare(v[0]) !== 'expected' || !arg.children.some(c=>c.type==='=')) return false;
+            if (value?.type === 'callable_reference') {
+              const name = simple(value);
+              return !!name && value.lastChild?.type === 'class' && name !== 'None' &&
+                imports.get(name) !== null && resolve([name],true) !== none;
+            }
+            if (value?.type !== 'navigation_expression') return false;
+            const [base,suffix] = code(value);
+            const path = dotted(base);
+            return path.length > 0 && path.at(-1) !== 'None' && suffix?.type === 'navigation_suffix' &&
+              suffix.firstChild?.type === '::' && suffix.lastChild?.type === 'class';
+          });
+        }
+        if (full === 'org.junit.jupiter.api.DisplayName') {
+          const value = args.length === 1 && code(args[0]).at(-1);
+          if (value?.type === 'string_literal' && value.endIndex-value.startIndex <= 512 &&
+              /^"[^"\\$]*"$/.test(value.text)) display = value.text.slice(1,-1);
+        }
+      }
+    }
+    return {test,expected,skip,nested,fixture,display};
+  }
+  function thisMember(callee) {
+    if (callee?.type !== 'navigation_expression') return;
+    const [recv,suffix] = code(callee);
+    if (recv?.type === 'this_expression' && recv.text === 'this' && suffix?.firstChild?.type === '.') return simple(suffix);
+  }
+  function callInfo(n,env,owner) {
+    const outer = child(n,'call_suffix');
+    const trailing = child(child(outer,'annotated_lambda'),'lambda_literal');
+    const base = trailing && n.firstNamedChild?.type === 'call_expression' ? n.firstNamedChild : n;
+    const callee = base.firstNamedChild;
+    const parts = dotted(callee);
+    const args = code(child(child(base,'call_suffix'),'value_arguments')).filter(x=>x.type==='value_argument');
+    const binding = parts.length ? lookup(env,parts[0]) : null;
+    const full = binding === undefined ? resolve(parts) : undefined;
+    const helper = parts.length === 1 ? binding?.helper :
+      owner && !env.level && owner.names.get(thisMember(callee))?.helper;
+    const proof = mod.focus.has(full) ? true : helper;
+    return {callee,args,trailing,full,proof};
+  }
+  function forwarding(n,env) {
+    const body = child(n,'function_body');
+    const local = scope(env);
+    parameters(local,n);
+    let expr;
+    if (body?.firstChild?.type === '=') expr = code(body).at(-1);
+    else {
+      const stmts = code(child(body,'statements'));
+      if (stmts.length !== 1 || stmts[0].firstChild?.type !== 'return') return;
+      expr = code(stmts[0]).at(-1);
+    }
+    expr = ungroup(expr);
+    if (expr?.type !== 'call_expression' || callInfo(expr,local).proof !== true) return;
+    const stack = [expr], self = simple(n);
+    while (stack.length) {
+      budget(0);
+      const nested = stack.pop();
+      if (nested !== expr && nested.type === 'call_expression' &&
+          (pathParts(nested.firstNamedChild).at(-1) === self || thisMember(nested.firstNamedChild) === self)) return;
+      stack.push(...code(nested));
+    }
+    const range = span(n,n.endPosition,40);
+    if (!range) return;
+    for (let i=range[0]; i<=range[1]; i++) if (mod.redacted.has(i)) return {range,dirty:true};
+    return {range,dirty:false};
+  }
+  // Keep a rejected chain for skipped_redacted only until a usable proof appears.
+  function better(a,b) {
+    if (a === true || b === true) return true;
+    if (!a || !b) return a || b;
+    if (a.dirty !== b.dirty) return a.dirty ? b : a;
+    return a.range[0] <= b.range[0] ? a : b;
+  }
+  function witness(fn,outer,expected) {
+    const local = scope(outer);
+    parameters(local,fn);
+    let evidence;
+    // Each assertion can read one val. A val initializer cannot follow another
+    // val, except a local result created inside its own coroutine block.
+    function initialize(n,env,depth,throws) {
+      const v = child(n,'variable_declaration','multi_variable_declaration');
+      const expr = v && n.children.some(c=>c.type==='=') && navKotlinTypeAfter(v);
+      const value = visit(expr,env,depth+1,throws,Infinity);
+      const immutable = n.type === 'when_subject' || child(n,'binding_pattern_kind')?.text === 'val';
+      bind(env,v,immutable && value ? {value,level:env.level} : null);
+    }
+    function visit(n,env,depth,throws=false,floor=0) {
+      if (!n) return;
+      budget(depth);
+      const t = n.type;
+      if (['function_declaration','class_declaration','object_declaration','object_literal','anonymous_function',
+           'lambda_literal','annotation','modifiers','string_literal','callable_reference','navigation_suffix',
+           'user_type','type_arguments','variable_declaration','multi_variable_declaration'].includes(t)) return;
+      if (t === 'simple_identifier') {
+        const slot = lookup(env,bare(n));
+        return slot?.level >= floor ? slot.value : undefined;
+      }
+      if (t === 'infix_expression') {
+        const terms = code(n);
+        return better(visit(terms[0],env,depth+1,throws,floor),visit(terms.at(-1),env,depth+1,throws,floor));
+      }
+      if (t === 'statements') {
+        const block = scope(env);
+        let last;
+        for (const stmt of code(n)) {
+          if (stmt.type === 'property_declaration') {
+            initialize(stmt,block,depth,throws);
+            last = undefined;
+          } else {
+            reserve(block,stmt);
+            last = visit(stmt,block,depth+1,throws,floor);
+          }
+        }
+        return last;
+      }
+      if (t === 'call_expression') {
+        const {callee,args,trailing,full,proof} = callInfo(n,env,outer);
+        if (throws && proof) evidence = better(evidence,proof);
+        const name = full?.split('.').at(-1);
+        const asserted = standard.has(full) && assertions.has(name);
+        const wrap = wrappers.has(full);
+        const trap = asserted && name === 'assertThrows';
+        let value = proof;
+        if (callee?.type === 'navigation_expression') {
+          value = better(value,visit(callee.firstNamedChild,env,depth+1,throws,floor));
+        } else if (callee && !proof) {
+          // A function value may itself be the result of a focused call or one local val.
+          value = better(value,visit(callee,env,depth+1,throws,floor));
+        }
+        const argValues = args.map(arg => code(arg).at(-1));
+        let lambda = trailing || ungroup(argValues.at(-1));
+        if (full === 'org.junit.jupiter.api.Assertions.assertThrows') {
+          // Jupiter's optional trailing message supplier is not the executable.
+          lambda = args.length === 1 ? trailing : ungroup(argValues[1]);
+        }
+        if (full === 'org.junit.Assert.assertThrows') {
+          if (args.length < (trailing ? 1 : 2)) return;
+          if (lambda?.type === 'call_expression') {
+            const sam = callInfo(lambda,env);
+            if (sam.full !== runnable || sam.args.length !== (sam.trailing ? 0 : 1)) return;
+            lambda = sam.trailing || ungroup(code(sam.args[0]).at(-1));
+          }
+        }
+        if ((trap || wrap) && lambda?.type === 'lambda_literal') {
+          const body = scope(env);
+          // Scope receivers and zero-argument exception callbacks do not bind it.
+          if (wrap) body.level++;
+          parameters(body,lambda);
+          const result = visit(child(lambda,'statements'),body,depth+1,trap || throws,Math.min(floor,body.level));
+          if (wrap) value = better(value,result);
+        }
+        if (!trap) {
+          let argsProof;
+          for (const arg of argValues) {
+            argsProof = better(argsProof,visit(arg,env,depth+1,throws,asserted ? 0 : floor));
+          }
+          if (asserted) evidence = better(evidence,argsProof);
+          else value = better(value,argsProof);
+        }
+        return value;
+      }
+      if (t === 'for_statement' || t === 'catch_block' || t === 'when_expression') {
+        env = scope(env);
+        if (t === 'catch_block') bind(env,n);
+      }
+      let value;
+      for (const c of code(n)) {
+        if (t === 'for_statement' && c.type === 'control_structure_body') bind(env,child(n,'variable_declaration','multi_variable_declaration'));
+        if (c.type === 'when_subject' && child(c,'variable_declaration')) {
+          initialize(c,env,depth,throws);
+          continue;
+        }
+        value = better(value,visit(c,env,depth+1,throws,floor));
+      }
+      return value;
+    }
+    visit(child(fn,'function_body'),local,0,expected);
+    return evidence;
+  }
+  function suite(cls,parent,depth) {
+    if (depth > 6 || cls.type !== 'class_declaration' || !simple(cls) || !cls.children.some(c=>c.type==='class')) return;
+    const flags = annotations(cls,parent);
+    if (flags.skip || (depth && !flags.nested)) return;
+    const body = child(cls,'class_body');
+    const members = code(body);
+    const env = scope(parent);
+    parameters(env,cls);
+    const methods = [];
+    for (const m of members) {
+      budget(depth);
+      if (m.type === 'companion_object') {
+        const name = simple(m) || 'Companion';
+        env.names.set(name,null);
+        env.names.set(':'+name,null);
+        for (const member of code(child(m,'class_body'))) {
+          budget(depth);
+          reserve(env,member);
+        }
+        continue;
+      }
+      if (extension(m)) continue;
+      const name = simple(m);
+      const unique = !env.names.has(name);
+      reserve(env,m);
+      if (!name || m.type !== 'function_declaration' || damaged(m) || !child(m,'function_body')) continue;
+      if (unique) env.names.set(name,{fn:m});
+      methods.push({m,name});
+    }
+    for (const item of methods) {
+      const {m,name} = item;
+      item.flags = annotations(m,env);
+      const slot = env.names.get(name);
+      if (slot?.fn === m && modifier(m,'private') && !item.flags.test && !item.flags.skip && !item.flags.fixture) {
+        slot.helper = forwarding(m,env);
+      }
+    }
+    for (const {m,name,flags} of methods) {
+      if (!flags.test || flags.skip || hidden(m)) continue;
+      const range = span(m,m.endPosition,120);
+      if (!range) continue;
+      const proof = witness(m,env,flags.expected);
+      if (proof) cases.push({range,titles:[name,flags.display],helper:proof === true ? null : proof.range});
+      if (cases.length > 1024) throw new Error('Kotlin case limit');
+    }
+    // A nested test cannot borrow a helper from an enclosing instance.
+    for (const name of env.names.keys()) env.names.set(name,null);
+    for (const m of members) if (m.type === 'class_declaration') suite(m,env,depth+1);
+  }
+  for (const n of code(root)) suite(n,file,0);
+  return cases;
+}
+
 // Kotlin declarations are package members, not file exports. Keep only plain
 // facts: both lookup directions must see the same bounded set of declarations.
-export async function kotlinContractIndex(lines, rel, target = false) {
+export async function kotlinContractIndex(lines, rel, target = false, tests = null) {
   if (lines.length > 65536) return null;
   // This grammar predates fun interfaces and can lose an entire class to
   // a missing virtual semicolon after an inline object. Keep offsets
   // identical; evidence always comes from the unmodified snapshot.
-  const parseLines = lines.map(line => {
+  const parseLines = tests ? lines : lines.map(line => {
     const s = line.replace(/\bfun(?=[ \t]+interface\b)/g,'   ');
     return /\bobject\b/.test(s) ? s.replace(/}[ \t](?=[ \t]*}[ \t]*$)/,'};') : s;
   });
@@ -795,7 +1179,9 @@ export async function kotlinContractIndex(lines, rel, target = false) {
     const imports = new Map(), stars = new Set(), renamed = new Set(), conflicts = new Map();
     const declarations = [], calls = [], uses = [], scopesByName = [];
     if (!pkg && child(root,'package_header')) return null;
-    for (const h of child(root,'import_list')?.namedChildren ?? []) {
+    // Kotlin permits blank lines between imports; WASM can emit distinct lists.
+    const lists = tests ? root.namedChildren.filter(n=>n.type==='import_list') : [child(root,'import_list')];
+    for (const list of lists) for (const h of list?.namedChildren ?? []) {
       if (h.type !== 'import_header') continue;
       const full = qualified(child(h,'identifier')), alias = child(h,'import_alias');
       const local = alias ? nameOf(alias) : full.split('.').at(-1);
@@ -810,6 +1196,9 @@ export async function kotlinContractIndex(lines, rel, target = false) {
       } else if (imports.set(local,full).size > 512) return null;
       if (alias) renamed.add(full);
     }
+    if (tests) return kotlinTestCases(root,tests,{
+      child,span,modifier,hidden,qualified,pkg,imports,stars,renamed,conflicts,pathParts,ungroup,damaged,
+    });
 
     // Source excerpts must be independent physical lines, even for a one-line AST.
     function span(n, end = n.endPosition, max = 12) {
@@ -915,6 +1304,14 @@ export async function kotlinContractIndex(lines, rel, target = false) {
       if ((sealed || d.enumeration) && body) d.head = span(n,body.firstChild.endPosition);
       d.data = n.type === 'class_declaration' && modifier(n,'data');
       d.construct = concrete(n);
+      // B2 checks callable constructors; C2's independent shape fact remains unchanged.
+      if (target && n.type === 'class_declaration' && body?.type !== 'enum_class_body' &&
+          !n.children.some(c=>c.type==='interface' || c.type==='enum') &&
+          !['enum','annotation','inner','abstract','sealed'].some(word=>modifier(n,word))) {
+        const primary = child(n,'primary_constructor');
+        const secondary = body?.namedChildren.filter(c=>c.type==='secondary_constructor') ?? [];
+        d.testConstructor = (primary ? !hidden(primary) : !secondary.length) || secondary.some(c=>!hidden(c));
+      }
       const params = child(n,'type_parameters')?.namedChildren;
       if (params?.every(p=>p.type==='type_parameter' && !child(p,'type_parameter_modifiers'))) d.invariant = params.length;
       d.bases = bases(n);

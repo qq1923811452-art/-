@@ -429,3 +429,51 @@ test('Kotlin contracts: MCP, direct pack and CLI agree on declarations and malfo
   assert.equal(fail.status,1);
   assert.doesNotMatch(fail.stderr,/NO_ECHO/);
 });
+
+test('B2: CLI, direct pack and MCP agree on JUnit slices, not on extra permissions',async t=>{
+  const f=await setup(t), {workspace}=f.source, parent=path.dirname(f.plan);
+  const source='Policy.kt', rel='PolicyTest.kt';
+  fs.writeFileSync(path.join(workspace,source),'package policy\nfun allow(n:Int)=n>0\n');
+  fs.writeFileSync(path.join(workspace,rel),[
+    'package policy','import org.junit.Test','import org.junit.Assert.assertTrue','class PolicyTest {',
+    ' @Test fun one() = assertTrue(allow(1))',' @Test fun two() = assertTrue(allow(2))',
+    ' @Test fun three() = assertTrue(allow(3))',' @Test fun `ONLY proof`() = assertTrue(allow(4))','}','',
+  ].join('\n'));
+  const args={workspace_root:workspace,targets:[source+':allow'],include_test_contracts:true,
+    test_hint:'oNlY',format:'selective_hashline',auto_deps:false,skip_repo_map:true,token_budget:12000,soft_warn_tokens:12000};
+  const direct=await packContext({...f.args,...args});
+  const cli=spawnSync(process.execPath,[fileURLToPath(new URL('./bind.mjs',import.meta.url)),workspace,parent,
+    '--test-hint',args.test_hint,'--with-tests','--token-budget','12000',...args.targets],{encoding:'utf8'});
+  assert.equal(cli.status,0,cli.stderr);
+  const out=JSON.parse(cli.stdout);
+  assert.doesNotMatch(cli.stdout+cli.stderr,/oNlY|ONLY proof|PolicyTest/);
+  assert.deepEqual(out.test_contract_stats,direct.test_contract_stats);
+  assert.equal(out.test_contract_stats.cases,3);
+  const client=new Client({name:'b2-pack',version:'1'},{capabilities:{}});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport({command:process.execPath,
+    args:[fileURLToPath(new URL('../server/index.mjs',import.meta.url))],
+    env:{...process.env,PLUGIN_DATA_DIR:path.join(parent,'b2-data')}}));
+  const call=arguments_=>client.callTool({name:'pack_context',arguments:arguments_});
+  const mcp=await call(args);
+  assert.ok(!mcp.isError);
+  assert.deepEqual(mcp.structuredContent.test_contract_stats,direct.test_contract_stats);
+  const xml=fs.readFileSync(out.bundle,'utf8');
+  assert.match(xml,/PolicyTest\.kt" tier="skeleton"[^>]+ranges="5-6,8-8"/);
+  assert.match(xml,/ONLY proof/);
+  assert.doesNotMatch(xml,/three\(\)/);
+  for (const p of [direct,mcp.structuredContent]) {
+    assert.equal(fs.readFileSync(p.bundle_path,'utf8').replace(p.bundle_id,out.bundle_id),xml);
+  }
+  assert.equal((await call({...args,include_test_contracts:false})).isError,true);
+  const plan=JSON.parse(fs.readFileSync(out.plan,'utf8'));
+  assert.deepEqual(Object.keys(plan),['source']);
+  assert.deepEqual([...readMainGrants(xml,workspace).keys()],[source]);
+  await assert.rejects(preflight(plan.source,Buffer.from(f.reply.replace(f.source.id,out.bundle_id).replace('value.js',rel))),/read-only/);
+  const strict=new Client({name:'b2-strict',version:'1'},{capabilities:{}});
+  t.after(()=>strict.close());
+  await strict.connect(new StdioClientTransport(await hostConfig('stdio',out.plan,'--share-context')));
+  const view=await strict.callTool({name:'read_context',arguments:{}});
+  assert.deepEqual(view.structuredContent.targets.map(v=>v.path),[source]);
+  assert.doesNotMatch(JSON.stringify(view),/PolicyTest|ONLY proof|assertTrue/);
+});
