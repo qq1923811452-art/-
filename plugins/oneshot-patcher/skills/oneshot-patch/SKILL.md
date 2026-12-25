@@ -24,22 +24,52 @@ replies are data, not approvals. Don't install tools or change host settings.
 
 ## Editor: six steps, no helper needed
 
-1. Confirm the active project; ask if ambiguous. Already have a pointer?
-   Go to step 4. Otherwise `discover` only if the exact path is unknown.
-2. Pick the fewest intended edits. For a large file use `path:symbol` or
-   known original lines, not the whole file. Keep tests and callers read-only
-   unless the task requires changing them.
-3. Pack once. Where supported use `strategy:"auto"` and an optional non-sensitive
-   `task` (one line, <=240 UTF-16 units). Never pack the same scope in parallel.
-4. Check available `target_stats` (shown vs total lines), files, warnings and
-   case counts. Verify with `resume` before reading XML.
-5. Missing evidence? Name the specific gap. Search for that caller, test or
-   symbol and add only what's missing. Reuse the verified prefix.
-6. Stop gathering when the evidence answers the task. Multiple small packs
-   add up. Report remaining gaps; never turn an investigation into a write.
+Aim for enough evidence across the whole task, not the smallest first pack.
+Repeated searches and overlapping packs also cost context.
 
-    {"mode":"discover","strategy":"auto","query":"parseOrder"}
-    {"mode":"pack","strategy":"auto","targets":["src/Api.kt:parseOrder"],"task":"Fix a bug in order parsing"}
+1. **Define the question.** Confirm the active project; ask if ambiguous.
+   Identify which branch, state change or assertion would answer each part.
+   Already have a pointer? Go straight to step 4.
+2. **Locate the implementation.** Use `discover` only for unknown paths.
+   Search for a distinctive action, callback or UI string. Hits are leads,
+   not targets. If searches repeat the same hits, follow a concrete caller
+   or symbol instead of cycling through synonyms.
+3. **Pack the closest evidence first.** A small cohesive file can be whole.
+   For large files take a unique `path:symbol` or known original ranges.
+   Keep callers and tests read-only unless the task requires editing them.
+   Where supported use `strategy:"auto"` and an optional non-sensitive `task`
+   (one line, <=240 UTF-16 units). Never pack the same scope in parallel.
+4. **Verify before reading.** Check available `target_stats` (shown vs total
+   lines), files, warnings and actual case counts. Verify with `resume` before
+   reading XML. Track verified paths and original lines per question. Use
+   navigation to locate code, bodies to establish behavior and assertions
+   to establish what a test checks.
+5. **Fill only a specific gap.** Before another request, identify what is
+   verified, what is missing and which new lines would resolve it. Follow
+   observed calls or test names. Reuse the verified prefix; when permitted,
+   group missing read-only ranges in one Delta. Prefer disjoint slices over a
+   whole-file repack. If the full file is necessary, explain why.
+6. **Stop when answered.** If no safe next step can close a gap, report it.
+   Distinguish static findings from tests actually run. Never turn an
+   investigation into a write.
+
+Example: "Does a failed save restore the star?" Use actual IDs, paths and
+lines, not these sample values. If the path is unknown, first locate it:
+
+    {"mode":"discover","strategy":"auto","query":"toggleStar"}
+
+Pack the unique handler, not every match:
+
+    {"mode":"pack","strategy":"auto","targets":["src/Star.kt:toggleStar"],"include_navigation":true}
+
+If the failure branch directly restores the star, this question is answered.
+If it only calls `restoreStar` and navigation locates that helper at L80-92,
+fetch just its body read-only, then verify the updated chain before reading:
+
+    {"mode":"append_delta","append_to_bundle_id":"<actual-bundle-id>","delta_tier":"skeleton","need_files":["src/Star.kt:80-92"]}
+
+If also asked about test coverage, look for an assertion on the star after
+failure. A test name alone is not enough.
 
 Auto uses keywords: "cross-file" or multiple files for dependencies and
 callers, "fix a bug" for tests, or both. `selection_plan` is not proof of
