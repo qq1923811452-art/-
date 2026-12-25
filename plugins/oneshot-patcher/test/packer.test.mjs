@@ -4340,3 +4340,226 @@ test('B2: V5 dots inside a normal property type or initializer do not cancel sha
     assert.equal(extract(p).ranges,'8-8');
   }
 });
+
+const a3Pack = {format:'selective_hashline', token_budget:12000, soft_warn_tokens:12000};
+const a3Outlines = text => text.match(/<outline [\s\S]*?<\/outline>/g)?.join('\n') || '';
+
+async function a3Navigation(t, files, slices) {
+  const {root,pack,xml} = referenceFixture(t);
+  for (const [file,lines] of Object.entries(files)) writeRel(root,file,lines.join('\n')+'\n');
+  const args = {...a3Pack,targets:Object.keys(slices),slices};
+  const base = await pack(args);
+  return async (extra=1800, reverse=false) => {
+    const limit = base.token_count + extra;
+    const p = await pack({...args,targets:reverse ? [...args.targets].reverse() : args.targets,
+      include_navigation:true,soft_warn_tokens:limit});
+    const text = xml(p);
+    assert.equal(p.token_count,estimateTokens(text));
+    assert.equal(p.bundle_xml_sha256,sha256Text(text));
+    assert.ok(p.token_count <= limit);
+    assert.deepEqual(p.file_hashes,base.file_hashes);
+    assert.equal(p.token_advisory.hashline_rows,base.token_advisory.hashline_rows);
+    if (!reverse) assert.equal(text.match(/<files>[\s\S]*?<\/files>/)[0],xml(base).match(/<files>[\s\S]*?<\/files>/)[0]);
+    assert.match(text,/<coverage readonly="true">/);
+    return a3Outlines(text);
+  };
+}
+
+test('A3: coverage, full hidden signature and first proven call get successive turns', async t => {
+  const run = await a3Navigation(t,{'Queue.ts':[
+    'export function idle(u: number): number { return u; }','',
+    'export function send(n: number): number { return n; }','',
+    'function tiny(flag: boolean) {','  return flag;','}','',
+    'async function pump(queue: string[], take: number = secretLimit()) {',
+    '  const current = queue[0];','  // hidden','  return current;','}','send(1); send(2);',
+  ]},{'Queue.ts':[[1,1],[3,3],[6,6],[10,10],[12,12]]});
+  assert.equal(await run(30),'');
+  const header = /owner L9-13 async function pump\(queue: string\[\], take: number\)/;
+  assert.match(await run(65),header);
+  const pair = await run(90);
+  assert.match(pair,header);
+  assert.match(pair,/calls_outside L3 send count=2 lines=L14 \(same_file_static_direct_only\)/);
+  assert.doesNotMatch(pair,/secretLimit|tiny|idle/);
+  const wide = await run();
+  assert.match(wide,/owner L5-7 function tiny/);
+  assert.match(wide,/calls_outside L1 idle count=0/);
+  assert.doesNotMatch(wide,/secretLimit/);
+});
+
+test('A3: independent gaps win, each file gets a first turn, XML order stays stable', async t => {
+  const files = {'a.js':['function near(v) {','  return v;','}','','function wide(arg) {',
+    '  use(arg);','  // gap','  return arg;','}'], 'z.kt':['fun show(id: Int = hidden()): Int {','  return id','}']};
+  for (const near of [[[2,2]],[[2,2],[3,3],[2,2],[2,3]]]) {
+    const run = await a3Navigation(t,files,{'z.kt':[[2,2]],'a.js':[...near,[6,6],[8,8]]});
+    const first = await run(58);
+    assert.equal(first,await run(58,true));
+    assert.match(first,/function wide\(arg\)/);
+    assert.doesNotMatch(first,/show/);
+    const text = await run(80);
+    assert.equal(text,await run(80,true));
+    assert.match(text,/owner L5-9 function wide\(arg\)[\s\S]*owner L1-3 fun show\(id: Int\): Int/);
+    assert.doesNotMatch(text,/hidden|near/);
+  }
+});
+
+test('A3: at equal coverage prefer safe function parameters to a bare binding', async t => {
+  const run = await a3Navigation(t,{'a.js':[
+    'const list = [','  1,','];','function work(flag = fallback()) {','  return flag;','}',
+  ]},{'a.js':[[2,2],[5,5]]});
+  const tight = await run(56);
+  assert.match(tight,/owner L4-6 function work\(flag\)/);
+  assert.doesNotMatch(tight,/list|fallback/);
+  assert.match(await run(),/owner L1-3 const list/);
+});
+
+test('A3: prefer the nearest tied enclosing function and the busiest proven call', async t => {
+  const lines = ['function outer() {','  function inner() {','    return 42;','  }','}',
+    'function x() {}','function y() {}','x();y();y();'];
+  const run = await a3Navigation(t,{'f.js':lines},{'f.js':[[3,3],[6,7]]});
+  const tight = await run(73);
+  assert.match(tight,/owner L2-4 function inner\(\)/);
+  assert.match(tight,/calls_outside L7 y count=2 lines=L8 /);
+  assert.doesNotMatch(tight,/outer|calls_outside L6/);
+  const wide = await run();
+  assert.match(wide,/outer[\s\S]*inner[\s\S]*calls_outside L6 x count=1[\s\S]*calls_outside L7 y count=2/);
+  const {sliceNavigation} = await import('../server/lib/treesitter.mjs');
+  const rows = ranges => sliceNavigation(lines.join('\n'),'f.js',ranges);
+  const raw = [[7,7],[3,3],[6,6],[3,3],[6,7]];
+  assert.deepEqual(await rows(raw),await rows([[3,3],[6,7]]));
+  assert.deepEqual(raw,[[7,7],[3,3],[6,6],[3,3],[6,7]]);
+  assert.deepEqual(await rows(Array(128).fill([3,3])),await rows([[3,3]]));
+  for (const bad of [[[5,1]], [[0,2]], [[3,3],null], [[1,1.5]], [[1,2**53]], [[3,3,4]], Array(129).fill([3,3])]) {
+    assert.deepEqual(await rows(bad),[]);
+  }
+});
+
+test('A3: turns restart per priority and alternate files beyond the first hidden header', async t => {
+  const trio = key => [1,2,3].flatMap(i=>[`function ${key}${i}(v) {`,'  return v;','}']);
+  const selected = [[2,2],[5,5],[8,8]];
+  const run = await a3Navigation(t,{'a.js':trio('a'),'z.js':trio('z')},{'a.js':selected,'z.js':selected});
+  const four = await run(91);
+  assert.equal(four,await run(91,true));
+  assert.match(four,/a1\(v\)[\s\S]*a2\(v\)[\s\S]*z1\(v\)[\s\S]*z2\(v\)/);
+  assert.doesNotMatch(four,/[az]3\(v\)/);
+  const mixed = await a3Navigation(t,{
+    'a.js':[...trio('a').slice(0,3),'function a2(v) { return v; }'],
+    'z.js':['function z2(v) { return v; }','// tail'],
+  },{'a.js':[[2,2],[4,4]],'z.js':[[1,1]]});
+  assert.match(await mixed(65,true),/a1\(v\)[\s\S]*a2\(v\)/);
+});
+
+test('A3: late owner displaces early visible headers within the existing caps', async t => {
+  const run = await a3Navigation(t,{'Busy.js':[
+    ...Array.from({length:26},(_,i)=>[`function f${i}() {}`,'']).flat(),
+    'function late(value) {','  return value;','}',
+  ]},{'Busy.js':[...Array.from({length:26},(_,i)=>[2*i+1,2*i+1]),[54,54]]});
+  const rows = await run();
+  assert.match(rows,/owner L53-55 function late\(value\)/);
+  assert.ok(rows.match(/owner L/g).length <= 12);
+  assert.ok(rows.match(/calls_outside L/g).length <= 8);
+});
+
+test('A3: declaration name line controls visibility, shadowed calls stay unknown', async t => {
+  const run = await a3Navigation(t,{'Jobs.js':[
+    'function','seen(x) {','  return x;','}', 'function run(n) { return n; }',
+    'function','missed(task) {','  return task;','}', 'function local(seen) { seen(1); }','run(1);','missed(2);',
+  ]},{'Jobs.js':[[2,2],[5,6]]});
+  const tight = await run(75);
+  assert.match(tight,/owner L6-9 function missed\(task\)/);
+  assert.match(tight,/calls_outside L5 run count=1/);
+  assert.doesNotMatch(tight,/seen|calls_outside L7/);
+  assert.match(await run(),/calls_outside L2 seen count=unknown/);
+});
+
+test('A3: navigation does not reprice other evidence or change grants', async t => {
+  const {root,pack,xml,reference_slices} = referenceFixture(t);
+  const args = {...a3Pack,targets:['main.js'],slices:{'main.js':[[2,2]]},reference_slices,
+    include_test_contracts:true,include_contracts:true};
+  const base = await pack(args), off = await pack({...args,include_navigation:false});
+  const on = await pack({...args,include_navigation:true});
+  assert.equal(xml(base).replace(base.bundle_id,''),xml(off).replace(off.bundle_id,''));
+  assert.equal(base.token_count,off.token_count);
+  assert.deepEqual(readMainGrants(xml(on),root),readMainGrants(xml(base),root));
+  for (const field of ['target_files','skeleton_files','file_hashes','test_contract_stats','contract_stats','reference_stats']) {
+    assert.deepEqual(on[field],base[field]);
+  }
+  assert.equal(on.token_advisory.hashline_rows,1);
+});
+
+test('A3: advisory counts actual logical row occurrences, not CDATA, references or gaps', async t => {
+  const {root,pack,xml,local} = referenceFixture(t);
+  writeRel(root,'x.txt','\uFEFF7:ab|x\r\n\r\n]]>\r\nlast\r\n');
+  writeRel(root,'read.txt','5:cd|fake\n8:ff|not an anchor\n');
+  const args = {...a3Pack,targets:['x.txt'],slices:{'x.txt':[[1,2],[4,99]]},reference_slices:{'read.txt':[[1,2]]}};
+  const p = await pack(args);
+  const expected = p.token_count + 6;
+  assert.deepEqual(p.token_advisory,{hashline_rows:3,estimated_tokens:expected,over_budget:false,over_soft_limit:false});
+  assert.equal(estimateTokens(xml(p)),p.token_count);
+  assert.doesNotMatch(xml(p),/token_advisory/);
+  assert.ok(!('token_advisory' in loadBundleMeta(p.bundle_id,local.plugin_data_dir)));
+  for (const [change,rows] of [[{slices:{'x.txt':[[1,3],[3,4]]}},5],[{slices:undefined},4],[{format:'search_replace'},0]]) {
+    const r = await pack({...args,...change});
+    assert.equal(r.token_advisory.hashline_rows,rows);
+    assert.equal(r.token_advisory.estimated_tokens,r.token_count+2*rows);
+  }
+  for (const delta of [0,1]) {
+    const r = await pack({...args,soft_warn_tokens:expected-delta});
+    assert.equal(r.token_count,p.token_count);
+    assert.deepEqual(r.warnings,p.warnings);
+    assert.deepEqual(r.token_advisory,{...p.token_advisory,over_soft_limit:delta===1});
+  }
+  for (const request of [{mode:'discover',skip_repo_map:true},{mode:'resume',bundle_id:p.bundle_id},
+      {mode:'append_delta',append_to_bundle_id:p.bundle_id,need_files:['main.js']}]) {
+    assert.ok(!('token_advisory' in await packContext({...local,...request})));
+  }
+});
+
+test('A3: per-file formats, demotion, merged symbols and redacted anchors', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  writeRel(root,'many.txt','x\n'.repeat(2001));
+  writeRel(root,'small.txt','7:ab|a\n\n');
+  writeRel(root,'spare.js','function drop() {\n'+'  touch(22);\n'.repeat(500)+'}\n');
+  const mixed = await pack({targets:['many.txt','small.txt'],format:'auto'});
+  assert.match(xml(mixed),/mixed_formats="true"/);
+  assert.equal(mixed.token_advisory.hashline_rows,2);
+  const trimmed = await pack({...a3Pack,targets:['small.txt','spare.js'],hard_cap_tokens:1500});
+  assert.match(xml(trimmed),/path="spare.js" tier="skeleton"/);
+  assert.equal(trimmed.token_advisory.hashline_rows,2);
+  // Both symbols include context padding. Count the third line once, not once per symbol.
+  writeRel(root,'lib.js','function first() {}\nfunction next() {}\n// '+ 'AKIA'+'0'.repeat(16)+'\n');
+  const both = await pack({...a3Pack,targets:['lib.js:first','lib.js:next']});
+  assert.match(xml(both),/ranges="1-3" redacted_lines="3"/);
+  assert.equal(both.token_advisory.hashline_rows,3);
+});
+
+test('A3: redaction retains a Hashline anchor per physical line of a multiline block', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  const marker = kind => '-----'+kind+' PRIVATE '+'KEY-----';
+  const lines = ['before',marker('BEGIN'),'synthetic','sample',marker('END'),'after'];
+  writeRel(root,'doc.txt',lines.join('\r\n')+'\r\n');
+  const p = await pack({...a3Pack,targets:['doc.txt']});
+  const text = xml(p);
+  assert.match(text,/redacted_lines="2,3,4,5"/);
+  const body = text.match(/<file path="doc.txt"[^>]*><!\[CDATA\[([\s\S]*?)\]\]><\/file>/)[1];
+  assert.doesNotMatch(body,/synthetic|sample/);
+  assert.deepEqual(body.split('\n').map(s=>s.split(':')[0]),['1','2','3','4','5','6']);
+  assert.equal(p.token_advisory.hashline_rows,lines.length);
+});
+
+test('A3: flags use clamped thresholds independently without changing the pack', async t => {
+  const {root,pack,xml} = referenceFixture(t);
+  writeRel(root,'lines.txt','x\n'.repeat(380));
+  const args = {...a3Pack,targets:['lines.txt'],token_budget:5000};
+  const p = await pack(args), total = p.token_advisory.estimated_tokens;
+  const exact = await pack({...args,token_budget:total});
+  const tight = await pack({...args,token_budget:total-1});
+  const capped = await pack({...args,hard_cap_tokens:1500});
+  for (const r of [exact,tight,capped]) {
+    assert.equal(r.token_count,p.token_count);
+    assert.deepEqual(r.warnings,p.warnings);
+    assert.equal(r.token_count,estimateTokens(xml(r)));
+  }
+  assert.deepEqual(exact.token_advisory,p.token_advisory);
+  assert.deepEqual(tight.token_advisory,{...p.token_advisory,over_budget:true});
+  assert.deepEqual(capped.token_advisory,{...p.token_advisory,over_budget:true,over_soft_limit:true});
+});

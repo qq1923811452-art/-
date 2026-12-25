@@ -45,9 +45,39 @@ is not evidence of server-side cache reuse.
 
 ## 3. Pack only what the change needs
 
-For new work, use `discover` if necessary, then `mode:"pack"`, `format:"auto"`,
-`targets` (paths or `path:symbol`), optional `slices` (original inclusive line
-ranges) and read-only `skeletons`. Inspect warnings and actual emitted grants.
+For new work, start with `mode:"discover"` if needed. A single non-regex
+`query` uses hybrid search. Nonempty `queries` takes precedence (legacy OR);
+`regex:true` on a single query uses pattern search, not hybrid ranking.
+Check `search_stats.low_confidence` and the `list_truncated`, `search_truncated`
+and `result_truncated` flags. Neither limited results nor static graph coverage
+prove absence. Try a narrower query or check likely paths before packing.
+
+Use `mode:"pack"` with `format:"auto"`. Put only intended edits in `targets`:
+use `path:symbol` for a named change or `slices` for known original lines
+(1-based inclusive, overrides symbol slicing). Use read-only `skeletons` for
+interfaces, `auto_deps` for graph neighbors, or `reference_slices` for exact
+source ranges on other paths, not paths already selected in either tier.
+For example, to edit a function body with a read-only type definition:
+
+    {"mode":"pack","targets":["Api.kt"],"slices":{"Api.kt":[[40,52]]},"include_navigation":true,"reference_slices":{"Types.kt":[[2,6]]}}
+
+Choose pack-only evidence as needed. It never grants edits:
+
+- `include_navigation:true` for missing headers, same-file call counts and
+  static coverage when space permits. An unknown count is not zero.
+- `include_test_contracts:true` for JS/TS or Kotlin JUnit examples without
+  executing them. Only with this flag, use `test_hint` for a literal title
+  or method name to prioritize.
+- `include_contracts:true` for JS/TS argument sources and callers or Kotlin
+  types and consumers. Only with this flag, use `mentioned_refs` for JS/TS
+  exports or Kotlin `.kt` top-level declarations, e.g. `["Types.kt:Receipt"]`.
+
+Inspect warnings, actual grants and per-file formats. `token_count` governs
+packing. In `token_advisory`, `estimated_tokens = token_count + 2 * hashline_rows`
+is a heuristic, not a bill. `over_budget` and `over_soft_limit` independently
+flag strict excess over the effective limits. Narrow slices if needed.
+Keep these options out of resume and Delta requests.
+
 Unknown folded logic? Request `mode:"append_delta"`, `append_to_bundle_id`
 and `need_files:["path:symbol"]`, then read the new XML. Never rewrite or
 reorder the parent. A repair ticket adds no authorization. Neither a Delta

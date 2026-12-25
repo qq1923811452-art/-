@@ -71,12 +71,36 @@ export function createOneShotServer() {
   // MODEL-VISIBLE CORE TOOLS (kept ultra-compact for minimal tools/list tokens)
   // ===========================================================================
 
+  const evidenceFields = {
+    include_navigation: z.boolean().describe('Pack only: add read-only slice navigation and static graph coverage if space permits.').optional(),
+    reference_slices: z.preprocess(
+      // Reject a mixed request before record parsing silently strips this key.
+      v => v && Object.hasOwn(v, '__proto__') ? null : v,
+      z.record(
+        z.string().min(1).max(512),
+        z.array(z.array(z.number().int().positive()).length(2).refine(([a, b]) => a <= b)).min(1).max(128),
+      ).refine(refs => {
+        const lists = Object.values(refs);
+        return lists.length > 0 && lists.length <= 32 && lists.reduce((n, v) => n + v.length, 0) <= 128;
+      }),
+    ).meta({ minProperties: 1, maxProperties: 32,
+      description: 'Pack only: read-only ranges per relative path, 1-based inclusive; 128 ranges total.' }).optional(),
+    include_test_contracts: z.boolean().describe('Pack only: include matching JS/TS and Kotlin JUnit tests as read-only evidence, never execute them.').optional(),
+    include_contracts: z.boolean().describe('Pack only: read-only JS/TS caller and argument sources or Kotlin type and consumer excerpts.').optional(),
+    mentioned_refs: z.array(z.string().min(3).max(641).regex(
+      /^[^:\\\p{Cc}]+:[A-Za-z_$][\w$]{0,127}$/u)).min(1).max(8)
+      .describe('Read-only path:name references to JS/TS exports or Kotlin .kt top-level declarations; requires include_contracts.').optional(),
+    test_hint: z.string().min(1).max(160).refine(
+      v => !!v.trim() && v.isWellFormed() && !/[\p{Cc}\u2028\u2029]/u.test(v))
+      .describe('Optional literal test title or Kotlin method name hint for include_test_contracts.').optional(),
+  };
+
   server.registerTool(
     'pack_context',
     {
       title: 'Pack Context (0-Token Engine)',
       description:
-        '0-token context engine: discover candidate files via ripgrep + PageRank repo map, pack tiered XML bundle (Tier 1 full/Hashline + Tier 2 Tree-sitter skeletons) to disk, append immutable delta files, or resume and verify an existing local bundle/delta chain (read-only).',
+        'Discover: one query uses hybrid search, regex does not; nonempty queries take precedence (OR). Pack editable targets or slices with optional read-only references, tests, contracts and navigation into local XML. Returns token_count and Hashline token_advisory. Append immutable deltas or verify and resume read-only.',
       inputSchema: z.strictObject({
         mode: z.enum(['discover', 'pack', 'append_delta', 'resume']).optional(),
         bundle_id: z.string().optional(),
@@ -87,28 +111,8 @@ export function createOneShotServer() {
         targets: z.array(z.string()).optional(),
         skeletons: z.array(z.string()).optional(),
         need_files: z.array(z.string()).optional(),
-        include_navigation: z.boolean().describe('Pack only: add read-only slice navigation and static graph coverage if space permits.').optional(),
         slices: z.record(z.string(), z.array(z.array(z.number().int()))).optional(),
-        reference_slices: z.preprocess(
-          // Reject a mixed request before record parsing silently strips this key.
-          v => v && Object.hasOwn(v, '__proto__') ? null : v,
-          z.record(
-            z.string().min(1).max(512),
-            z.array(z.array(z.number().int().positive()).length(2).refine(([a, b]) => a <= b)).min(1).max(128),
-          ).refine(refs => {
-            const lists = Object.values(refs);
-            return lists.length > 0 && lists.length <= 32 && lists.reduce((n, v) => n + v.length, 0) <= 128;
-          }),
-        ).meta({ minProperties: 1, maxProperties: 32,
-          description: 'Pack only: read-only ranges per relative path, 1-based inclusive; 128 ranges total.' }).optional(),
-        include_test_contracts: z.boolean().describe('Pack only: include matching JS/TS and Kotlin JUnit tests as read-only evidence, never execute them.').optional(),
-        include_contracts: z.boolean().describe('Pack only: read-only JS/TS caller and argument sources or Kotlin type and consumer excerpts.').optional(),
-        mentioned_refs: z.array(z.string().min(3).max(641).regex(
-          /^[^:\\\p{Cc}]+:[A-Za-z_$][\w$]{0,127}$/u)).min(1).max(8)
-          .describe('Read-only path:name references to JS/TS exports or Kotlin .kt top-level declarations; requires include_contracts.').optional(),
-        test_hint: z.string().min(1).max(160).refine(
-          v => !!v.trim() && v.isWellFormed() && !/[\p{Cc}\u2028\u2029]/u.test(v))
-          .describe('Optional literal test title or Kotlin method name hint for include_test_contracts.').optional(),
+        ...evidenceFields,
         include: z.array(z.string()).optional(),
         exclude: z.array(z.string()).optional(),
         auto_deps: z.boolean().optional(),
@@ -283,7 +287,7 @@ export function createOneShotServer() {
     'app_scan_workspace',
     {
       title: 'Scan Workspace (App Only)',
-      description: 'Lists or searches files in a workspace for the OneShot Packer UI.',
+      description: 'List files or use a single non-regex query for hybrid search in the OneShot Packer UI.',
       inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
         query: z.string().optional(),
@@ -312,16 +316,31 @@ export function createOneShotServer() {
     },
   );
 
+  // Unlike the legacy model input, an invalid UI selection must never turn
+  // into a whole-file request. Check keys before record parsing strips them.
+  const appSlices = z.preprocess(
+    v => v && ['__proto__','prototype','constructor'].some(k => Object.hasOwn(v,k)) ? null : v,
+    z.record(z.string().min(1), z.array(
+      z.array(z.number().int().positive().refine(Number.isSafeInteger)).length(2).refine(([a,b]) => a <= b),
+    ).min(1)).refine(map => {
+      const paths = Object.keys(map);
+      return paths.length > 0 && paths.every(rel => rel.isWellFormed() && !/[:\\\p{Cc}]/u.test(rel) &&
+        rel.split('/').every(p => p && !['.', '..', '__proto__'].includes(p)));
+    }),
+  ).meta({minProperties:1, description:'Selected Tier 1 paths to 1-based inclusive line ranges.'});
+  const appEvidence = {slices:appSlices.optional(), ...evidenceFields};
+
   registerAppTool(
     server,
     'app_build_bundle',
     {
       title: 'Build Bundle (App Only)',
-      description: 'Builds a tiered XML bundle from UI selections and returns pointer manifest.',
+      description: 'Pack selected files or slices with optional read-only references, tests, contracts and navigation. Returns a pointer, token_count and a Hashline token_advisory.',
       inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
         targets: z.array(z.string()),
         skeletons: z.array(z.string()).optional(),
+        ...appEvidence,
         auto_deps: z.boolean().optional(),
         token_budget: z.number().int().positive().optional(),
         format: z.enum(['auto', 'selective_hashline', 'search_replace']).optional(),
@@ -330,7 +349,18 @@ export function createOneShotServer() {
     },
     async (args) => {
       try {
+        if (args.slices) {
+          const targets = new Set(args.targets);
+          if (Object.keys(args.slices).some(rel => !targets.has(rel))) {
+            throw new Error('Each slices path must match a selected Tier 1 target.');
+          }
+        }
+        const options = {};
+        for (const key of Object.keys(appEvidence)) {
+          if (args[key] !== undefined) options[key] = args[key];
+        }
         const result = await packContext({
+          ...options,
           mode: 'pack',
           workspace_root: args?.workspace_root,
           targets: args?.targets || [],

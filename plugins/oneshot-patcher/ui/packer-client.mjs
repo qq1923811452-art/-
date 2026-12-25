@@ -6,6 +6,10 @@ import {
 
 const app = new App({ name: 'OneShot Packer', version: '1.1.0' }, {});
 
+function newEvidence() {
+  return { navigation: false, tests: false, contracts: false, expanded: false, json: '' };
+}
+
 const state = {
   tab: 'packer',
   workspaceRoot: '',
@@ -24,6 +28,8 @@ const state = {
   query: '',
   includeGlob: '',
   autoDeps: true,
+  evidence: newEvidence(),
+  searchNote: '',
   format: 'auto',
   tokenBudget: 35000,
   softWarn: 50000,
@@ -166,6 +172,8 @@ function resetForWorkspaceSwitch(nextWorkspaceRoot, { invalidateHost = true, for
   state.candidates = [];
   state.tier1.clear();
   state.tier2.clear();
+  state.evidence = newEvidence();
+  state.searchNote = '';
   state.selectedMeta.clear();
   state.lastBundle = null;
   state.recentBundles = [];
@@ -210,6 +218,19 @@ function getStructured(result) {
   return null;
 }
 
+function searchNotice(stats) {
+  if (!stats) return '';
+  const notes = [];
+  if (stats.low_confidence) notes.push('Low confidence');
+  if (stats.truncated || stats.list_truncated || stats.search_truncated || stats.result_truncated) notes.push('Truncated');
+  return notes.length ? `${notes.join(' / ')} - refine the query or check likely paths.` : '';
+}
+
+function toolError(res, data, fallback) {
+  const reason = data?.error || (res?.isError && res.content?.[0]?.text);
+  return reason ? String(reason).slice(0,320).replace(/\p{Cc}+/gu,' ') : fallback;
+}
+
 async function scanWorkspace() {
   // I07: A manual scan supersedes any still-pending initial host tool result even in the same workspace
   state.pendingHostInput = null;
@@ -223,8 +244,9 @@ async function scanWorkspace() {
     resetForWorkspaceSwitch(requestedRoot);
   }
 
-  const reqSeq = ++state.scanSeq;
+  let reqSeq = ++state.scanSeq;
   state.scanBusy = true;
+  state.searchNote = '';
   syncBusy();
   state.statusText = 'Scanning workspace...';
   render();
@@ -243,9 +265,9 @@ async function scanWorkspace() {
     if (reqSeq !== state.scanSeq) return;
 
     const data = getStructured(res);
-    if (data?.error) {
-      state.statusText = `Scan error: ${data.error}`;
-    } else if (data) {
+    if (res?.isError || data?.error || !Array.isArray(data?.candidates)) {
+      state.statusText = `Scan error: ${toolError(res, data, 'Invalid scan response.')}`;
+    } else {
       const resolvedRoot = nonBlankRoot(data.workspace_root) || requestedRoot || nonBlankRoot(state.workspaceRoot);
       const resolvedKey = normalizeWsKey(resolvedRoot);
       if (
@@ -253,24 +275,17 @@ async function scanWorkspace() {
         resolvedKey &&
         resolvedKey !== state.activeWorkspaceKey
       ) {
-        state.tier1.clear();
-        state.tier2.clear();
-        state.selectedMeta.clear();
-        state.lastBundle = null;
-        state.pendingForceRollback = null;
-        state.recentBundles = [];
-        state.recentBatches = [];
-        state.taskPrompt = '';
-        state.rollbackSeq++;
-        state.historySeq++;
-        state.appliedHistorySeq = 0;
+        // Invalidate old packs and pointer requests, not just the visible chips.
+        resetForWorkspaceSwitch(resolvedRoot);
+        reqSeq = state.scanSeq;
       }
       state.workspaceRoot = resolvedRoot;
       if (data.workspace_policy === 'fixed') state.fixedWorkspace = true;
       state.activeWorkspaceRoot = resolvedRoot;
       state.activeWorkspaceKey = resolvedKey;
-      state.candidates = data.candidates || [];
+      state.candidates = data.candidates;
       indexCandidatesMeta(state.candidates);
+      state.searchNote = searchNotice(data.search_stats);
       state.statusText = `Found ${state.candidates.length} files via ${data.search_engine || 'scanner'}`;
     }
   } catch (err) {
@@ -286,9 +301,87 @@ async function scanWorkspace() {
   }
 }
 
+function buildArguments() {
+  const {navigation, tests, contracts, json} = state.evidence;
+  const out = {
+    workspace_root: nonBlankRoot(state.workspaceRoot) || undefined,
+    targets: [...state.tier1],
+    skeletons: [...state.tier2],
+    auto_deps: state.autoDeps,
+    token_budget: state.tokenBudget,
+    format: state.format,
+  };
+  if (navigation) out.include_navigation = true;
+  if (tests) out.include_test_contracts = true;
+  if (contracts) out.include_contracts = true;
+  if (!json.trim()) return out;
+  let input;
+  try { input = JSON.parse(json); }
+  catch { throw new Error('Invalid JSON in advanced options.'); }
+  const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!record(input) || Object.keys(input).some(k =>
+      !['slices','reference_slices','test_hint','mentioned_refs'].includes(k))) {
+    throw new Error('Use only the four listed advanced options.');
+  }
+  const canonical = rel => rel !== 'constructor' && rel !== 'prototype' && !/[:\\\p{Cc}\p{Cs}]/u.test(rel) &&
+    rel.split('/').every(p => p && !['.','..','__proto__'].includes(p));
+  const referencePath = rel => canonical(rel) && rel.length <= 512 && !/[*?"<>|]/.test(rel) &&
+    rel.split('/').every(p => !p.startsWith('.') && !/[. ]$/.test(p));
+  function readRanges(key) {
+    const map = input[key], readOnly = key === 'reference_slices';
+    if (!record(map) || !Object.keys(map).length) throw new Error(`${key} needs a path to ranges map.`);
+    const clean = {};
+    let total = 0;
+    if (readOnly && Object.keys(map).length > 32) throw new Error('Use at most 32 reference files.');
+    for (const [rel,ranges] of Object.entries(map)) {
+      if (!(readOnly ? referencePath(rel) : canonical(rel))) {
+        throw new Error(`Use canonical relative paths in ${key}.`);
+      }
+      if (!readOnly && !state.tier1.has(rel)) throw new Error('Select each slices path in Tier 1.');
+      if (readOnly && (state.tier1.has(rel) || state.tier2.has(rel))) {
+        throw new Error('Reference paths must be outside your T1/T2 selection.');
+      }
+      if (!Array.isArray(ranges) || !ranges.length || !ranges.every(pair => Array.isArray(pair) &&
+          pair.length === 2 && pair.every(Number.isSafeInteger) && pair[0] > 0 && pair[0] <= pair[1])) {
+        throw new Error(`${key} needs nonempty lists of [start,end] line pairs.`);
+      }
+      total += ranges.length;
+      if (readOnly && total > 128) throw new Error('Use at most 128 reference ranges in total.');
+      clean[rel] = ranges.map(([start,end]) => [start,end]);
+    }
+    return clean;
+  }
+  if (input.slices !== undefined) out.slices = readRanges('slices');
+  if (input.reference_slices !== undefined) out.reference_slices = readRanges('reference_slices');
+  const {test_hint: hint, mentioned_refs: refs} = input;
+  if (hint !== undefined) {
+    if (!tests || typeof hint !== 'string' || !hint.trim() || hint.length > 160 || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(hint)) {
+      throw new Error('test_hint needs Tests and a short nonblank literal.');
+    }
+    out.test_hint = hint;
+  }
+  if (refs !== undefined) {
+    if (!contracts || !Array.isArray(refs) || !refs.length || refs.length > 8 || new Set(refs).size !== refs.length ||
+        !refs.every(s => typeof s === 'string' && s.length <= 641 && /^[^:]+:[A-Za-z_$][\w$]{0,127}$/u.test(s) &&
+          referencePath(s.split(':')[0]))) {
+      throw new Error('mentioned_refs needs Contracts and 1-8 path:name strings.');
+    }
+    out.mentioned_refs = refs.slice();
+  }
+  return out;
+}
+
 async function buildBundle() {
   if (state.tier1.size === 0) {
     state.statusText = 'Select at least one Tier 1 editable target file first.';
+    render();
+    return;
+  }
+  // A local input error must not supersede an in-flight verified attachment.
+  let args;
+  try { args = buildArguments(); }
+  catch (err) {
+    state.statusText = `Pack error: ${err.message}`;
     render();
     return;
   }
@@ -299,23 +392,13 @@ async function buildBundle() {
   state.statusText = 'Packing tiered XML bundle (0 tokens)...';
   render();
   try {
-    const res = await app.callServerTool({
-      name: 'app_build_bundle',
-      arguments: {
-        workspace_root: state.workspaceRoot.trim().length > 0 ? state.workspaceRoot : undefined,
-        targets: [...state.tier1],
-        skeletons: [...state.tier2],
-        auto_deps: state.autoDeps,
-        token_budget: state.tokenBudget,
-        format: state.format,
-      },
-    });
+    const res = await app.callServerTool({name:'app_build_bundle', arguments:args});
     if (reqGen !== state.workspaceGen || reqPackSeq !== state.packSeq) return;
 
     const data = getStructured(res);
-    if (data?.error) {
-      state.statusText = `Pack error: ${data.error}`;
-    } else if (data) {
+    if (res?.isError || data?.error || !data?.bundle_id) {
+      state.statusText = `Pack error: ${toolError(res, data, 'Request rejected. Check selections and options.')}`;
+    } else {
       state.lastBundle = data;
       state.statusText = `Packed ${data.bundle_id} (~${data.token_count} tok, ${data.edit_format})`;
       await refreshHistory();
@@ -513,6 +596,17 @@ function removeSelected(filePath) {
   render();
 }
 
+function advisoryLine(info) {
+  if (!Number.isSafeInteger(info?.estimated_tokens) || info.estimated_tokens < 0 ||
+      !Number.isSafeInteger(info.hashline_rows) || info.hashline_rows < 0 ||
+      typeof info.over_budget !== 'boolean' || typeof info.over_soft_limit !== 'boolean') return '';
+  const flags = [];
+  if (info.over_budget) flags.push('Over budget');
+  if (info.over_soft_limit) flags.push('Over soft limit');
+  return `<span${flags.length ? ' class="warnings-box"' : ''}>Advisory ~${info.estimated_tokens.toLocaleString()} tok` +
+    ` (${info.hashline_rows.toLocaleString()} Hashline rows)${flags.length ? ' - ' + flags.join(' / ') : ''}</span>`;
+}
+
 function render() {
   const prevFileScroll = els.root.querySelector('.file-list')?.scrollTop || 0;
   const prevHistScroll = els.root.querySelector('.history-list')?.scrollTop || 0;
@@ -528,9 +622,10 @@ function render() {
     ...[...state.tier2].map((p) => ({ path: p, tier: 2 })),
   ];
   const bundleWarnings = Array.isArray(state.lastBundle?.warnings) ? state.lastBundle.warnings : [];
+  const evidence = state.evidence;
 
   els.root.innerHTML = `
-    <div class="shell">
+    <div class="shell" style="overflow:auto">
       <header class="topbar">
         <div class="brand">
           <span class="dot"></span>
@@ -544,15 +639,16 @@ function render() {
       </header>
 
       ${state.tab === 'packer' ? `
-      <section class="controls">
+      <section class="controls" style="max-height:50vh;overflow:auto;flex-shrink:0">
         <div class="row">
           <input id="inp-root" type="text" placeholder="Workspace root path..." value="${esc(state.workspaceRoot)}" ${state.fixedWorkspace ? 'readonly title="Fixed workspace"' : ''} />
           <button id="btn-scan" class="btn secondary" ${state.busy ? 'disabled' : ''}>Scan</button>
         </div>
         <div class="row">
-          <input id="inp-query" type="text" placeholder="Ripgrep keyword / symbol..." value="${esc(state.query)}" />
+          <input id="inp-query" type="text" placeholder="Hybrid search: keyword / symbol..." value="${esc(state.query)}" />
           <input id="inp-glob" type="text" placeholder="Glob filter (e.g. **/*.kt,src/**)" value="${esc(state.includeGlob)}" />
         </div>
+        ${state.searchNote ? `<div class="warnings-box" role="status">${esc(state.searchNote)}</div>` : ''}
         <div class="row compact">
           <label class="chk"><input id="chk-autodeps" type="checkbox" ${state.autoDeps ? 'checked' : ''} /> Auto-Deps (Tier 2)</label>
           <select id="sel-format">
@@ -563,9 +659,23 @@ function render() {
           <input id="inp-budget" type="number" min="5000" max="85000" step="5000" value="${state.tokenBudget}" title="Token budget" style="width:92px" />
           <button id="btn-clear" class="btn ghost">Clear</button>
         </div>
+        <div class="row compact">
+          <label class="chk"><input id="chk-navigation" type="checkbox" ${evidence.navigation ? 'checked' : ''} /> Navigation</label>
+          <label class="chk"><input id="chk-tests" type="checkbox" ${evidence.tests ? 'checked' : ''} /> Tests</label>
+          <label class="chk"><input id="chk-contracts" type="checkbox" ${evidence.contracts ? 'checked' : ''} /> Contracts</label>
+        </div>
+        <details id="advanced" ${evidence.expanded ? 'open' : ''}>
+          <summary>Line slices &amp; read-only evidence ${evidence.json.trim() ? '(configured)' : ''}</summary>
+          <div class="file-sub" style="white-space:normal;overflow-wrap:anywhere">
+            Optional JSON. 1-based inclusive slices limit selected T1 edits; other T1 files remain whole.
+            reference_slices adds read-only files outside T1/T2. test_hint needs Tests; mentioned_refs needs Contracts.
+          </div>
+          <textarea id="inp-evidence" rows="4" style="width:100%;font:inherit" aria-label="Pack options JSON"
+            placeholder='{"slices":{"Api.kt":[[2,5]]},"reference_slices":{"notes.txt":[[1,3]]},"test_hint":"retry","mentioned_refs":["Types.kt:Receipt"]}'>${esc(evidence.json)}</textarea>
+        </details>
         <div class="meter-wrap">
           <div class="meter-head">
-            <span>Est. Bundle: <strong>~${est.total.toLocaleString()}</strong> tok (T1: ${est.t1.toLocaleString()}, T2: ${est.t2.toLocaleString()})</span>
+            <span>Before packing: <strong>~${est.total.toLocaleString()}</strong> tok (T1: ${est.t1.toLocaleString()}, T2: ${est.t2.toLocaleString()})</span>
             <span>Budget ${state.tokenBudget.toLocaleString()} / Soft ${state.softWarn.toLocaleString()}</span>
           </div>
           <div class="meter"><div class="meter-bar ${meterClass}" style="width:${pct}%"></div></div>
@@ -607,7 +717,8 @@ function render() {
           <div class="bundle-card">
             <div class="bundle-info">
               <strong>${esc(state.lastBundle.bundle_id)}</strong>
-              <span>~${(state.lastBundle.token_count || 0).toLocaleString()} tok · ${esc(state.lastBundle.edit_format)} · T1:${(state.lastBundle.target_files || []).length} / T2:${(state.lastBundle.skeleton_files || []).length}</span>
+              <span>~${esc((state.lastBundle.token_count || 0).toLocaleString())} tok · ${esc(state.lastBundle.edit_format)} · T1:${(state.lastBundle.target_files || []).length} / T2:${(state.lastBundle.skeleton_files || []).length}</span>
+              ${advisoryLine(state.lastBundle.token_advisory)}
             </div>
             <div class="bundle-actions">
               ${canCtx ? `<button id="btn-attach" class="btn secondary">Attach Pill</button>` : ''}
@@ -624,7 +735,7 @@ function render() {
           ${canMsg ? `<input id="inp-task" type="text" placeholder="Task goal for single-turn flagship patch..." value="${esc(state.taskPrompt)}" />` : ''}
         ` : ''}
         <div class="footer-bar">
-          <span class="status">${esc(state.statusText)}</span>
+          <span class="status" style="white-space:normal;overflow-wrap:anywhere">${esc(state.statusText)}</span>
           <button id="btn-pack" class="btn primary" ${state.busy || state.tier1.size === 0 ? 'disabled' : ''}>Build Bundle (0 Token)</button>
         </div>
       </footer>
@@ -712,6 +823,14 @@ function render() {
   if (inpGlob) inpGlob.oninput = () => { state.includeGlob = inpGlob.value; };
   const chkAuto = document.getElementById('chk-autodeps');
   if (chkAuto) chkAuto.onchange = () => { state.autoDeps = chkAuto.checked; };
+  for (const key of ['navigation','tests','contracts']) {
+    const box = document.getElementById(`chk-${key}`);
+    if (box) box.onchange = () => { evidence[key] = box.checked; };
+  }
+  const advanced = document.getElementById('advanced');
+  if (advanced) advanced.ontoggle = () => { if (advanced.isConnected) evidence.expanded = advanced.open; };
+  const inpEvidence = document.getElementById('inp-evidence');
+  if (inpEvidence) inpEvidence.oninput = () => { evidence.json = inpEvidence.value; };
   const selFmt = document.getElementById('sel-format');
   if (selFmt) selFmt.onchange = () => { state.format = selFmt.value; };
   const inpBudget = document.getElementById('inp-budget');
@@ -730,7 +849,11 @@ function render() {
   const btnPack = document.getElementById('btn-pack');
   if (btnPack) btnPack.onclick = buildBundle;
   const btnClear = document.getElementById('btn-clear');
-  if (btnClear) btnClear.onclick = () => { state.tier1.clear(); state.tier2.clear(); render(); };
+  if (btnClear) btnClear.onclick = () => {
+    state.tier1.clear(); state.tier2.clear();
+    state.evidence = newEvidence();
+    render();
+  };
   const btnAttach = document.getElementById('btn-attach');
   if (btnAttach) btnAttach.onclick = () => attachPointerContext(state.lastBundle);
   const btnLaunch = document.getElementById('btn-launch');
@@ -798,9 +921,12 @@ function hydrateFromResult(data) {
     if (alreadyInitialized) return;
   }
 
+  // A newer history refresh supersedes the host snapshot only within the same root.
+  const switched = incomingRootKey && state.activeWorkspaceKey && incomingRootKey !== state.activeWorkspaceKey;
+  if (switched) resetForWorkspaceSwitch(incomingRootRaw);
   const hostHistorySeq = pending ? pending.historySeq : null;
   const canApplyHistory =
-    hostHistorySeq === null ||
+    switched || hostHistorySeq === null ||
     (hostHistorySeq === state.historySeq && hostHistorySeq >= state.appliedHistorySeq);
 
   if (incomingRootRaw) {
@@ -819,8 +945,9 @@ function hydrateFromResult(data) {
   if (canApplyHistory) {
     if (Array.isArray(data.recent_bundles)) state.recentBundles = data.recent_bundles;
     if (Array.isArray(data.recent_batches)) state.recentBatches = data.recent_batches;
-    if (hostHistorySeq !== null) state.appliedHistorySeq = hostHistorySeq;
+    if (hostHistorySeq !== null) state.appliedHistorySeq = state.historySeq;
   }
+  state.searchNote = searchNotice(data.search_stats);
   state.statusText = `Loaded ${state.candidates.length} candidate files`;
   render();
 }
