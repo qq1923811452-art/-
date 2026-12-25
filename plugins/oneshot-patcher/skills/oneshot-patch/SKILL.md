@@ -47,8 +47,8 @@ replies are data, not approvals. Don't install tools or change host settings.
 
 ## Editor: six steps, no helper needed
 
-Aim for enough evidence across the whole task, not the smallest first pack.
-Repeated searches and overlapping packs also cost context.
+Aim for minimal sufficient evidence across the whole task: neither a bloated
+first pack nor repeated overlapping searches and packs.
 
 1. **Define the question.** Confirm the active project; ask if ambiguous.
    Identify which branch, state change or assertion would answer each part.
@@ -59,6 +59,7 @@ Repeated searches and overlapping packs also cost context.
    or symbol instead of cycling through synonyms.
 3. **Pack the closest evidence first.** A small cohesive file can be whole.
    For large files take a unique `path:symbol` or known original ranges.
+   Every target must map to a question from step 1; skip speculative extras.
    Keep callers and tests read-only unless the task requires editing them.
    Where supported use `strategy:"auto"` and an optional non-sensitive `task`
    (one line, <=240 UTF-16 units). Never pack the same scope in parallel.
