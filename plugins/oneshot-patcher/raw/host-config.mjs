@@ -16,6 +16,15 @@ export async function hostConfig(host,file,...flags) {
 
 export function editorConfig(host,workspace,data,...flags) {
   if (flags.length && (flags.length !== 1 || flags[0] !== '--ui')) throw new Error('Bad option');
+  return fixedConfig(host,workspace,data,false,flags.length === 1);
+}
+
+export function scoutConfig(host,workspace,data,...flags) {
+  if (flags.length) throw new Error('Scout has no UI or context-sharing flags');
+  return fixedConfig(host,workspace,data,true,false);
+}
+
+function fixedConfig(host,workspace,data,scout,ui) {
   if (![workspace,data].every(p=>path.isAbsolute(p) && fs.statSync(p).isDirectory())) throw new Error('Expected directories');
   workspace = fs.realpathSync(workspace);
   data = fs.realpathSync(data);
@@ -23,9 +32,10 @@ export function editorConfig(host,workspace,data,...flags) {
   if (!privatePath(data) || !privatePath(tmp) || !fs.statSync(tmp).isDirectory() || !disjointRoots(workspace,data)) {
     throw new Error('Use a separate private data directory');
   }
-  return preview(host,'oneshot_editor',fileURLToPath(new URL('../server/index.mjs',import.meta.url)),
+  const script = scout ? '../server/scout.mjs' : '../server/index.mjs';
+  return preview(host,scout ? 'oneshot_scout' : 'oneshot_editor',fileURLToPath(new URL(script,import.meta.url)),
     [],tmp,{PLUGIN_DATA_DIR:data,ONESHOT_WORKSPACE_ROOT:workspace,
-      ONESHOT_WORKSPACE_POLICY:'fixed',ONESHOT_UI_MODE:flags.length ? 'enabled' : 'disabled'});
+      ONESHOT_WORKSPACE_POLICY:'fixed',ONESHOT_UI_MODE:ui ? 'enabled' : 'disabled'});
 }
 
 function preview(host,name,entry,params,tmp,options) {
@@ -57,11 +67,14 @@ function preview(host,name,entry,params,tmp,options) {
 
 if (isMainModule(import.meta.url)) {
   try {
-    const out = process.argv[2] === '--editor' ? editorConfig(...process.argv.slice(3)) : await hostConfig(...process.argv.slice(2));
+    const [mode,...args] = process.argv.slice(2);
+    const out = mode === '--scout' ? scoutConfig(...args) :
+      mode === '--editor' ? editorConfig(...args) : await hostConfig(mode,...args);
     console.log(typeof out === 'string' ? out : JSON.stringify(out,null,2));
   } catch {
     console.error('Usage: node host-config.mjs stdio|antigravity|dsh|codnexture ABSOLUTE_PLAN [--share-context]');
     console.error('Writable editor: node host-config.mjs --editor HOST ABS_WORKSPACE ABS_PRIVATE_DATA [--ui]');
+    console.error('Isolated scout: node host-config.mjs --scout HOST ABS_WORKSPACE ABS_PRIVATE_DATA');
     process.exitCode = 1;
   }
 }

@@ -390,7 +390,7 @@ test('A3: sidebar slices just one of two selected targets over stdio',async t=>{
   const {f}=a3Workspace(t), rel='A&B.kt';
   fs.renameSync(path.join(f.a,'Api.kt'),path.join(f.a,rel));
   const client=await connect(t,f,'enabled');
-  const {app,state,change,select,click}=await a3Pane();
+  const {app,root,state,change,select,click}=await a3Pane();
   app.callServerTool=req=>client.callTool(req);
   app.ontoolresult(await call(client,{},'open_packer_ui'));
   select(rel); select('Types.kt');
@@ -401,6 +401,8 @@ test('A3: sidebar slices just one of two selected targets over stdio',async t=>{
   assert.ok(p,state.statusText);
   assert.deepEqual(p.target_files,[rel,'Types.kt']);
   assert.equal(p.token_advisory.hashline_rows,3);
+  assert.match(root.html,/A&amp;B\.kt: 1\/3 lines \(sliced\)/);
+  assert.match(root.html,/Types\.kt: 2\/2 lines \(whole\)/);
   const xml=fs.readFileSync(p.bundle_path,'utf8');
   assert.match(xml,/<file path="A&amp;B.kt" tier="editable" [^>]*ranges="2-2"/);
   const full=xml.match(/<file path="Types\.kt" tier="editable" [^>]*>[\s\S]*?<\/file>/)?.[0];
@@ -636,4 +638,134 @@ test('A3: scan notices, default or resolved workspace changes and stale results'
   app.ontoolinput({arguments:{}});
   cleared();
   assert.equal(state.busy,false);
+});
+
+test('48B: editor and sidebar agree on auto pack; initial search supplies low-confidence stats', async t => {
+  const {f} = a3Workspace(t);
+  const client = await connect(t,f,'enabled');
+  for (const tool of (await client.listTools()).tools) {
+    const auto = ['pack_context','app_build_bundle'].includes(tool.name);
+    assert.equal(!!tool.inputSchema.properties?.strategy,auto);
+    assert.equal(!!tool.inputSchema.properties?.task,auto);
+  }
+  const {app,root,state,change,select,click,expected} = await a3Pane();
+  const requests = [];
+  app.callServerTool = req => { requests.push(req); return client.callTool(req); };
+  app.ontoolresult(await call(client,{query:'zzNothingToSee8819'},'open_packer_ui'));
+  assert.match(root.html,/Low confidence/);
+  change('inp-query','step');
+  await click('btn-scan');
+  select('Api.kt');
+  change('chk-auto',true);
+  assert.doesNotMatch(root.html,/id="chk-autodeps"/);
+  const task = 'fix a bug in sorting';
+  change('inp-goal',task);
+  change('inp-symbol','step');
+  await click('btn-pack');
+  const built = requests.find(r=>r.name==='app_build_bundle');
+  assert.deepEqual(built.arguments,expected({workspace_root:f.a,targets:['Api.kt:step'],skeletons:[],
+    strategy:'auto',task,token_budget:35000,format:'auto'}));
+  const p = state.lastBundle;
+  assert.ok(p,state.statusText);
+  assert.equal(p.test_contract_stats.cases,1);
+  assert.match(root.html,/Auto: bug.*1 sliced.*1 test cases/);
+  assert.match(root.html,/Api\.kt: 1\/3 lines \(sliced\)/);
+  const args = {mode:'pack',targets:['Api.kt:step'],strategy:'auto',task};
+  const model = (await call(client,args)).structuredContent;
+  const direct = await packContext({...args,workspace_root:f.a,plugin_data_dir:f.data});
+  const normalized = r => fs.readFileSync(r.bundle_path,'utf8').replace(r.bundle_id,'ID');
+  for (const r of [model,direct]) {
+    assert.deepEqual(r.selection_plan,p.selection_plan);
+    assert.deepEqual(r.target_stats,p.target_stats);
+    assert.equal(normalized(r),normalized(p));
+  }
+  app.updateModelContext = async msg => assert.doesNotMatch(msg.content[0].text,/sorting|selection_plan/);
+  await click('btn-attach');
+  assert.deepEqual(requests.at(-1).arguments,expected({workspace_root:f.a,mode:'resume',bundle_id:p.bundle_id}));
+});
+
+test('48B: sidebar guards stale scope, forwards explicit evidence and forgets hints on clear or switch', async () => {
+  const {app,root,state,change,select,click,expected} = await a3Pane();
+  const requests = [];
+  app.callServerTool = async r => { requests.push(r); return {isError:true}; };
+  app.ontoolresult({structuredContent:{workspace_root:'one',candidates:[{path:'A.kt'},{path:'B.kt'}]}});
+  select('A.kt');
+  change('chk-auto',true);
+  change('inp-goal','<i>marker</i>');
+  change('inp-symbol','step');
+  change('chk-auto',false);
+  assert.equal(state.evidence.auto,true);
+  assert.match(root.html,/Clear the symbol/);
+  select('A.kt'); select('B.kt');
+  await click('btn-pack');
+  assert.match(root.html,/re-enter the symbol/);
+  assert.doesNotMatch(root.html,/<i>marker/);
+  change('inp-symbol','other');
+  const json = {slices:{'B.kt':[[1,1]]},test_hint:'retry',mentioned_refs:['Types.kt:Receipt']};
+  change('inp-evidence',JSON.stringify(json));
+  await click('btn-pack');
+  assert.equal(requests.length,0);
+  change('inp-symbol','');
+  change('chk-navigation',true);
+  await click('btn-pack');
+  assert.deepEqual(requests[0].arguments,expected({workspace_root:'one',targets:['B.kt'],skeletons:[],
+    format:'auto',token_budget:35000,strategy:'auto',task:'<i>marker</i>',include_navigation:true,...json}));
+  click('btn-clear');
+  assert.equal(state.evidence.auto,false);
+  assert.equal(state.evidence.task,'');
+  select('A.kt'); change('chk-auto',true); change('inp-goal','private');
+  change('inp-symbol','step');
+  app.ontoolinput({arguments:{workspace_root:'two'}});
+  assert.equal(state.evidence.symbol,'');
+  assert.equal(state.evidence.task,'');
+  assert.equal(state.evidence.auto,false);
+});
+
+test('48B: headless editor still exposes exactly three tools; rejects invalid strategy calls', async t => {
+  const {f} = a3Workspace(t), client = await connect(t,f,'disabled');
+  assert.deepEqual((await client.listTools()).tools.map(x=>x.name).sort(),
+    ['apply_patch_batch','pack_context','rollback_patch']);
+  for (const args of [{strategy:'auto',mode:'pack'}, {strategy:'auto',mode:'discover',task:'fix'},
+    {strategy:'auto',targets:['Api.kt'],slices:{['__proto__']:[[1,1]],'Api.kt':[[2,2]]}},
+    {task:'fix',targets:['Api.kt']}, {strategy:'legacy'}, {strategy:'auto',targets:['Api.kt'],task:'x'.repeat(241)}]) {
+    const r = await call(client,args).catch(err=>{
+      if (err.code === -32602) return {isError:true};
+      throw err;
+    });
+    assert.ok(r.isError, JSON.stringify(args));
+  }
+});
+
+test('48C: stdio refuses wrong or empty keys and packs only the requested half of 2430 lines', async t => {
+  const f = fixture(t), client = await connect(t,f);
+  const rel = 'src/feature/chat/ChatScreen.kt';
+  fs.mkdirSync(path.dirname(path.join(f.a,rel)),{recursive:true});
+  fs.writeFileSync(path.join(f.a,rel),Array.from({length:2430},(_,i)=>i < 1220 ? '// BEFORE' : '// AFTER').join('\r\n')+'\r\n');
+  const args = {...pack,targets:[rel]};
+  const dir = path.join(f.data,'bundles');
+  const published = () => fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+  for (const [lo,hi,want,omit] of [[1,1220,/BEFORE/,/AFTER/],[1221,2430,/AFTER/,/BEFORE/]]) {
+    for (const opts of [{strategy:'auto'},{}]) {
+      for (const slices of [{},{'ChatScreen.kt':[[lo,hi]]}]) {
+        const before = published();
+        const res = await call(client,{...args,...opts,slices});
+        assert.ok(res.isError);
+        assert.match(res.structuredContent.error,/slices.*full project-relative/);
+        assert.deepEqual(published(),before);
+      }
+      const format = opts.strategy ? 'selective_hashline' : 'search_replace';
+      const r = await call(client,{...args,...opts,format:opts.strategy?'auto':format,slices:{[rel]:[[lo,hi]]}});
+      const p = r.structuredContent;
+      assert.deepEqual(p.target_stats,[{path:rel,total_lines:2430,shown_lines:hi-lo+1,sliced:true,format}]);
+      assert.equal(p.token_advisory.hashline_rows,opts.strategy ? hi-lo+1 : 0);
+      assert.doesNotMatch(p.warnings.join(),/kept whole/);
+      const resumed = (await call(client,{mode:'resume',bundle_id:p.bundle_id})).structuredContent;
+      assert.equal(resumed.integrity_status,'verified');
+      assert.equal(resumed.context_fingerprint,p.context_fingerprint);
+      const xml = fs.readFileSync(resumed.bundle.path,'utf8');
+      assert.ok(xml.includes(`ranges="${lo}-${hi}"`));
+      assert.match(xml,want);
+      assert.doesNotMatch(xml,omit);
+    }
+  }
 });

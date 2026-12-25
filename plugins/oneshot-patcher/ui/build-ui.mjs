@@ -142,7 +142,8 @@ const html = `<!doctype html>
     padding: 7px 9px; border-radius: 6px;
     background: var(--color-background-tertiary, #21262d);
   }
-  .bundle-info { display: flex; flex-direction: column; gap: 2px; font-size: 11px; }
+  .bundle-info { display: flex; flex-direction: column; gap: 2px; font-size: 11px; overflow-wrap: anywhere; }
+  .bundle-info details { max-height: 120px; overflow-y: auto; }
   .bundle-actions { display: flex; gap: 6px; }
   .footer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .status { font-size: 11px; color: var(--color-text-secondary, #8b949e); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

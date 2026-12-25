@@ -28,7 +28,7 @@ async function fixture(t, {name='a.js', ranges, source=rows.join('\n')+'\n', map
   fs.writeFileSync(file,source);
   const opts={workspace_root:workspace,plugin_data_dir:data};
   const targets=ranges?[name]:[name+':one',name+':two'];
-  const p=await packContext({...opts,mode:'pack',targets,slices:ranges?{[name]:ranges}:{},
+  const p=await packContext({...opts,mode:'pack',targets,slices:ranges?{[name]:ranges}:undefined,
     skip_repo_map:!map,auto_deps:false,format:'selective_hashline'});
   const xml=read(p.bundle_path);
   const local={workspace,data,id:p.bundle_id,pin:p.bundle_xml_sha256};

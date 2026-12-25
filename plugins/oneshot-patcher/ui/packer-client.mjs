@@ -4,10 +4,11 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'OneShot Packer', version: '1.1.0' }, {});
+const app = new App({ name: 'OneShot Packer', version: '1.2.0' }, {});
 
 function newEvidence() {
-  return { navigation: false, tests: false, contracts: false, expanded: false, json: '' };
+  return { auto: false, task: '', symbol: '', symbolPath: '',
+    navigation: false, tests: false, contracts: false, expanded: false, json: '' };
 }
 
 const state = {
@@ -302,15 +303,27 @@ async function scanWorkspace() {
 }
 
 function buildArguments() {
-  const {navigation, tests, contracts, json} = state.evidence;
+  const {auto, task, symbol, symbolPath, navigation, tests, contracts, json} = state.evidence;
   const out = {
     workspace_root: nonBlankRoot(state.workspaceRoot) || undefined,
     targets: [...state.tier1],
     skeletons: [...state.tier2],
-    auto_deps: state.autoDeps,
     token_budget: state.tokenBudget,
     format: state.format,
   };
+  if (auto) {
+    out.strategy = 'auto';
+    if (task.trim()) {
+      if (task.length > 240 || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(task)) throw new Error('Use a short, single-line goal.');
+      out.task = task.trim();
+    }
+    if (symbol.trim()) {
+      if (out.targets.length !== 1 || out.targets[0] !== symbolPath || !/^[A-Za-z_$][\w$]{0,79}$/.test(symbol.trim())) {
+        throw new Error('Clear or re-enter the symbol for one selected T1 path.');
+      }
+      out.targets[0] += ':' + symbol.trim();
+    }
+  } else out.auto_deps = state.autoDeps;
   if (navigation) out.include_navigation = true;
   if (tests) out.include_test_contracts = true;
   if (contracts) out.include_contracts = true;
@@ -351,17 +364,20 @@ function buildArguments() {
     }
     return clean;
   }
-  if (input.slices !== undefined) out.slices = readRanges('slices');
+  if (input.slices !== undefined) {
+    if (auto && symbol.trim()) throw new Error('Choose a symbol or line slices, not both.');
+    out.slices = readRanges('slices');
+  }
   if (input.reference_slices !== undefined) out.reference_slices = readRanges('reference_slices');
   const {test_hint: hint, mentioned_refs: refs} = input;
   if (hint !== undefined) {
-    if (!tests || typeof hint !== 'string' || !hint.trim() || hint.length > 160 || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(hint)) {
+    if (!(tests || auto) || typeof hint !== 'string' || !hint.trim() || hint.length > 160 || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(hint)) {
       throw new Error('test_hint needs Tests and a short nonblank literal.');
     }
     out.test_hint = hint;
   }
   if (refs !== undefined) {
-    if (!contracts || !Array.isArray(refs) || !refs.length || refs.length > 8 || new Set(refs).size !== refs.length ||
+    if (!(contracts || auto) || !Array.isArray(refs) || !refs.length || refs.length > 8 || new Set(refs).size !== refs.length ||
         !refs.every(s => typeof s === 'string' && s.length <= 641 && /^[^:]+:[A-Za-z_$][\w$]{0,127}$/u.test(s) &&
           referencePath(s.split(':')[0]))) {
       throw new Error('mentioned_refs needs Contracts and 1-8 path:name strings.');
@@ -389,7 +405,7 @@ async function buildBundle() {
   const reqPackSeq = ++state.packSeq;
   state.packBusy = true;
   syncBusy();
-  state.statusText = 'Packing tiered XML bundle (0 tokens)...';
+  state.statusText = 'Packing tiered XML bundle...';
   render();
   try {
     const res = await app.callServerTool({name:'app_build_bundle', arguments:args});
@@ -607,6 +623,23 @@ function advisoryLine(info) {
     ` (${info.hashline_rows.toLocaleString()} Hashline rows)${flags.length ? ' - ' + flags.join(' / ') : ''}</span>`;
 }
 
+function selectionLine(bundle) {
+  const plan = bundle?.selection_plan;
+  if (!plan) return '';
+  const parts = [`Auto: ${plan.profile}`, `${plan.sliced_targets} sliced`, `${plan.auto_skeletons} neighbors`];
+  if (plan.include_test_contracts) parts.push(`${bundle.test_contract_stats?.cases ?? 0} test cases`);
+  if (plan.include_contracts) parts.push(`${bundle.contract_stats?.files ?? 0} contract files`);
+  return `<span>${esc(parts.join(' / '))}</span>`;
+}
+
+function targetLines(stats) {
+  if (!Array.isArray(stats) || !stats.length || !stats.every(s => typeof s?.path === 'string' &&
+      typeof s.sliced === 'boolean' && Number.isSafeInteger(s.shown_lines) && s.shown_lines >= 0 &&
+      Number.isSafeInteger(s.total_lines) && s.total_lines >= 0)) return '';
+  const rows = stats.map(s => `<div>${esc(s.path)}: ${s.shown_lines}/${s.total_lines} lines (${s.sliced ? 'sliced' : 'whole'})</div>`).join('');
+  return stats.length === 1 ? rows : `<details><summary>T1 lines by file</summary>${rows}</details>`;
+}
+
 function render() {
   const prevFileScroll = els.root.querySelector('.file-list')?.scrollTop || 0;
   const prevHistScroll = els.root.querySelector('.history-list')?.scrollTop || 0;
@@ -630,7 +663,7 @@ function render() {
         <div class="brand">
           <span class="dot"></span>
           <strong>OneShot Packer</strong>
-          <span class="pill">0-Token Engine</span>
+          <span class="pill">Local packer</span>
         </div>
         <div class="tabs">
           <button class="tab ${state.tab === 'packer' ? 'active' : ''}" data-tab="packer">Packer (${state.tier1.size}/${state.tier2.size})</button>
@@ -650,7 +683,8 @@ function render() {
         </div>
         ${state.searchNote ? `<div class="warnings-box" role="status">${esc(state.searchNote)}</div>` : ''}
         <div class="row compact">
-          <label class="chk"><input id="chk-autodeps" type="checkbox" ${state.autoDeps ? 'checked' : ''} /> Auto-Deps (Tier 2)</label>
+          <label class="chk"><input id="chk-auto" type="checkbox" ${evidence.auto ? 'checked' : ''} /> Auto context</label>
+          ${evidence.auto ? '' : `<label class="chk"><input id="chk-autodeps" type="checkbox" ${state.autoDeps ? 'checked' : ''} /> Auto-Deps (Tier 2)</label>`}
           <select id="sel-format">
             <option value="auto" ${state.format === 'auto' ? 'selected' : ''}>Format: Auto</option>
             <option value="selective_hashline" ${state.format === 'selective_hashline' ? 'selected' : ''}>Selective Hashline</option>
@@ -659,6 +693,14 @@ function render() {
           <input id="inp-budget" type="number" min="5000" max="85000" step="5000" value="${state.tokenBudget}" title="Token budget" style="width:92px" />
           <button id="btn-clear" class="btn ghost">Clear</button>
         </div>
+        ${evidence.auto ? `
+        <div class="row">
+          <input id="inp-goal" type="text" maxlength="240" placeholder="Short goal: fix bug / cross-file refactor..." aria-label="Selection hint (no secrets)" value="${esc(evidence.task)}" />
+        </div>
+        ${state.tier1.size === 1 || evidence.symbol ? `<div class="row">
+          <input id="inp-symbol" type="text" maxlength="80" placeholder="Optional exact symbol to slice one T1 file" value="${esc(evidence.symbol)}" />
+        </div>` : ''}
+        <div class="file-sub" style="white-space:normal">Only your T1 selection is editable. Auto chooses read-only context; check extras to request them too.</div>` : ''}
         <div class="row compact">
           <label class="chk"><input id="chk-navigation" type="checkbox" ${evidence.navigation ? 'checked' : ''} /> Navigation</label>
           <label class="chk"><input id="chk-tests" type="checkbox" ${evidence.tests ? 'checked' : ''} /> Tests</label>
@@ -668,7 +710,7 @@ function render() {
           <summary>Line slices &amp; read-only evidence ${evidence.json.trim() ? '(configured)' : ''}</summary>
           <div class="file-sub" style="white-space:normal;overflow-wrap:anywhere">
             Optional JSON. 1-based inclusive slices limit selected T1 edits; other T1 files remain whole.
-            reference_slices adds read-only files outside T1/T2. test_hint needs Tests; mentioned_refs needs Contracts.
+            reference_slices adds read-only files outside T1/T2. In manual mode test_hint needs Tests; mentioned_refs needs Contracts.
           </div>
           <textarea id="inp-evidence" rows="4" style="width:100%;font:inherit" aria-label="Pack options JSON"
             placeholder='{"slices":{"Api.kt":[[2,5]]},"reference_slices":{"notes.txt":[[1,3]]},"test_hint":"retry","mentioned_refs":["Types.kt:Receipt"]}'>${esc(evidence.json)}</textarea>
@@ -719,6 +761,8 @@ function render() {
               <strong>${esc(state.lastBundle.bundle_id)}</strong>
               <span>~${esc((state.lastBundle.token_count || 0).toLocaleString())} tok · ${esc(state.lastBundle.edit_format)} · T1:${(state.lastBundle.target_files || []).length} / T2:${(state.lastBundle.skeleton_files || []).length}</span>
               ${advisoryLine(state.lastBundle.token_advisory)}
+              ${selectionLine(state.lastBundle)}
+              ${targetLines(state.lastBundle.target_stats)}
             </div>
             <div class="bundle-actions">
               ${canCtx ? `<button id="btn-attach" class="btn secondary">Attach Pill</button>` : ''}
@@ -736,7 +780,7 @@ function render() {
         ` : ''}
         <div class="footer-bar">
           <span class="status" style="white-space:normal;overflow-wrap:anywhere">${esc(state.statusText)}</span>
-          <button id="btn-pack" class="btn primary" ${state.busy || state.tier1.size === 0 ? 'disabled' : ''}>Build Bundle (0 Token)</button>
+          <button id="btn-pack" class="btn primary" ${state.busy || state.tier1.size === 0 ? 'disabled' : ''}>Build Bundle</button>
         </div>
       </footer>
       ` : `
@@ -823,6 +867,20 @@ function render() {
   if (inpGlob) inpGlob.oninput = () => { state.includeGlob = inpGlob.value; };
   const chkAuto = document.getElementById('chk-autodeps');
   if (chkAuto) chkAuto.onchange = () => { state.autoDeps = chkAuto.checked; };
+  const autoContext = document.getElementById('chk-auto');
+  if (autoContext) autoContext.onchange = () => {
+    if (!autoContext.checked && evidence.symbol.trim()) {
+      state.statusText = 'Clear the symbol before switching to manual whole-file selection.';
+    } else evidence.auto = autoContext.checked;
+    render();
+  };
+  const goal = document.getElementById('inp-goal');
+  if (goal) goal.oninput = () => { evidence.task = goal.value; };
+  const symbol = document.getElementById('inp-symbol');
+  if (symbol) symbol.oninput = () => {
+    evidence.symbol = symbol.value;
+    evidence.symbolPath = state.tier1.size === 1 ? [...state.tier1][0] : '';
+  };
   for (const key of ['navigation','tests','contracts']) {
     const box = document.getElementById(`chk-${key}`);
     if (box) box.onchange = () => { evidence[key] = box.checked; };

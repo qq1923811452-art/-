@@ -154,7 +154,8 @@ async function repack(workspace, data, grants) {
     slices[rel] = spans;
   }
   const packed = await packContext({mode:'pack', workspace_root:workspace, plugin_data_dir:data,
-    targets:[...grants.keys()], slices, format:'selective_hashline', token_budget:85000,
+    targets:[...grants.keys()], slices:Object.keys(slices).length ? slices : undefined,
+    format:'selective_hashline', token_budget:85000,
     auto_deps:false, skip_repo_map:true});
   const replica = {workspace, data, id:packed.bundle_id, pin:packed.bundle_xml_sha256};
   check(isDeepStrictEqual(await pinnedGrants(replica), grants));

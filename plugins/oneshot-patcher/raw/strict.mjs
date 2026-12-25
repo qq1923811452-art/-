@@ -65,7 +65,7 @@ export async function strictServer(file,pin,...flags) {
   check(typeof pin === 'string' && (!flags.length || (flags.length === 1 && flags[0] === shareFlag)));
   const {plan,recheck} = await loadBinding(file,pin);
   const share = flags.includes(shareFlag);
-  const server = new Server({name:'oneshot-strict',version:'1.1.0'},{capabilities:{tools:{}}});
+  const server = new Server({name:'oneshot-strict',version:'1.2.0'},{capabilities:{tools:{}}});
   const tools = [{
     name:'verify_reply',
     description:'Stage a raw @@BEGIN ... @@DONE reply against the pinned bundle. @@BLOCK line:hh replaces one fully visible function. No source commit or tests.',

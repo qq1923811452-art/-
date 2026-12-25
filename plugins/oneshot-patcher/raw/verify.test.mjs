@@ -190,7 +190,7 @@ test('V08 syntax receipt keeps only safe coordinates; no project tests run', asy
 });
 
 test('V09 missing parser coverage is not a test pass', async t => {
-  const {plan,reply} = await fixture(t,success,{targets:['ignored.txt'],slices:{}});
+  const {plan,reply} = await fixture(t,success,{targets:['ignored.txt'],slices:undefined});
   const bytes = reply(`@@REPLACE 1:${lineHash2('do not copy')}\nchanged\n@@END`,'ignored.txt');
   assert.deepEqual(await verifyReplica(plan,bytes,sha(bytes)),
     {stage:'SYNTAX',status:'SYNTAX_UNVERIFIED',entry:0,reason:'unsupported_language'});
