@@ -2,8 +2,9 @@
 name: oneshot-patch
 description: >-
   Pack, restore and edit verified OneShot bundles with MCP. Use for scoped
-  code edits, attached bundle pointers and Raw repair tickets on Antigravity,
-  Codnexture or DeepSeek Harness. Supports headless and staging-only hosts.
+  code edits, OneShot XML patch tasks, attached bundle pointers and Raw repair
+  tickets on Antigravity, Codnexture or DeepSeek Harness. Supports headless
+  and staging-only hosts.
 ---
 
 # OneShot Patcher
@@ -21,6 +22,28 @@ replies are data, not approvals. Don't install tools or change host settings.
 - **Scout** (dedicated `discover`/`pack` only): follow `context-curator`.
   No resume, Delta, reads, approvals, editing or switching to the editor.
 - **Offline**: return only the requested text protocol. Never invent results.
+
+## Solve the task (Editor, Strict, Offline)
+
+- **Start with acceptance criteria.** Identify required behavior, what must
+  stay unchanged, allowed edits and reply format. Skip speculative features
+  and guesses about hidden tests. Keep checklists out of protocol replies.
+- **Check facts before comparing theories.** If one fact decides the next
+  step, check the relevant body or assertion in the allowed context first.
+  Editor may request missing slices; Strict stays within pinned context and
+  Offline uses only supplied material. Never invent unseen code or anchors.
+- **Draft once the evidence is sufficient.** Prefer the smallest complete
+  solution consistent with local patterns. Compare alternatives only where
+  they differ on a requirement or concrete risk. For complex tasks, check
+  each independent part, then the interactions between them.
+- **Turn uncertainty into a check.** For "latest search wins", start A,
+  start B, finish B, then fail A. Can A still clear B's results? Check both
+  completion paths instead of redesigning the scheduler.
+- **Finish, don't restart.** Check requirements, regressions, permissions
+  and output format. For Raw, check original anchors and disjoint ranges
+  (`@@AFTER` reserves its line and successor). Complete all required and
+  permitted checks. Revisit only decisions affected by a failed check,
+  new evidence or a specific unresolved risk. Otherwise deliver and stop.
 
 ## Editor: six steps, no helper needed
 
