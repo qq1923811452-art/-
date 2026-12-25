@@ -454,6 +454,21 @@ function navDeclaration(n, kotlin) {
 
 // Observe a merged union of ranges, never the editor's individual segments.
 export async function sliceNavigation(source, filePath, ranges, symbols) {
+  // Match the packer's input cap before sorting. Its own calls are already merged.
+  if (!Array.isArray(ranges) || !ranges.length || ranges.length > 128) return [];
+  for (const r of ranges) {
+    if (!Array.isArray(r) || r.length !== 2 || !Number.isSafeInteger(r[0]) ||
+        !Number.isSafeInteger(r[1]) || r[0] < 1 || r[0] > r[1]) return [];
+  }
+  if (ranges.some(([lo],i) => i && lo <= ranges[i-1][1] + 1)) {
+    const union = [];
+    for (const [lo,hi] of [...ranges].sort((a,b) => a[0] - b[0])) {
+      const tail = union.at(-1);
+      if (tail && lo <= tail[1] + 1) tail[1] = Math.max(tail[1], hi);
+      else union.push([lo,hi]);
+    }
+    ranges = union;
+  }
   const parsed = await parseSource(normalizeToLf(source.replace(/^\uFEFF/,'')), filePath);
   if (!parsed) return [];
   const {tree, langName} = parsed;
@@ -532,9 +547,18 @@ export async function sliceNavigation(source, filePath, ranges, symbols) {
     // declarations cannot fill a global buffer and hide the enclosing function.
     const near = (a,b) => (a.distance ?? 0) - (b.distance ?? 0) ||
       (a.span ?? 0) - (b.span ?? 0) || a.start - b.start;
+    // Rank before eviction: a late hidden header may explain several slices.
+    const ownerOrder = (a,b) => b.headGaps - a.headGaps ||
+      (a.headGaps && Number(b.signed) - Number(a.signed)) || near(a,b);
     function offer(row, kind) {
       if (!row.category) {
-        if (owners.length < 24) owners.push(row);
+        if (owners.some(r => r.text === row.text)) return;
+        if (owners.length === 24) {
+          if (ownerOrder(row, owners.at(-1)) >= 0) return;
+          owners.pop();
+        }
+        owners.push(row);
+        owners.sort(ownerOrder);
         return;
       }
       const key = `${row.side}:${row.category}:${kind}`;
@@ -610,7 +634,10 @@ export async function sliceNavigation(source, filePath, ranges, symbols) {
           (!mod || (mod.namedChildCount < 32 && !mod.namedChildren.some(c =>
             c.type === 'visibility_modifier' && ['private','protected'].includes(c.text)))) :
           n.parent?.type === 'export_statement' || n.parent?.parent?.type === 'export_statement';
-        offer({...loc, category:owner ? 0 : scope ? 2 : 3, start, short, text:short + signature},
+        const headGaps = owner && !visible(line)
+          ? ranges.reduce((sum,[lo,hi]) => sum + Number(lo <= end && hi >= start), 0) : 0;
+        offer({...loc, category:owner ? 0 : scope ? 2 : 3, start, short, text:short + signature,
+          headGaps, signed:!!signature, span:headGaps ? end - start : 0},
           exported ? `export ${kind}` : kind);
       }
       return inside;
@@ -716,22 +743,30 @@ export async function sliceNavigation(source, filePath, ranges, symbols) {
         visit(child, 1, null);
       }
     } else visit(root, 0, null);
-    const ranked = owners.map(r => ({...r, priority:0}));
+    // The packer merges files by priority. Give each file a first turn for
+    // missing context, then for proven calls, before the remaining evidence.
+    const ranked = owners.map((r,i) => ({...r, priority:!r.headGaps ? 0 : i === 0 ? -4 : -2}));
+    let bestCall;
     for (const [name,start] of focus) {
       const hit = calls.get(name);
       const unknown = uncertain || hit?.shadowed || bindings.get(name) !== 1;
       const count = unknown ? 'unknown' : hit?.count ?? 0;
       const lines = !unknown && hit ? ' lines=' + hit.lines.map(i => `L${i}`).join(',') : '';
-      ranked.push({category:1, priority:0, start,
-        text:`calls_outside L${start} ${name} count=${count}${lines} (same_file_static_direct_only)`});
+      const hits = unknown ? 0 : count;
+      const row = {category:1, start, hits, priority:hits ? -1 : 0,
+        text:`calls_outside L${start} ${name} count=${count}${lines} (same_file_static_direct_only)`};
+      if (hits > (bestCall?.hits ?? 0)) bestCall = row;
+      ranked.push(row);
     }
+    if (bestCall) bestCall.priority = -3;
     const seen = new Set(), result = [];
     // Nested callback frames describe the selected code, not distant siblings.
     for (const lane of lanes.values()) {
       lane.forEach((r,i) => ranked.push({...r,priority:r.callback && i < 4 ? 1 : i+1}));
     }
     const used = [0,0,0,0], cap = [12,8,12,16];
-    for (const row of ranked.sort((a,b) => a.priority - b.priority || near(a,b))) {
+    for (const row of ranked.sort((a,b) => a.priority - b.priority || (b.hits ?? 0) - (a.hits ?? 0) ||
+        (a.category === 0 && b.category === 0 ? ownerOrder(a,b) : near(a,b)))) {
       if (seen.has(row.text) || used[row.category] >= cap[row.category]) continue;
       seen.add(row.text);
       used[row.category]++;

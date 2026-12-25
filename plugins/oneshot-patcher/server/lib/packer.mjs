@@ -2761,17 +2761,20 @@ async function addNavigation({targets, legacy, symbols, render, limit}) {
     bytes -= size;
     const path = file.rel;
     const rows = await sliceNavigation(file.safeText, path, ranges, symbols.get(path)).catch(() => []);
+    const turns = new Map();
     rows.forEach((row,i) => {
       const cheaper = i === 0 && credit.has(path) &&
         estimateTokens(outlineXml({path,body:row.text})) < credit.get(path);
-      queue.push({...row,path,i,cheaper});
+      const turn = turns.get(row.priority) ?? 0;
+      turns.set(row.priority, turn + 1);
+      queue.push({...row,path,turn,cheaper});
     });
   }
   if (!queue.length) return fallback;
   // Apply all cost-saving replacements before the growing prefix. A file
   // with only outside records may still fund another file's focus evidence.
   queue.sort((a,b) => Number(b.cheaper) - Number(a.cheaper) ||
-    a.priority - b.priority || a.i - b.i || byPath(a.path,b.path));
+    a.priority - b.priority || a.turn - b.turn || byPath(a.path,b.path));
   function assemble(count, compact = false) {
     const grouped = new Map();
     for (const row of queue.slice(0,count)) {
@@ -3898,6 +3901,16 @@ export async function packContext(params = {}) {
 
   pruneOldEntries(bundlesDir, { maxCount: 60, maxAgeMs: 14 * 86400_000, groupKey: bundleGroupKey });
 
+  // Only the published rows matter here. Manual slices can repeat a source
+  // line; each encoded instance costs space, even when not a writable grant.
+  let hashlineRows = 0;
+  for (const item of renderedTargets) {
+    if (item.tier !== 'editable' || item.editFormat !== 'selective_hashline') continue;
+    hashlineRows += item.editableRanges
+      ? item.editableRanges.reduce((n, [start,end]) => n + end - start + 1, 0)
+      : item.file.lineCount;
+  }
+  const advisoryTokens = actualTokenCount + 2 * hashlineRows;
   return {
     mode: 'pack',
     ...(graph && { coverage: graphCoverage(listed, graph) }),
@@ -3907,6 +3920,12 @@ export async function packContext(params = {}) {
     bundle_id: bundleId,
     bundle_path: bundlePath,
     token_count: actualTokenCount,
+    token_advisory: {
+      hashline_rows: hashlineRows,
+      estimated_tokens: advisoryTokens,
+      over_budget: advisoryTokens > tokenBudget,
+      over_soft_limit: advisoryTokens > softWarnTokens,
+    },
     edit_format: editFormat,
     target_files: targetPaths,
     skeleton_files: skeletonPaths,
