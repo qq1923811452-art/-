@@ -41,6 +41,7 @@ import {
   kotlinContractIndex,
   sourceContractIndex,
   extractTestContracts,
+  exactSymbolMatches,
   findSymbolLineRange,
   foldToSkeleton,
 } from './treesitter.mjs';
@@ -97,6 +98,36 @@ function shouldIncludeRepoMap(params) {
   if (params.skip_repo_map === true) return false;
   if (params.include_repo_map === false) return false;
   return true;
+}
+
+// Task words are hints about read-only evidence, never paths, symbols or tool arguments.
+const BUG_TASK = /修复|修正|排查|故障|回归|崩溃|闪退|报错|异常|缺陷|错误|失败|测试|\b(?:bugs?|bugfix|fix(?:es|ing)?|debug|regressions?|crash(?:es)?|errors?|fail(?:s|ed|ing|ures?)?|tests?)\b/i;
+const CROSS_TASK = /跨文件|跨模块|多文件|联动|调用[方链点者]|生产[与和/及]消费|依赖|影响范围|业务流程|重构|\b(?:cross[- ]?(?:file|module)|multi[- ]?file|callers?|call (?:chain|sites?)|consumers?|dependencies|refactor(?:ing)?|workflow|integration)\b/i;
+
+function autoOptions(params, mode, entries, slices) {
+  const { task } = params;
+  if (params.strategy !== 'auto' || !['pack', 'discover'].includes(mode) || params.append_to_bundle_id !== undefined) {
+    throw new Error('strategy:auto is only supported for editor discover and pack');
+  }
+  if (task !== undefined && (mode !== 'pack' || typeof task !== 'string' || !task.trim() ||
+      task.length > 240 || !task.isWellFormed() || /[\p{Cc}\u2028\u2029]/u.test(task))) {
+    throw new Error('task requires strategy:auto in pack mode and a short single line');
+  }
+  for (const key of ['include_repo_map', 'skip_repo_map', 'auto_deps']) {
+    if (params[key] !== undefined && typeof params[key] !== 'boolean') throw new Error(`Invalid ${key}`);
+  }
+  const options = { ...params };
+  if (params.include_repo_map === undefined && params.skip_repo_map === undefined) options.skip_repo_map = true;
+  if (mode === 'discover') return { options };
+  if (!entries.size) throw new Error('Auto pack needs explicit editable targets');
+  const bug = params.test_hint !== undefined || BUG_TASK.test(task ?? '');
+  const cross = entries.size > 1 || params.mentioned_refs !== undefined || CROSS_TASK.test(task ?? '');
+  const scoped = slices.size > 0 || [...entries.values()].some(e => e.symbols.size);
+  if (params.auto_deps === undefined) options.auto_deps = cross;
+  if (params.include_contracts === undefined) options.include_contracts = cross;
+  if (params.include_test_contracts === undefined) options.include_test_contracts = bug;
+  if (params.include_navigation === undefined) options.include_navigation = scoped;
+  return { options, profile: bug ? (cross ? 'cross_bug' : 'bug') : (cross ? 'cross' : 'local') };
 }
 
 function xmlAttrEscape(str) {
@@ -240,20 +271,62 @@ export function resolveBundleHashState(meta) {
   return { trustedBaselines, uncertainPaths, legacyDeltaPaths };
 }
 
-function normalizeSlicesMap(workspaceRoot, rawSlices) {
+// An omitted map asks for the normal target scope. An explicit map is a
+// constraint: dropping even one bad key can silently publish an entire file.
+function normalizeSlicesMap(workspaceRoot, rawSlices, auto = false) {
   const map = new Map();
-  if (!rawSlices || typeof rawSlices !== 'object') return map;
-  for (const [k, ranges] of Object.entries(rawSlices)) {
-    if (!Array.isArray(ranges) || ranges.length === 0) continue;
-    try {
-      const abs = resolveInsideWorkspace(workspaceRoot, k);
-      const rel = toPosixRel(workspaceRoot, abs);
-      map.set(rel, ranges);
-    } catch {
-      map.set(String(k).replace(/\\/g, '/').replace(/^\.\//, ''), ranges);
+  if (rawSlices === undefined) return map;
+  if (!rawSlices || typeof rawSlices !== 'object' || Array.isArray(rawSlices) ||
+      ![null, Object.prototype].includes(Object.getPrototypeOf(rawSlices)) || !Object.keys(rawSlices).length) {
+    throw new Error('slices must be a nonempty map keyed by full project-relative paths. Supply original line pairs or use path:symbol.');
+  }
+  for (const key of Reflect.ownKeys(rawSlices)) {
+    const field = Object.getOwnPropertyDescriptor(rawSlices, key);
+    if (typeof key !== 'string' || !field.enumerable || !key || !key.isWellFormed() ||
+        ['__proto__', 'constructor', 'prototype'].includes(key) || /\p{Cc}/u.test(key)) {
+      throw new Error('Invalid slices key; use the full project-relative file path.');
     }
+    let rel;
+    try {
+      rel = toPosixRel(workspaceRoot, resolveInsideWorkspace(workspaceRoot, key));
+    } catch {
+      throw new Error('Invalid slices path; use a file inside the active workspace.');
+    }
+    if (!rel || ['__proto__', 'constructor', 'prototype'].includes(rel) || map.has(rel)) {
+      throw new Error('Use one valid full project-relative slices key per file.');
+    }
+    const ranges = field.value;
+    if (!Array.isArray(ranges) || !ranges.length || (auto && ranges.length > 128)) {
+      throw new Error('slices requires a nonempty list of line pairs per path (auto: at most 128).');
+    }
+    const pairs = [];
+    for (const pair of ranges) {
+      // The manual editor historically clips a zero start to the first line.
+      if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) ||
+          !Number.isSafeInteger(pair[1]) || pair[0] < (auto ? 1 : 0) || pair[1] < 1 || pair[0] > pair[1]) {
+        throw new Error('Invalid slices; use [start, end] pairs of 1-based inclusive original line numbers.');
+      }
+      pairs.push([pair[0], pair[1]]);
+    }
+    if (auto) {
+      const ordered = [...pairs].sort((a,b) => a[0] - b[0]);
+      if (ordered.some(([lo], i) => i && lo <= ordered[i-1][1])) throw new Error('Overlapping auto slices');
+    }
+    map.set(rel, pairs);
   }
   return map;
+}
+
+function checkSliceBounds(file, ranges, strict, warnings) {
+  if (!ranges) return;
+  let clipped = false;
+  for (const [start, end] of ranges) {
+    if (!file.lineCount || start > file.lineCount || (strict && (start < 1 || end > file.lineCount))) {
+      throw new Error(`slices out of bounds for ${file.rel} (${file.lineCount} lines); confirm the original lines.`);
+    }
+    if (start < 1 || end > file.lineCount) clipped = true;
+  }
+  if (clipped) warnings.push(`Clipped slices at the file boundary for ${file.rel} (${file.lineCount} lines); check the actual XML ranges.`);
 }
 
 // Bound the read to the checked snapshot without imposing Raw's single-link rule on editor files.
@@ -1943,11 +2016,12 @@ async function discoverHybrid(root, listed, query, options, limit, warnings) {
     } catch { /* Never trust a prefilter hit without a stable, safe snapshot. */ }
   }
   const docs = rankSearch(verified, plan);
-  if (docs.length && plan.or && !docs.some(d => d.literal || d.anchor >= 6)) {
+  const orFallback = docs.length > 0 && plan.or && !docs.some(d => d.literal || d.anchor >= 6);
+  if (orFallback) {
     warnings.push('Literal phrase had 0 hits; matched OR tokens.');
   }
   return {
-    files: docs.slice(0,limit).map(d => d.rel), engine,
+    files: docs.slice(0,limit).map(d => d.rel), engine, orFallback,
     sizes: new Map(docs.map(d => [d.rel, d.bytes])),
     stats: { listed:listed.files.length, examined, matched:docs.length, list_truncated:listed.truncated,
       search_truncated:plan.truncated || selected.size > SEARCH_DEPTH, result_truncated:docs.length > limit,
@@ -2027,6 +2101,67 @@ function parseNeedSpec(spec) {
     return { filePath, lineRange: null, symbol: qualifier };
   }
   return { filePath: s, lineRange: null, symbol: null };
+}
+
+// Resolve once: two symbols in one file are not a cross-file task.
+function groupTargets(root, targets, scoutGuard, auto = false) {
+  const entries = new Map();
+  for (const t of targets) {
+    const spec = parseNeedSpec(t);
+    let abs = resolveInsideWorkspace(root, scoutGuard ? spec.filePath : t);
+    const bySymbol = spec.symbol && (!!scoutGuard || !fs.statSync(abs, { throwIfNoEntry: false })?.isFile());
+    if (auto && (spec.lineRange || (spec.symbol && !bySymbol))) {
+      throw new Error('Ambiguous auto target; use a path and explicit slices for line ranges');
+    }
+    if (bySymbol && !scoutGuard) abs = resolveInsideWorkspace(root, spec.filePath);
+    let entry = entries.get(abs);
+    if (!entry) {
+      entry = { wholeFile: false, symbols: new Set() };
+      entries.set(abs, entry);
+    }
+    if (bySymbol) entry.symbols.add(spec.symbol);
+    else entry.wholeFile = true;
+  }
+  return entries;
+}
+
+function checkTargetScope(root, entries, slices, auto = false) {
+  if (!auto && !slices.size) return;
+  const paths = new Set();
+  let matched = 0;
+  for (const [abs, entry] of entries) {
+    const rel = toPosixRel(root, abs);
+    if (paths.has(pathKey(rel)) || (auto && entry.wholeFile && entry.symbols.size && !slices.has(rel))) {
+      throw new Error('Ambiguous target; use one spelling and explicit slices');
+    }
+    paths.add(pathKey(rel));
+    if (slices.has(rel)) matched++;
+  }
+  if (matched !== slices.size) {
+    throw new Error('Each slices key must match an explicit editable target. Copy its full project-relative path without :symbol; use reference_slices for read-only evidence.');
+  }
+}
+
+// The scout cannot inspect the XML itself. Never silently widen a named
+// selection to a whole file or resolve the same path into two different tiers.
+function checkScoutSelection(targets, skeletons, slices) {
+  const seen = new Map();
+  const reject = () => { throw new Error('Invalid scout selection'); };
+  if (!targets.length || new Set(targets).size !== targets.length) reject();
+  for (const raw of targets) {
+    const { filePath, symbol, lineRange } = parseNeedSpec(raw);
+    if (!validReferencePath(filePath) || lineRange || symbol?.length > 128) reject();
+    const key = pathKey(filePath);
+    if (seen.has(key) && (seen.get(key) !== filePath || targets.includes(filePath))) reject();
+    seen.set(key, filePath);
+  }
+  for (const rel of skeletons) {
+    if (!validReferencePath(rel) || seen.has(pathKey(rel))) reject();
+    seen.set(pathKey(rel), rel);
+  }
+  for (const rel of Object.keys(slices ?? {})) {
+    if (!validReferencePath(rel) || !targets.includes(rel)) reject();
+  }
 }
 
 function resolveBundlesDirPath(pluginDataDir = '') {
@@ -2744,8 +2879,11 @@ function outlineXml(outline) {
 // a legacy outline if this same path gets at least one complete new record.
 async function addNavigation({targets, legacy, symbols, render, limit}) {
   const ordered = [...legacy].sort((a,b) => byPath(a.path,b.path));
-  const summary = render(ordered);
-  const fallback = estimateTokens(summary) <= limit ? summary : null;
+  function fit(outlines) {
+    const xml = render(outlines);
+    return estimateTokens(xml) <= limit ? { xml, outlines } : null;
+  }
+  const fallback = fit(ordered);
   if (!fallback && !ordered.length) return null;
   const credit = new Map(ordered.map(o => [o.path,estimateTokens(outlineXml(o))]));
   const candidates = targets.filter(t => t.tier === 'editable' && t.rangeAttr && t.editableRanges?.length &&
@@ -2787,26 +2925,25 @@ async function addNavigation({targets, legacy, symbols, render, limit}) {
       const body = rows.map(r => compact && r.short ? r.short : r.text).join('\n');
       result.set(path,{path,body});
     }
-    return render([...result.values()].sort((a,b) => byPath(a.path,b.path)));
+    return fit([...result.values()].sort((a,b) => byPath(a.path,b.path)));
   }
   // At most 16 x 32 records. Only the full serialization decides acceptance.
   const all = assemble(queue.length);
-  if (estimateTokens(all) <= limit) return all;
+  if (all) return all;
   let best = fallback, lo = queue.filter(r => r.cheaper).length, hi = queue.length - 1;
   if (lo > 0) {
-    const xml = assemble(lo);
-    if (estimateTokens(xml) > limit) return fallback;
-    best = xml;
+    best = assemble(lo);
+    if (!best) return fallback;
   }
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const xml = assemble(mid);
-    if (estimateTokens(xml) <= limit) { lo = mid; best = xml; }
+    const candidate = assemble(mid);
+    if (candidate) { lo = mid; best = candidate; }
     else hi = mid - 1;
   }
   if (!lo && queue[0].short) {
     const compact = assemble(1,true);
-    if (estimateTokens(compact) <= limit) return compact;
+    if (compact) return compact;
   }
   return best;
 }
@@ -2884,8 +3021,12 @@ export function appendRepairDelta({workspace, data, id, pin}, ticket, xml) {
     append_to_bundle_id:id, [REPAIR]:{ticket, xml, pin}});
 }
 
-export async function packContext(params = {}) {
+// The guard is supplied by the fixed scout process, never by tool arguments.
+export async function packContext(params = {}, { scoutGuard } = {}) {
   const safeParams = params && typeof params === 'object' ? params : {};
+  if (scoutGuard && (!['discover', 'pack'].includes(safeParams.mode) || safeParams.append_to_bundle_id !== undefined)) {
+    throw new Error('Invalid scout mode');
+  }
   if (safeParams.mode === 'resume') {
     const disallowedKeys = Object.keys(safeParams).filter(
       (k) => safeParams[k] !== undefined && !RESUME_ALLOWED_PARAMS.has(k),
@@ -2963,6 +3104,17 @@ export async function packContext(params = {}) {
   const mode = params.append_to_bundle_id
     ? 'append_delta'
     : (params.mode || (params.targets?.length ? 'pack' : 'discover'));
+  let auto, targetEntries, slicesMap;
+  if (params.strategy !== undefined || params.task !== undefined) {
+    if (scoutGuard) throw new Error('Auto selection is editor only');
+    if (mode === 'pack') {
+      targetEntries = groupTargets(canonicalWorkspaceRoot, Array.isArray(params.targets) ? params.targets : [], null, true);
+      slicesMap = normalizeSlicesMap(canonicalWorkspaceRoot, params.slices, true);
+      checkTargetScope(canonicalWorkspaceRoot, targetEntries, slicesMap, true);
+    }
+    auto = autoOptions(params, mode, targetEntries, slicesMap);
+    params = auto.options;
+  }
   if (params.include_navigation !== undefined && (mode !== 'pack' ||
       params.append_to_bundle_id !== undefined || typeof params.include_navigation !== 'boolean')) {
     throw new Error('include_navigation requires a boolean in pack mode');
@@ -2994,8 +3146,8 @@ export async function packContext(params = {}) {
   const include = Array.isArray(params.include) ? params.include : [];
   const exclude = Array.isArray(params.exclude) ? params.exclude : [];
   const graphOptions = {
-    cacheDir: process.env.ONESHOT_REPO_CACHE === '1' ? pluginDataDir : undefined,
-    gitHints: process.env.ONESHOT_GIT_HINTS === '1',
+    cacheDir: !scoutGuard && process.env.ONESHOT_REPO_CACHE === '1' ? pluginDataDir : undefined,
+    gitHints: !scoutGuard && process.env.ONESHOT_GIT_HINTS === '1',
     include, exclude,
   };
   const warnings = [];
@@ -3004,6 +3156,7 @@ export async function packContext(params = {}) {
   // MODE 1: DISCOVER (0-Token ripgrep pre-filter + PageRank Repo Map)
   // ---------------------------------------------------------------------------
   if (mode === 'discover') {
+    if (params.slices !== undefined) throw new Error('Use slices with pack targets or explicit Delta files, not discover.');
     const requested = Number(params.max_discover);
     const maxDiscover = Number.isSafeInteger(requested) && requested > 0 ? requested : 40;
     const includeRepoMap = shouldIncludeRepoMap(params);
@@ -3068,6 +3221,14 @@ export async function packContext(params = {}) {
       };
     });
 
+    if (auto && hasQuery) {
+      const stats = searchRes.stats;
+      if (!candidates.length || stats?.low_confidence || searchRes.orFallback) {
+        warnings.push('Low confidence: retry discover with another symbol, filename or narrower scope before packing.');
+      } else if (stats?.list_truncated || stats?.search_truncated || stats?.result_truncated) {
+        warnings.push('Truncated search: refine discover or check likely paths; results do not prove absence.');
+      }
+    }
     return {
       mode: 'discover',
       ...(searchRes.stats && { search_stats:searchRes.stats }),
@@ -3166,6 +3327,7 @@ export async function packContext(params = {}) {
         const emittedEditableFormats = new Set();
         const deltaFileHashes = {};
         const slicesMap = normalizeSlicesMap(baseWorkspace, params.slices);
+        const unmatched = new Set(slicesMap.keys());
         let largestAdded = null;
 
         for (const item of requestedItems) {
@@ -3186,6 +3348,8 @@ export async function packContext(params = {}) {
           deltaFileHashes[readRes.rel] = readRes.sha256;
 
           let ranges = slicesMap.get(readRes.rel) || null;
+          checkSliceBounds(readRes, ranges, false, warnings);
+          unmatched.delete(readRes.rel);
           if (!ranges && spec.lineRange) {
             ranges = [spec.lineRange];
           } else if (!ranges && spec.symbol) {
@@ -3244,6 +3408,9 @@ export async function packContext(params = {}) {
             `  <file path="${xmlAttrEscape(readRes.rel)}" tier="${itemTier}" sha256="${readRes.sha256}" total_lines="${readRes.lineCount}"${formatAttr}${foldedAttr}${rangeAttr}${redactedAttr}>${wrapCdataSafe(bodyContent)}</file>`,
           );
           addedFiles.push(readRes.rel);
+        }
+        if (unmatched.size) {
+          throw new Error('Each slices key must match an available Delta file. Copy its full project-relative path without the qualifier.');
         }
 
         let nextSeq = 1;
@@ -3380,24 +3547,13 @@ export async function packContext(params = {}) {
   // MODE 2: PACK (Tier 1 targets + Tier 2 skeletons + Tier 3 PageRank Repo Map)
   // ---------------------------------------------------------------------------
   const ig = loadWorkspaceIgnore(workspaceRoot, exclude);
-  const slicesMap = normalizeSlicesMap(workspaceRoot, params.slices);
   const rawTargets = Array.isArray(params.targets) ? params.targets : [];
   const rawSkeletons = Array.isArray(params.skeletons) ? params.skeletons : [];
-
-  // Group normalized paths before awaiting lookups so each file has just one source snapshot.
-  const targetEntries = new Map();
-  for (const t of rawTargets) {
-    const spec = parseNeedSpec(t);
-    const literal = resolveInsideWorkspace(workspaceRoot, t);
-    const bySymbol = spec.symbol && !fs.statSync(literal, { throwIfNoEntry: false })?.isFile();
-    const abs = bySymbol ? resolveInsideWorkspace(workspaceRoot, spec.filePath) : literal;
-    let entry = targetEntries.get(abs);
-    if (!entry) {
-      entry = { wholeFile: false, symbols: new Set() };
-      targetEntries.set(abs, entry);
-    }
-    if (bySymbol) entry.symbols.add(spec.symbol);
-    else entry.wholeFile = true;
+  if (scoutGuard) checkScoutSelection(rawTargets, rawSkeletons, params.slices);
+  if (!auto) {
+    targetEntries = groupTargets(workspaceRoot, rawTargets, scoutGuard);
+    slicesMap = normalizeSlicesMap(workspaceRoot, params.slices);
+    checkTargetScope(workspaceRoot, targetEntries, slicesMap);
   }
 
   const refs = params.reference_slices === undefined ? null :
@@ -3409,20 +3565,30 @@ export async function packContext(params = {}) {
   for (const [abs, { wholeFile, symbols }] of targetEntries) {
     const readRes = readSafeSourceFile(workspaceRoot, abs, ig, { rejectSymlinks: true, maxBytes });
     if (!readRes.ok) {
+      if (auto) throw new Error('Auto target unavailable; confirm the selected paths before packing');
+      if (slicesMap.has(readRes.rel)) throw new Error('Unavailable slices target; confirm the selected file before packing.');
       warnings.push(readRes.warning);
       continue;
     }
+    checkSliceBounds(readRes, slicesMap.get(readRes.rel), Boolean(auto || scoutGuard), warnings);
     if (!slicesMap.has(readRes.rel) && !wholeFile) {
       const ranges = [];
       const matched = params.include_navigation ? new Set() : null;
       const kotlinMatches = (mentions || withTests) && KT_EXT.test(readRes.rel) ? new Map() : null;
       if (kotlinMatches) targetEntries.get(abs).kotlinMatches = kotlinMatches;
+      const exact = auto && await exactSymbolMatches(readRes.safeText, readRes.rel, symbols);
+      if (auto && !exact) throw new Error('Auto needs unique declarations; refine discover or supply explicit slices');
       for (const symbol of symbols) {
-        const found = await findSymbolLineRange(readRes.safeText, readRes.rel, symbol, kotlinMatches);
+        const decl = exact && exact.get(symbol);
+        if (auto) kotlinMatches?.set(symbol, decl);
+        const found = auto ? [decl.startLine, decl.endLine] :
+          await findSymbolLineRange(readRes.safeText, readRes.rel, symbol, kotlinMatches);
         const range = normalizeExplicitRange(found, readRes.lineCount);
         if (range) { ranges.push(range); matched?.add(symbol); }
         else warnings.push(`Symbol "${symbol}" not found in ${readRes.rel}; skipped.`);
       }
+      if (auto && ranges.length !== symbols.size) throw new Error('Incomplete auto scope; supply explicit slices');
+      if (scoutGuard && ranges.length !== symbols.size) throw new Error('Missing scout symbol');
       if (!ranges.length) continue;
       slicesMap.set(readRes.rel, mergeLineRanges(ranges));
       symbolSlicedFiles.add(readRes.rel);
@@ -3506,7 +3672,7 @@ export async function packContext(params = {}) {
     if (refs?.excluded.has(pathKey(s)) || (withTests && testPath(s) && !rawSkeletons.includes(s))) continue;
     if (contracts && !rawSkeletons.includes(s) && excluded.has(pathKey(s))) continue;
     const readRes = contracts?.snapshots.get(s) ?? readSafeSourceFile(workspaceRoot, s, ig, {
-      rejectSymlinks: !!refs || ((withTests || !!contracts) && !rawSkeletons.includes(s)), maxBytes,
+      rejectSymlinks: !!scoutGuard || !!refs || ((withTests || !!contracts) && !rawSkeletons.includes(s)), maxBytes,
     });
     if (!readRes.ok) {
       if (rawSkeletons.includes(s)) warnings.push(readRes.warning);
@@ -3534,6 +3700,9 @@ export async function packContext(params = {}) {
     let editableRanges = null;
     if (ranges && ranges.length > 0) {
       const sliced = sliceTextByRanges(f.safeText, ranges);
+      if (scoutGuard && (sliced.length !== ranges.length || sliced.some((s, i) => s.endLine !== ranges[i][1]))) {
+        throw new Error('Incomplete scout slice');
+      }
       if (sliced.length === 0) {
         throw new Error(
           `Requested slice range(s) [${formatRequestedRanges(ranges)}] for "${f.rel}" are out of bounds (file has ${f.lineCount} line(s)).`,
@@ -3544,6 +3713,9 @@ export async function packContext(params = {}) {
         countSlicedLines(sliced),
         fallbackEditFormat,
       );
+      if (auto && itemEditFormat !== 'selective_hashline') {
+        throw new Error('Auto slices require selective_hashline; narrow the selected ranges or choose Hashline');
+      }
       body = sliced
         .map((seg) =>
           itemEditFormat === 'selective_hashline'
@@ -3572,37 +3744,23 @@ export async function packContext(params = {}) {
   }
 
   // Render Tier 2 skeleton entries (NO Hashline anchors to avoid read-only anchor tax!)
-  const renderedSkeletons = [];
+  const renderedSkeletons = [], deferredSkeletons = [];
   for (const f of skeletonFiles) {
-    const ranges = slicesMap.get(f.rel) || null;
-    let body;
-    let foldedCount = 0;
-    let rangeAttr = '';
-    if (ranges && ranges.length > 0) {
-      const sliced = sliceTextByRanges(f.safeText, ranges);
-      if (sliced.length === 0) {
-        throw new Error(
-          `Requested slice range(s) [${formatRequestedRanges(ranges)}] for "${f.rel}" are out of bounds (file has ${f.lineCount} line(s)).`,
-        );
-      }
-      body = sliced.map((seg) => seg.text).join('\n// ... [slice gap] ...\n');
-      rangeAttr = ` ranges="${sliced.map((s) => `${s.startLine}-${s.endLine}`).join(',')}"`;
-    } else {
-      const folded = await foldToSkeleton(f.safeText, f.rel);
-      body = folded.text;
-      foldedCount = folded.foldedCount;
-    }
+    const { text: body, foldedCount } = await foldToSkeleton(f.safeText, f.rel);
     const tokens = estimateTokens(body);
-    rollingTokens += tokens;
-    renderedSkeletons.push({
+    const explicit = explicitSkeletonSet.has(f.rel);
+    // In auto mode, tests, production excerpts and navigation get first claim
+    // on spare budget. A graph neighbor must not displace any of them.
+    const defer = auto && !explicit;
+    if (!defer) rollingTokens += tokens;
+    (defer ? deferredSkeletons : renderedSkeletons).push({
       file: f,
       tier: 'skeleton',
       foldedCount,
-      rangeAttr,
       body,
       tokens,
       rank: graph?.ranks.get(f.rel) || 0,
-      explicit: explicitSkeletonSet.has(f.rel),
+      explicit,
     });
   }
 
@@ -3737,6 +3895,7 @@ export async function packContext(params = {}) {
   const renderedOutlines = [];
   for (const item of renderedTargets) {
     if (
+      auto ||
       item.tier !== 'editable' ||
       !item.rangeAttr ||
       !symbolSlicedFiles.has(item.file.rel) ||
@@ -3818,18 +3977,36 @@ export async function packContext(params = {}) {
       publishedSkeletons = publishedSkeletons.concat(items);
     }
   }
-  if (params.include_navigation && actualTokenCount < Math.min(tokenBudget, softWarnTokens, hardCapTokens)) {
-    const coverage = coverageSummary(graph && graphCoverage(listed, graph));
-    const enhanced = await addNavigation({
+  const limit = Math.min(tokenBudget, softWarnTokens, hardCapTokens);
+  let navigation;
+  const coverage = params.include_navigation ? coverageSummary(graph && graphCoverage(listed, graph)) : '';
+  if (params.include_navigation && actualTokenCount < limit) {
+    navigation = await addNavigation({
       targets: renderedTargets, legacy: renderedOutlines, symbols: navigationSymbols,
       render: outlines => rebuildBundleXml(outlines, publishedSkeletons, coverage),
       limit: Math.min(tokenBudget, softWarnTokens, hardCapTokens,
         actualTokenCount + Math.min(1800, Math.floor(tokenBudget * 0.12))),
     });
-    if (enhanced) {
-      xml = enhanced;
+    if (navigation) {
+      xml = navigation.xml;
       actualTokenCount = estimateTokens(xml);
     }
+  }
+  let autoSkeletons = 0;
+  for (const item of deferredSkeletons) {
+    if (actualTokenCount >= limit) break;
+    if (item.tokens > limit - actualTokenCount) continue;
+    const next = publishedSkeletons.concat(item);
+    const candidate = rebuildBundleXml(navigation?.outlines, next, navigation ? coverage : '');
+    const cost = estimateTokens(candidate);
+    if (cost > limit) continue;
+    xml = candidate;
+    actualTokenCount = cost;
+    publishedSkeletons = next;
+    autoSkeletons++;
+  }
+  if (auto && withTests && !testStats.cases) {
+    warnings.push('No test case included; check the test paths or budget. This does not imply no tests exist.');
   }
   const { editFormat, mixed: mixedFormats } = formatSummary;
 
@@ -3847,13 +4024,38 @@ export async function packContext(params = {}) {
   for (const item of renderedTargets) fileHashes[item.file.rel] = item.file.sha256;
   for (const item of publishedSkeletons) fileHashes[item.file.rel] = item.file.sha256;
 
-  const targetPaths = renderedTargets.filter((x) => x.tier === 'editable').map((x) => x.file.rel);
+  // Count the final editable rows, not the request. Hard-cap folding can
+  // demote targets, and repeated manual ranges cost space on every occurrence.
+  const targetStats = [];
+  let hashlineRows = 0;
+  for (const {file, tier, editableRanges, editFormat} of renderedTargets) {
+    if (tier !== 'editable') continue;
+    const shown = editableRanges
+      ? editableRanges.reduce((n, [start,end]) => n + end - start + 1, 0)
+      : file.lineCount;
+    if (editFormat === 'selective_hashline') hashlineRows += shown;
+    targetStats.push({path:file.rel, total_lines:file.lineCount, shown_lines:shown,
+      sliced:Boolean(editableRanges), format:editFormat});
+    if (!scoutGuard && !editableRanges && file.lineCount >= 300) {
+      warnings.push(`Large target ${file.rel} kept whole (${shown} lines). Reuse after verified resume; avoid parallel repacks. For local work use path:symbol or slices.`);
+    }
+  }
+  const targetPaths = targetStats.map(x => x.path);
   const skeletonPaths = [
     ...renderedTargets.filter((x) => x.tier === 'skeleton').map((x) => x.file.rel),
     ...publishedSkeletons.map((x) => x.file.rel),
   ];
 
+  if (scoutGuard) {
+    // Do not publish partial selections or write through a relocated directory
+    // after waiting for discovery and parsing.
+    scoutGuard();
+    if (targetPaths.length !== targetEntries.size || rawSkeletons.some(s => !skeletonPaths.includes(s))) {
+      throw new Error('Incomplete scout selection');
+    }
+  }
   const bundlesDir = getBundlesDir(pluginDataDir);
+  scoutGuard?.(); // Pin a newly created bundles directory before staging any bytes.
   const bundlePath = path.join(bundlesDir, `${bundleId}.xml`);
   const metaPath = path.join(bundlesDir, `${bundleId}.meta.json`);
 
@@ -3891,28 +4093,27 @@ export async function packContext(params = {}) {
     warnings,
   };
 
-  atomicWriteBuffer(bundlePath, xmlBuffer, { exclusive: true });
+  const createOnly = scoutGuard ? { exclusive: true, beforePublish: scoutGuard, mode: 0o600 } : undefined;
+  atomicWriteBuffer(bundlePath, xmlBuffer, createOnly ?? { exclusive: true });
   try {
-    atomicWriteJson(metaPath, meta);
+    atomicWriteJson(metaPath, meta, createOnly);
   } catch (metaErr) {
-    try { fs.unlinkSync(bundlePath); } catch {}
+    try { scoutGuard?.(); fs.unlinkSync(bundlePath); } catch {}
     throw metaErr;
   }
 
-  pruneOldEntries(bundlesDir, { maxCount: 60, maxAgeMs: 14 * 86400_000, groupKey: bundleGroupKey });
+  // Only the editor does retention maintenance on the shared history.
+  if (!scoutGuard) pruneOldEntries(bundlesDir, { maxCount: 60, maxAgeMs: 14 * 86400_000, groupKey: bundleGroupKey });
 
-  // Only the published rows matter here. Manual slices can repeat a source
-  // line; each encoded instance costs space, even when not a writable grant.
-  let hashlineRows = 0;
-  for (const item of renderedTargets) {
-    if (item.tier !== 'editable' || item.editFormat !== 'selective_hashline') continue;
-    hashlineRows += item.editableRanges
-      ? item.editableRanges.reduce((n, [start,end]) => n + end - start + 1, 0)
-      : item.file.lineCount;
-  }
   const advisoryTokens = actualTokenCount + 2 * hashlineRows;
   return {
     mode: 'pack',
+    ...(auto && { selection_plan: {
+      profile: auto.profile, auto_deps: params.auto_deps, include_repo_map: includeRepoMap,
+      include_test_contracts: withTests, include_contracts: Boolean(mentions), include_navigation: params.include_navigation,
+      sliced_targets: targetStats.filter(t => t.sliced).length,
+      auto_skeletons: autoSkeletons, skipped_auto_skeletons: deferredSkeletons.length - autoSkeletons,
+    } }),
     ...(graph && { coverage: graphCoverage(listed, graph) }),
     ...(refs && { reference_stats: refs.stats }),
     ...(testStats && { test_contract_stats: testStats }),
@@ -3928,6 +4129,7 @@ export async function packContext(params = {}) {
     },
     edit_format: editFormat,
     target_files: targetPaths,
+    target_stats: targetStats,
     skeleton_files: skeletonPaths,
     file_hashes: fileHashes,
     integrity_version: INTEGRITY_VERSION,

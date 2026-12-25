@@ -785,7 +785,8 @@ test('automatic contracts: CJS, redactions, graph isolation and explicit priorit
   ].join('\n'));
   const opts = { include_test_contracts: true, auto_deps: true, skip_repo_map: false };
   const open = t.mock.method(fs, 'openSync');
-  const p = await pack({ ...opts, reference_slices, slices: { [file]: [[6, 6]] } });
+  await assert.rejects(pack({ ...opts, reference_slices, slices: { [file]: [[6, 6]] } }), /explicit editable target/);
+  const p = await pack({ ...opts, reference_slices });
   assert.equal(open.mock.calls.filter(c => c.arguments[0] === path.join(root, file)).length, 1);
   open.mock.restore();
   assert.deepEqual(p.warnings, []);
@@ -1031,7 +1032,8 @@ test('references validate all paths and counts before reads and keep literal bla
   const entries = Array.from({ length: 32 }, (_, i) => [`r${i}.js`, [[2, 2], [1, 1], [1, 2], [4, 4]]]);
   for (const [rel] of entries) writeRel(root, rel, '\uFEFF// shown\r\n\r\n// omit\r\n// end\r\n');
   const refs = Object.fromEntries(entries);
-  const p = await pack({ reference_slices: refs, slices: { 'r0.js': [[3, 3]] } });
+  await assert.rejects(pack({ reference_slices: refs, slices: { 'r0.js': [[3, 3]] } }), /explicit editable target/);
+  const p = await pack({ reference_slices: refs });
   assert.deepEqual(p.skeleton_files, Object.keys(refs).sort());
   assert.equal(p.reference_stats.ranges, 64);
   assert.match(xml(p), /ranges="1-2,4-4"><!\[CDATA\[\/\/ shown\n\n\/\/ \.\.\. \[slice gap\] \.\.\.\n\/\/ end/);

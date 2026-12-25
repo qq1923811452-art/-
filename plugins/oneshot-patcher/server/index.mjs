@@ -10,6 +10,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
+import { evidenceFields } from './lib/pack-schema.mjs';
 import { listSavedBundles, packContext } from './lib/packer.mjs';
 import { applyPatchBatch, listRecentBatches, rollbackPatch, scanRecovery } from './lib/applier.mjs';
 import { isMainModule, resolvePluginDataDir, resolveWorkspaceRoot } from './lib/paths.mjs';
@@ -20,6 +21,11 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 export const PACKER_APP_URI = 'ui://oneshot-patcher/packer.html';
 
 const writeRoot = z.string().regex(/\S/).optional();
+// Editor only; the fixed-project Scout intentionally keeps its narrower schema.
+const strategyFields = {
+  strategy: z.literal('auto').describe('Discover or pack: omit map by default, advise on weak search; pack selects read-only evidence. Explicit switches win.').optional(),
+  task: z.string().min(1).max(240).describe('Auto pack only: short single-line goal, e.g. fix a bug or cross-file refactor. No secrets.').optional(),
+};
 const hunkFields = {
   diff: z.string().optional(),
   start_anchor: z.string().optional(),
@@ -63,7 +69,7 @@ export function createOneShotServer() {
   const ui = process.env.ONESHOT_UI_MODE || 'enabled';
   if (!['disabled','enabled'].includes(ui)) throw new Error('Invalid ONESHOT_UI_MODE');
   const server = new McpServer(
-    { name: 'oneshot-patcher', version: '1.1.0' },
+    { name: 'oneshot-patcher', version: '1.2.0' },
     { capabilities: ui === 'disabled' ? { tools: {} } : { tools: {}, resources: {} } },
   );
 
@@ -71,36 +77,12 @@ export function createOneShotServer() {
   // MODEL-VISIBLE CORE TOOLS (kept ultra-compact for minimal tools/list tokens)
   // ===========================================================================
 
-  const evidenceFields = {
-    include_navigation: z.boolean().describe('Pack only: add read-only slice navigation and static graph coverage if space permits.').optional(),
-    reference_slices: z.preprocess(
-      // Reject a mixed request before record parsing silently strips this key.
-      v => v && Object.hasOwn(v, '__proto__') ? null : v,
-      z.record(
-        z.string().min(1).max(512),
-        z.array(z.array(z.number().int().positive()).length(2).refine(([a, b]) => a <= b)).min(1).max(128),
-      ).refine(refs => {
-        const lists = Object.values(refs);
-        return lists.length > 0 && lists.length <= 32 && lists.reduce((n, v) => n + v.length, 0) <= 128;
-      }),
-    ).meta({ minProperties: 1, maxProperties: 32,
-      description: 'Pack only: read-only ranges per relative path, 1-based inclusive; 128 ranges total.' }).optional(),
-    include_test_contracts: z.boolean().describe('Pack only: include matching JS/TS and Kotlin JUnit tests as read-only evidence, never execute them.').optional(),
-    include_contracts: z.boolean().describe('Pack only: read-only JS/TS caller and argument sources or Kotlin type and consumer excerpts.').optional(),
-    mentioned_refs: z.array(z.string().min(3).max(641).regex(
-      /^[^:\\\p{Cc}]+:[A-Za-z_$][\w$]{0,127}$/u)).min(1).max(8)
-      .describe('Read-only path:name references to JS/TS exports or Kotlin .kt top-level declarations; requires include_contracts.').optional(),
-    test_hint: z.string().min(1).max(160).refine(
-      v => !!v.trim() && v.isWellFormed() && !/[\p{Cc}\u2028\u2029]/u.test(v))
-      .describe('Optional literal test title or Kotlin method name hint for include_test_contracts.').optional(),
-  };
-
   server.registerTool(
     'pack_context',
     {
-      title: 'Pack Context (0-Token Engine)',
+      title: 'Pack Context',
       description:
-        'Discover: one query uses hybrid search, regex does not; nonempty queries take precedence (OR). Pack editable targets or slices with optional read-only references, tests, contracts and navigation into local XML. Returns token_count and Hashline token_advisory. Append immutable deltas or verify and resume read-only.',
+        'Discover: one query uses hybrid search, regex does not; nonempty queries take precedence (OR). Pack: prefer strategy:auto, task and explicit editable targets (path:symbol for local work). Check target_stats, token_count and Hashline token_advisory. Resume verified context instead of repacking; append immutable deltas for gaps.',
       inputSchema: z.strictObject({
         mode: z.enum(['discover', 'pack', 'append_delta', 'resume']).optional(),
         bundle_id: z.string().optional(),
@@ -111,7 +93,11 @@ export function createOneShotServer() {
         targets: z.array(z.string()).optional(),
         skeletons: z.array(z.string()).optional(),
         need_files: z.array(z.string()).optional(),
-        slices: z.record(z.string(), z.array(z.array(z.number().int()))).optional(),
+        slices: z.preprocess(
+          v => v && ['__proto__','prototype','constructor'].some(k => Object.hasOwn(v,k)) ? null : v,
+          z.record(z.string().min(1), z.array(z.array(z.number().int()).length(2)).min(1)),
+        ).meta({minProperties:1, description:'Nonempty map: full relative target path (no :symbol) to 1-based inclusive line pairs. For Delta use requested file paths.'}).optional(),
+        ...strategyFields,
         ...evidenceFields,
         include: z.array(z.string()).optional(),
         exclude: z.array(z.string()).optional(),
@@ -140,7 +126,7 @@ export function createOneShotServer() {
   server.registerTool(
     'apply_patch_batch',
     {
-      title: 'Apply Patch Batch (0-Token Atomic Engine)',
+      title: 'Apply Patch Batch',
       description:
         'Deterministically applies multi-file Selective Hashline or 4-tier fuzzy SEARCH/REPLACE patches with SHA-256 optimistic locking, shadow snapshot, in-memory Tree-sitter syntax pre-check, and atomic write.',
       inputSchema: z.strictObject({
@@ -259,6 +245,7 @@ export function createOneShotServer() {
           soft_warn_tokens: Number(process.env.SOFT_WARN_TOKENS || 50000),
           hard_cap_tokens: Number(process.env.HARD_CAP_TOKENS || 85000),
           candidates: discovery.candidates,
+          ...(discovery.search_stats && { search_stats: discovery.search_stats }),
           search_engine: discovery.search_engine,
           recent_bundles: listSavedBundles(dataDir, 15, { workspaceRoot }),
           recent_batches: listRecentBatches(dataDir, 15, { workspaceRoot }),
@@ -316,8 +303,7 @@ export function createOneShotServer() {
     },
   );
 
-  // Unlike the legacy model input, an invalid UI selection must never turn
-  // into a whole-file request. Check keys before record parsing strips them.
+  // Check keys before record parsing strips them. The UI requires canonical paths.
   const appSlices = z.preprocess(
     v => v && ['__proto__','prototype','constructor'].some(k => Object.hasOwn(v,k)) ? null : v,
     z.record(z.string().min(1), z.array(
@@ -328,14 +314,14 @@ export function createOneShotServer() {
         rel.split('/').every(p => p && !['.', '..', '__proto__'].includes(p)));
     }),
   ).meta({minProperties:1, description:'Selected Tier 1 paths to 1-based inclusive line ranges.'});
-  const appEvidence = {slices:appSlices.optional(), ...evidenceFields};
+  const appEvidence = {slices:appSlices.optional(), ...evidenceFields, ...strategyFields};
 
   registerAppTool(
     server,
     'app_build_bundle',
     {
       title: 'Build Bundle (App Only)',
-      description: 'Pack selected files or slices with optional read-only references, tests, contracts and navigation. Returns a pointer, token_count and a Hashline token_advisory.',
+      description: 'Pack selected files or slices with optional read-only references, tests, contracts and navigation. Returns a pointer, target_stats, token_count and a Hashline token_advisory.',
       inputSchema: z.strictObject({
         workspace_root: z.string().optional(),
         targets: z.array(z.string()),
@@ -365,7 +351,7 @@ export function createOneShotServer() {
           workspace_root: args?.workspace_root,
           targets: args?.targets || [],
           skeletons: args?.skeletons || [],
-          auto_deps: args?.auto_deps !== false,
+          ...(args.auto_deps !== undefined && { auto_deps: args.auto_deps }),
           token_budget: args?.token_budget,
           format: args?.format || 'auto',
         });

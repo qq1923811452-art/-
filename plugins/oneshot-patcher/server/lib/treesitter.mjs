@@ -1232,7 +1232,7 @@ export async function kotlinContractIndex(lines, rel, target = false, tests = nu
       if (alias) renamed.add(full);
     }
     if (tests) return kotlinTestCases(root,tests,{
-      child,span,modifier,hidden,qualified,pkg,imports,stars,renamed,conflicts,pathParts,ungroup,damaged,
+      child,span,modifier,hidden,qualified,pkg,imports,stars,renamed,conflicts,pathParts,ungroup,damaged:damagedKotlin,
     });
 
     // Source excerpts must be independent physical lines, even for a one-line AST.
@@ -1367,16 +1367,7 @@ export async function kotlinContractIndex(lines, rel, target = false, tests = nu
         }
       }
     }
-    // The grammar may infer an invisible semicolon before a real closing
-    // class brace. Do not recover through an ERROR or a missing delimiter.
-    function damaged(n, depth = 0) {
-      if (n.isMissing || n.type === 'ERROR' || depth > 96) return true;
-      if (!n.hasError) return false;
-      const bad = n.children.filter(c=>c.hasError || c.isMissing);
-      return bad.length ? bad.some(c=>damaged(c,depth+1)) :
-        !(n.type === 'class_body' && n.lastChild?.type === '}');
-    }
-    if (damaged(root)) return null;
+    if (damagedKotlin(root)) return null;
     for (const n of root.namedChildren) {
       if (fn(n) || typeDecl(n) || ['property_declaration','type_alias'].includes(n.type)) declare(n);
     }
@@ -3265,6 +3256,60 @@ export async function checkSyntaxDiff(originalSource, newSource, filePath) {
     };
   } finally {
     if (parsed) deleteTrees(parsed.trees);
+  }
+}
+
+// The Kotlin grammar may infer an invisible semicolon before a real closing
+// class brace. Do not recover through an ERROR or a missing delimiter.
+function damagedKotlin(n, depth = 0) {
+  if (n.isMissing || n.type === 'ERROR' || depth > 96) return true;
+  if (!n.hasError) return false;
+  const bad = n.children.filter(c=>c.hasError || c.isMissing);
+  return bad.length ? bad.some(c=>damagedKotlin(c,depth+1)) :
+    !(n.type === 'class_body' && n.lastChild?.type === '}');
+}
+
+// Auto scopes must not use the legacy first-hit/string fallback. Inspect the
+// entire tree once, including nested declarations beyond the graph's index.
+export async function exactSymbolMatches(source, filePath, symbols) {
+  if (symbols.size > 128 || Buffer.byteLength(source) > 1024 * 1024) return null;
+  const text = normalizeToLf(source);
+  const parsed = await parseSource(text, filePath);
+  if (!parsed) return null;
+  const { tree, langName } = parsed;
+  try {
+    const root = tree.rootNode, kotlin = langName === 'kotlin';
+    if (kotlin ? damagedKotlin(root) : root.hasError) return null;
+    const matches = new Map();
+    let remaining = 100000;
+    function walk(node, depth) {
+      if (--remaining < 0 || depth > 96) return false;
+      const decl = navDeclaration(node, kotlin);
+      if (decl && symbols.has(decl.name)) {
+        if (matches.has(decl.name)) return false;
+        // A Hashline grant covers entire physical lines, not substrings.
+        // Refuse a second statement sharing the first or last line.
+        const left = text.lastIndexOf('\n', node.startIndex - 1) + 1;
+        const right = text.indexOf('\n', node.endIndex);
+        const prefix = text.slice(left, node.startIndex).trim();
+        const suffix = node.endPosition.column === 0 ? '' :
+          text.slice(node.endIndex, right < 0 ? text.length : right);
+        if (prefix && !/^(?:export(?:\s+default)?|(?:export\s+)?(?:let|const|var))$/.test(prefix)) return false;
+        if (!/^\s*;?\s*(?:\/\/.*)?$/.test(suffix)) return false;
+        matches.set(decl.name, {
+          kind: node.type.replace(/_(declaration|definition|item|specifier)$/, ''),
+          startLine: node.startPosition.row + 1,
+          endLine: node.endPosition.row + Number(node.endPosition.column > 0),
+        });
+      }
+      for (let i = 0; i < node.namedChildCount; i++) {
+        if (!walk(node.namedChild(i), depth + 1)) return false;
+      }
+      return true;
+    }
+    return walk(root, 0) && matches.size === symbols.size ? matches : null;
+  } finally {
+    tree.delete();
   }
 }
 
