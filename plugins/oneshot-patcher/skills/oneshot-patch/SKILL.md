@@ -59,7 +59,7 @@ first pack nor repeated overlapping searches and packs.
    or symbol instead of cycling through synonyms.
 3. **Pack the closest evidence first.** A small cohesive file can be whole.
    For large files take a unique `path:symbol` or known original ranges.
-   Every target must map to a question from step 1; skip speculative extras.
+   Every target must map to a step-1 question or a required edit; skip speculative extras.
    Keep callers and tests read-only unless the task requires editing them.
    Where supported use `strategy:"auto"` and an optional non-sensitive `task`
    (one line, <=240 UTF-16 units). Never pack the same scope in parallel.
