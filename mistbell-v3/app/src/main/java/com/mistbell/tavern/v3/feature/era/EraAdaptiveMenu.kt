@@ -122,6 +122,7 @@ internal fun EraAdaptiveMenuSheet(
     onCancelShopBatch: (() -> Unit)? = null,
 ) {
     val hasScriptTree = scriptTreeGroups.isNotEmpty()
+    val isTitlePrompt = title.contains("游戏标题")
     val gearCatalog by
         produceState<GearCatalog?>(initialValue = null, gameDir) {
             value = withContext(Dispatchers.IO) { EraCharaCatalogCache.getOrLoad(gameDir) }
@@ -134,8 +135,8 @@ internal fun EraAdaptiveMenuSheet(
     val effectiveLoadoutMeta: LoadoutSnapshotMeta = passiveMeta
 
     val ocgRichMenu =
-        remember(title, items, navItems, richContextLines, rawTailLines, hasScriptTree) {
-            if (hasScriptTree) {
+        remember(title, items, navItems, richContextLines, rawTailLines, hasScriptTree, isTitlePrompt) {
+            if (hasScriptTree || isTitlePrompt) {
                 null
             } else {
                 parseOcgRichMenu(
@@ -245,7 +246,7 @@ internal fun EraAdaptiveMenuSheet(
             }
         }
 
-    val hasPriorToWhere = hasPriorToShop || shopMenu != null
+    val hasPriorToWhere = hasPriorToShop || shopMenu != null || isTitlePrompt
     val whereMenu =
         remember(title, items, richContextLines, hasPriorToWhere) {
             if (hasPriorToWhere) {
@@ -259,21 +260,20 @@ internal fun EraAdaptiveMenuSheet(
             }
         }
 
-    val isOcgRichActive = ocgRichMenu != null
-    val isBuildOverviewActive = buildOverviewMenu != null
-    val isAchievementActive = achievementMenu != null
-    val isGrowthActive = growthMenu != null
-    val isProfileActive = profileMenu != null
-    val isDummyActive = dummyMenu != null
-    val isSortieActive = sortieMenu != null
-    val isShopActive = shopMenu != null
-    val isWhereActive = whereMenu != null
+    val isOcgRichActive = !isTitlePrompt && ocgRichMenu != null
+    val isBuildOverviewActive = !isTitlePrompt && buildOverviewMenu != null
+    val isAchievementActive = !isTitlePrompt && achievementMenu != null
+    val isGrowthActive = !isTitlePrompt && growthMenu != null
+    val isProfileActive = !isTitlePrompt && profileMenu != null
+    val isDummyActive = !isTitlePrompt && dummyMenu != null
+    val isSortieActive = !isTitlePrompt && sortieMenu != null
+    val isShopActive = !isTitlePrompt && shopMenu != null
+    val isWhereActive = !isTitlePrompt && whereMenu != null
     val hasSpecializedDedicatedUi =
         isBuildOverviewActive || isAchievementActive || isGrowthActive || isProfileActive ||
             isDummyActive || isSortieActive || isShopActive || isWhereActive
     val isTinyConfirmOnly =
         !hasScriptTree && !isOcgRichActive && items.size <= 3 && richContextLines.size <= 3 && navItems.isEmpty()
-    val isTitlePrompt = title.contains("游戏标题")
     val isStarRailGenericActive =
         !hasSpecializedDedicatedUi && !hasScriptTree && !isOcgRichActive && !isTinyConfirmOnly && !isTitlePrompt
     val isModernDedicatedUi = hasSpecializedDedicatedUi || isStarRailGenericActive

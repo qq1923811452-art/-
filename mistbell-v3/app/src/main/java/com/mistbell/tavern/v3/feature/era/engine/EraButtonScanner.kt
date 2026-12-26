@@ -1,4 +1,4 @@
-@file:Suppress("MagicNumber", "LoopWithTooManyJumpStatements", "ReturnCount")
+@file:Suppress("MagicNumber", "LoopWithTooManyJumpStatements", "ReturnCount", "TooManyFunctions")
 
 package com.mistbell.tavern.v3.feature.era.engine
 
@@ -14,6 +14,10 @@ internal object EraButtonScanner {
                 """[\s\u3000]{2,}(?!单程\s*\d+\s*分|\d+\s*分|现在地|現在地)""",
         )
     private val INTERNAL_SPACES = Regex("""[\s\u3000]+""")
+    private val INTERNAL_DEBUG_BUTTON_VALUE = Regex("""^__[A-Za-z0-9][A-Za-z0-9_.-]*__(?:[\s:|/\\].*)?$""")
+
+    internal fun isInternalDebugButtonValue(rawValue: String): Boolean = INTERNAL_DEBUG_BUTTON_VALUE.matches(rawValue.trim())
+
     val TABLE_BORDER_ONLY = Regex("""^[|｜│─━\-=_\\/<>v^■□\s]+$""")
 
     private const val ASCII_MAP_CHARS = "■□▣▤▥▦▧▨▩─━│┃┌┐└┘├┤┬┴┼|\\/v^<>_∏"
@@ -128,6 +132,7 @@ internal object EraButtonScanner {
             val entry = line.entries[index]
             val rawBtn = entry.button ?: continue
             if (minGen > 0L && rawBtn.generation in 1 until minGen) continue
+            if (isInternalDebugButtonValue(rawBtn.value)) continue
 
             val ownRaw = entry.segments.joinToString("") { it.text }.trim()
             val ownHadFontError = isFontLoadFailureText(ownRaw)

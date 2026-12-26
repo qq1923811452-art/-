@@ -36,7 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -178,6 +178,22 @@ private val WHERE_SPLIT_REGEX = Regex("""^(.+?)\s*(?:·|@|＠|：|:|—|-)\s*(.+
 private val WHERE_SLEEP_REGEX = Regex("""[（(]?\s*(?:眠|睡眠中?|就寝)\s*[)）]?$""")
 private val WHERE_HEADER_REGEX = Regex("""【([^】]{2,28})】""")
 private val WHERE_REGION_FILTER_IDS = (899..915).toSet()
+private val WHERE_INTERNAL_DEBUG_VALUE_REGEX =
+    Regex("""^__[A-Za-z0-9][A-Za-z0-9_.-]*__(?:[\s:|/\\].*)?$""")
+private val WHERE_WARNING_OR_SYSTEM_PREFIX_REGEX =
+    Regex(
+        """^(?:警告|エラー|错误|錯誤|注意|提示|调试|調試|系统|系統|(?:error|warning|warn|fatal|debug|info|notice|trace)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+private val WHERE_DIAGNOSTIC_LOC_REGEX =
+    Regex("""(?:\\|\.er[bh]\b|\.csv\b|行目|ERB/|CSV/)""", RegexOption.IGNORE_CASE)
+
+private fun isWhereDiagnosticText(
+    charaName: String,
+    rawLoc: String,
+): Boolean =
+    WHERE_WARNING_OR_SYSTEM_PREFIX_REGEX.containsMatchIn(charaName) ||
+        WHERE_DIAGNOSTIC_LOC_REGEX.containsMatchIn(rawLoc)
 
 private val KNOWN_GENSOKYO_REGIONS =
     listOf(
@@ -226,7 +242,7 @@ internal fun parseEraWhereMenu(
     items: List<TurnButtonItem>,
     richContextLines: List<TurnDisplayLine>,
 ): EraWhereMenuModel? {
-    if (items.size < 4) return null
+    if (title.contains("游戏标题") || items.size < 4) return null
 
     val contextTexts =
         richContextLines.map { line ->
@@ -243,46 +259,63 @@ internal fun parseEraWhereMenu(
 
     val entries = ArrayList<EraWhereEntry>()
     val auxButtons = ArrayList<TurnButtonItem>()
+    var hasRegionFilterButton = false
+    var structuredLocCount = 0
 
     for (item in items) {
         val rawVal = item.button.value.trim()
-        val idNum = rawVal.toIntOrNull()
         val label = item.label.trim()
-        if (label.isEmpty()) continue
+        if (rawVal.isEmpty() || label.isEmpty() || WHERE_INTERNAL_DEBUG_VALUE_REGEX.matches(rawVal)) continue
+        val idNum = rawVal.toIntOrNull()
 
         // 引擎侧地域筛选按钮 (899..915) 交由 UI 本地左侧地域轨瞬时筛选
-        if (idNum != null && idNum in WHERE_REGION_FILTER_IDS) continue
-        if (label == "全幻想乡") continue
+        if ((idNum != null && idNum in WHERE_REGION_FILTER_IDS) || label == "全幻想乡") {
+            hasRegionFilterButton = true
+            continue
+        }
         if (label.contains("按编号追踪")) {
             auxButtons += item
             continue
         }
+        if (idNum == null || idNum !in 1..9999) continue
 
         val m = WHERE_SPLIT_REGEX.find(label)
         if (m != null) {
             val charaName = m.groupValues[1].trim()
             val rawLoc = m.groupValues[2].trim()
-            if (charaName.length in 1..14 && rawLoc.isNotEmpty()) {
+            val cleanLoc = WHERE_SLEEP_REGEX.replace(rawLoc, "").trim()
+            if (
+                charaName.length in 1..14 &&
+                cleanLoc.length in 1..48 &&
+                !isWhereDiagnosticText(charaName, rawLoc)
+            ) {
                 val sleeping = WHERE_SLEEP_REGEX.containsMatchIn(rawLoc)
-                val cleanLoc = WHERE_SLEEP_REGEX.replace(rawLoc, "").trim()
                 val (regionName, roomName) = splitRegionAndRoom(cleanLoc)
+                if (regionName != "其他") structuredLocCount++
                 entries +=
                     EraWhereEntry(
                         button = item,
-                        charaNo = idNum?.takeIf { it in 1..9999 },
+                        charaNo = idNum,
                         charaName = charaName,
                         regionName = regionName,
                         roomName = roomName,
                         isSleeping = sleeping,
                     )
-                continue
             }
         }
     }
 
+    val distinctValues = entries.mapTo(HashSet()) { it.button.button.value.trim() }.size
+    val distinctNames = entries.mapTo(HashSet()) { it.charaName }.size
     val isWhereScreen =
         (hasWhereKeyword && entries.size >= 2) ||
-            (entries.size >= 12 && entries.size * 2 >= items.size)
+            (
+                entries.size >= 12 &&
+                    entries.size * 2 >= items.size &&
+                    distinctValues >= 8 &&
+                    distinctNames >= 8 &&
+                    (hasRegionFilterButton || structuredLocCount * 2 >= entries.size)
+            )
     if (!isWhereScreen) return null
 
     val regionCounts = LinkedHashMap<String, Int>()
@@ -450,10 +483,10 @@ internal fun EraWhereMenuBody(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 12.dp),
                 ) {
-                    items(
+                    itemsIndexed(
                         filtered,
-                        key = { "${it.button.button.value}_${it.charaName}" },
-                    ) { entry ->
+                        key = { index, entry -> "${index}_${entry.button.button.value}_${entry.charaName}" },
+                    ) { _, entry ->
                         EraWhereCharaCard(
                             entry = entry,
                             gameDir = gameDir,
@@ -482,10 +515,10 @@ internal fun EraWhereMenuBody(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 12.dp),
             ) {
-                items(
+                itemsIndexed(
                     filtered,
-                    key = { "${it.button.button.value}_${it.charaName}" },
-                ) { entry ->
+                    key = { index, entry -> "${index}_${entry.button.button.value}_${entry.charaName}" },
+                ) { _, entry ->
                     EraWhereCharaCard(
                         entry = entry,
                         gameDir = gameDir,
